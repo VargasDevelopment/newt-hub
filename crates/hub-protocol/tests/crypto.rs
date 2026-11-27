@@ -7,7 +7,7 @@ use support::{FixtureEntropy, entropy};
 use newt_hub_protocol::{
     crypto::{
         Error, NetworkEntropy, PairingSecret, hkdf_sha256, hmac_sha256, open_record, open_wrap,
-        seal_record, seal_wrap, sha256,
+        seal_record, seal_wrap, sha256, verify_hmac_sha256,
     },
     verify::p256_prehash,
 };
@@ -42,10 +42,10 @@ fn sha_hmac_and_rfc5869_known_answers() {
         sha256(b"abc"),
         array("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     );
-    assert_eq!(
-        hmac_sha256(&[0x0b; 20], b"Hi There"),
-        array("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
-    );
+    let mac = array("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    assert_eq!(hmac_sha256(&[0x0b; 20], b"Hi There"), mac);
+    assert!(verify_hmac_sha256(&[0x0b; 20], b"Hi There", &mac));
+    assert!(!verify_hmac_sha256(&[0x0b; 20], b"Hi there", &mac));
     let mut output = [0; 42];
     hkdf_sha256(
         Some(&hex("000102030405060708090a0b0c")),
