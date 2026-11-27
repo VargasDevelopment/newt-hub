@@ -79,8 +79,19 @@ static void wrap(struct bytes key, struct bytes seed, struct bytes info,
     CHECK(OSSL_HPKE_CTX_set1_ikme(sender, seed.data, seed.len) == 1);
     CHECK(OSSL_HPKE_encap(sender, encapsulation, &enc_size, public, public_size,
                           info.data, info.len) == 1);
-    CHECK(enc_size == enc.len && memcmp(encapsulation, enc.data, enc.len) == 0);
     CHECK(OSSL_HPKE_seal(sender, output, &size, aad.data, aad.len, plain.data, plain.len) == 1);
+    if (enc.len == 0) {
+        for (size_t i = 0; i < enc_size; i++)
+            printf("%02x", encapsulation[i]);
+        putchar(' ');
+        for (size_t i = 0; i < size; i++)
+            printf("%02x", output[i]);
+        putchar('\n');
+        OSSL_HPKE_CTX_free(sender);
+        EVP_PKEY_free(recipient);
+        return;
+    }
+    CHECK(enc_size == enc.len && memcmp(encapsulation, enc.data, enc.len) == 0);
     CHECK(size == combined.len && memcmp(output, combined.data, combined.len) == 0);
     OSSL_HPKE_CTX_free(sender);
 
@@ -107,6 +118,9 @@ int main(int argc, char **argv)
     if (argc == 7 && strcmp(argv[1], "record") == 0) {
         record(from_hex(argv[2]), from_hex(argv[3]), from_hex(argv[4]),
                from_hex(argv[5]), from_hex(argv[6]));
+    } else if (argc == 7 && strcmp(argv[1], "wrap-fixture") == 0) {
+        wrap(from_hex(argv[2]), from_hex(argv[3]), from_hex(argv[4]), from_hex(argv[5]),
+             from_hex(argv[6]), (struct bytes){0}, (struct bytes){0});
     } else if (argc == 9 && strcmp(argv[1], "wrap") == 0) {
         wrap(from_hex(argv[2]), from_hex(argv[3]), from_hex(argv[4]), from_hex(argv[5]),
              from_hex(argv[6]), from_hex(argv[7]), from_hex(argv[8]));

@@ -1,9 +1,13 @@
 #![cfg(all(feature = "client-crypto", feature = "host-verify"))]
 
+mod support;
+
+use support::{FixtureEntropy, entropy};
+
 use newt_hub_protocol::{
     crypto::{
-        Error, NetworkEntropy, PairingSecret, TryCryptoRng, TryRng, hkdf_sha256, hmac_sha256,
-        open_record, open_wrap, seal_record, seal_wrap, sha256,
+        Error, NetworkEntropy, PairingSecret, hkdf_sha256, hmac_sha256, open_record, open_wrap,
+        seal_record, seal_wrap, sha256,
     },
     verify::p256_prehash,
 };
@@ -30,37 +34,6 @@ fn wire(name: &str) -> Vec<u8> {
 
 fn array<const N: usize>(s: &str) -> [u8; N] {
     hex(s).try_into().unwrap()
-}
-
-/// Returns fixed bytes for a vector, or writes a partial output and fails.
-struct FixtureEntropy<'a>(Option<&'a [u8]>);
-
-impl TryRng for FixtureEntropy<'_> {
-    type Error = std::io::Error;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        unreachable!("wrappers use byte draws")
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        unreachable!("wrappers use byte draws")
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        if let Some(data) = self.0 {
-            dst.copy_from_slice(data);
-            Ok(())
-        } else {
-            dst[0] = 1;
-            Err(std::io::Error::other("injected entropy failure"))
-        }
-    }
-}
-
-impl TryCryptoRng for FixtureEntropy<'_> {}
-
-fn entropy(bytes: &[u8]) -> NetworkEntropy<FixtureEntropy<'_>> {
-    NetworkEntropy::from_ready_source(FixtureEntropy(Some(bytes)))
 }
 
 #[test]
@@ -443,4 +416,51 @@ fn openssl_seals_and_opens_protocol_contexts() {
             &combined,
         ],
     );
+}
+
+#[test]
+fn x25519_operations_reject_noncanonical_public_keys() {
+    let mut prime = [0xff; 32];
+    prime[0] = 0xed;
+    prime[31] = 0x7f;
+    let mut high_bit = [9; 32];
+    high_bit[31] |= 0x80;
+    for invalid in [prime, high_bit] {
+        let secret = PairingSecret::generate(&mut entropy(&[7; 32])).unwrap();
+        assert_eq!(secret.agree(&invalid).err(), Some(Error::Key));
+        assert_eq!(
+            seal_wrap(
+                &mut entropy(&[8; 32]),
+                &invalid,
+                b"info",
+                b"aad",
+                &mut [0; 16]
+            )
+            .err(),
+            Some(Error::Key)
+        );
+        assert_eq!(
+            open_wrap(&[7; 32], &invalid, b"info", b"aad", &[0; 16], &mut [0; 16]),
+            Err(Error::Key)
+        );
+    }
+}
+
+#[test]
+fn record_aad_accepts_exact_limit_and_rejects_one_more() {
+    let aad = [1; 1025];
+    let mut body = [5; 32];
+    let key = [2; 32];
+    let mut entropy = entropy(&[3; 12]);
+    assert_eq!(
+        seal_record(&mut entropy, &key, &aad, &mut body).err(),
+        Some(Error::Bounds)
+    );
+    let sealed = seal_record(&mut entropy, &key, &aad[..1024], &mut body).unwrap();
+    assert_eq!(
+        open_record(&key, &sealed.nonce, &aad, &sealed.tag, &mut body),
+        Err(Error::Bounds)
+    );
+    open_record(&key, &sealed.nonce, &aad[..1024], &sealed.tag, &mut body).unwrap();
+    assert_eq!(body, [5; 32]);
 }

@@ -5,9 +5,15 @@ use core::{
 
 pub(super) fn hostname(value: &str) -> bool {
     !value.is_empty()
+        && value.len() <= 253
+        && value
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
         && value.split('.').all(|label| {
             let label = label.as_bytes();
-            label.first().is_some_and(u8::is_ascii_alphanumeric)
+            label.len() <= 63
+                && label.first().is_some_and(u8::is_ascii_alphanumeric)
                 && label.last().is_some_and(u8::is_ascii_alphanumeric)
                 && label
                     .iter()
@@ -40,7 +46,7 @@ pub(super) fn host(origin: &str) -> Option<&str> {
         (host, remainder)
     };
     if let Some(port) = remainder.strip_prefix(':') {
-        if (port.len() > 1 && port.starts_with('0'))
+        if port.starts_with('0')
             || !port.bytes().all(|b| b.is_ascii_digit())
             || port.parse::<u16>().ok()? == 443
         {

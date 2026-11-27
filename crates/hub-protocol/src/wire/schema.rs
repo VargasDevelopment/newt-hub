@@ -66,6 +66,37 @@ pub(super) enum Field {
     Nullable(&'static Field),
     Choice(Form, Form),
     List(Form, ListOrder),
+    Named(Name, &'static Field),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Name {
+    Initial,
+    Devices,
+    Recovery,
+    PeerA,
+    PeerB,
+    Origin,
+    Trust,
+    Id,
+    Role,
+    Signing,
+    Service,
+    WrapKey,
+    Revision,
+    Digest,
+    Source,
+    Replacement,
+    Drop,
+    Predecessor,
+    Binding,
+    Host,
+    Href,
+    Quote,
+    Sealed,
+    Rows,
+    Reason,
+    Commitments,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,9 +150,15 @@ impl Form {
         (value <= SuppressionEntry as u8).then_some(u64::from(value))
     }
 
+    pub fn position(self, name: Name) -> Option<usize> {
+        self.fields()
+            .iter()
+            .position(|field| matches!(field, Field::Named(label, _) if *label == name))
+    }
+
     pub(super) fn fields(self) -> &'static [Field] {
         match self {
-            Genesis => &[ONE, ONE, Nested(Device)],
+            Genesis => &[ONE, ONE, Named(Name::Initial, &Nested(Device))],
             Core => &[
                 ONE,
                 ONE,
@@ -130,17 +167,17 @@ impl Form {
                 Uint(1, 7),
                 COUNT,
                 COUNT,
-                List(Device, Direct),
-                Nullable(&Nested(Recovery)),
+                Named(Name::Devices, &List(Device, Direct)),
+                Named(Name::Recovery, &Nullable(&Nested(Recovery))),
             ],
             SignedBody => &[
                 Nested(Core),
-                List(Commitment, Direct),
+                Named(Name::Commitments, &List(Commitment, Direct)),
                 Nullable(&Nested(RotationManifest)),
             ],
             SignedSuccessor => &[Nested(SignedBody), SIG],
             WrapHeader | WrapInfo => &[HASH, COUNT, COUNT, HASH, ONE, ID, Uint(1, 3), X25519],
-            Wrap => &[Nested(WrapHeader), X25519, Bytes],
+            Wrap => &[Nested(WrapHeader), X25519, Named(Name::Sealed, &Bytes)],
             WrapPayload => &[HASH, HASH],
             PairStart => &[
                 ONE,
@@ -149,14 +186,14 @@ impl Form {
                 HASH,
                 ONE,
                 TWO,
-                ORIGIN,
-                TRUST,
+                Named(Name::Origin, &ORIGIN),
+                Named(Name::Trust, &TRUST),
                 HASH,
                 HASH,
                 COUNT,
                 COUNT,
-                Nested(Device),
-                Nested(Device),
+                Named(Name::PeerA, &Nested(Device)),
+                Named(Name::PeerB, &Nested(Device)),
             ],
             PairCommitment => &[Nested(PairStart), X25519],
             SasInfo => &[HASH],
@@ -173,24 +210,50 @@ impl Form {
                 ID,
                 REVISION,
                 COUNT,
-                MAYBE_HASH,
-                Choice(OrdinaryBinding, MigrationBinding),
+                Named(Name::Predecessor, &MAYBE_HASH),
+                Named(Name::Binding, &Choice(OrdinaryBinding, MigrationBinding)),
             ],
             OrdinaryBinding => &[COUNT, HASH],
-            MigrationBinding => &[COUNT, HASH, COUNT, HASH, HASH],
-            Locator => &[ONE, COUNT, COUNT, TEXT, COUNT, COUNT, TEXT],
-            RotationManifest => &[List(ManifestRow, ListOrder::Nested)],
-            Drop => &[ID, BEFORE_OVERFLOW, HASH, TEXT],
-            CaTrust => &[Text(Hostname)],
-            PinTrust => &[ORIGIN, HASH],
-            BackupAnchor => &[HASH, ORIGIN, TRUST],
+            MigrationBinding => &[COUNT, HASH, COUNT, HASH, Named(Name::Digest, &HASH)],
+            Locator => &[
+                ONE,
+                COUNT,
+                COUNT,
+                Named(Name::Href, &TEXT),
+                COUNT,
+                COUNT,
+                Named(Name::Quote, &TEXT),
+            ],
+            RotationManifest => &[Named(Name::Rows, &List(ManifestRow, ListOrder::Nested))],
+            Drop => &[
+                Named(Name::Id, &ID),
+                Named(Name::Revision, &BEFORE_OVERFLOW),
+                Named(Name::Digest, &HASH),
+                Named(Name::Reason, &TEXT),
+            ],
+            CaTrust => &[Named(Name::Host, &Text(Hostname))],
+            PinTrust => &[Named(Name::Origin, &ORIGIN), HASH],
+            BackupAnchor => &[
+                HASH,
+                Named(Name::Origin, &ORIGIN),
+                Named(Name::Trust, &TRUST),
+            ],
             RosterCheckpoint => &[HASH, HASH, COUNT, COUNT],
             CutoverIntent => &[ONE, ONE, HASH, HASH, HASH],
-            ServiceProof => &[ONE, ONE, ORIGIN, ID, MAYBE_HASH, OPERATION, HASH, HASH],
+            ServiceProof => &[
+                ONE,
+                ONE,
+                Named(Name::Origin, &ORIGIN),
+                ID,
+                MAYBE_HASH,
+                OPERATION,
+                HASH,
+                HASH,
+            ],
             Receipt => &[
                 ONE,
                 ONE,
-                ORIGIN,
+                Named(Name::Origin, &ORIGIN),
                 ID,
                 HASH,
                 OPERATION,
@@ -200,11 +263,16 @@ impl Form {
             ],
             LocalSealingInfo => &[ONE, ONE, ROLE],
             LocalSealingHeader => &[ONE, ONE, HASH, ROLE],
-            LocalSealedRecord => &[Nested(LocalSealingHeader), NONCE, Bytes, TAG],
+            LocalSealedRecord => &[
+                Nested(LocalSealingHeader),
+                NONCE,
+                Named(Name::Sealed, &Bytes),
+                TAG,
+            ],
             DeviceCredentials => &[
                 ONE,
-                ORIGIN,
-                TRUST,
+                Named(Name::Origin, &ORIGIN),
+                Named(Name::Trust, &TRUST),
                 ID,
                 ID,
                 HASH,
@@ -218,26 +286,33 @@ impl Form {
             PairingHello => &[ROLE, HASH, Nested(Device)],
             EnrollApproval => &[Nested(EnrollmentAttestation), HASH],
             SuppressionEntry => &[COUNT, MAYBE_HASH, HASH, Uint(1, 4), Nullable(&ID)],
-            Device => &[ID, ROLE, P256, P256, X25519],
-            Recovery => &[ID, P256, P256, X25519],
-            Commitment => &[ID, COUNT, HASH],
+            Device => &[
+                Named(Name::Id, &ID),
+                Named(Name::Role, &ROLE),
+                Named(Name::Signing, &P256),
+                Named(Name::Service, &P256),
+                Named(Name::WrapKey, &X25519),
+            ],
+            Recovery => &[
+                Named(Name::Id, &ID),
+                Named(Name::Signing, &P256),
+                Named(Name::Service, &P256),
+                Named(Name::WrapKey, &X25519),
+            ],
+            Commitment => &[Named(Name::Id, &ID), COUNT, HASH],
             Transcript => &[Nested(PairStart), HASH, X25519, X25519],
             Envelope => &[Nested(RecordHeader), NONCE, Bucket, TAG],
-            InventoryRow => &[ID, REVISION, HASH],
-            Inventory => &[],
-            ManifestRow => &[Nested(InventoryRow), MAYBE_HASH, Nullable(&Nested(Drop))],
-        }
-    }
-
-    pub(super) fn checked_fields(self) -> &'static [usize] {
-        match self {
-            Genesis => &[2],
-            Core => &[7, 8],
-            PairStart => &[12, 13, 6, 7],
-            ManifestRow => &[0, 1, 2],
-            RecordHeader => &[6, 7],
-            BackupAnchor | DeviceCredentials => &[1, 2],
-            _ => &[],
+            InventoryRow => &[
+                Named(Name::Id, &ID),
+                Named(Name::Revision, &REVISION),
+                Named(Name::Digest, &HASH),
+            ],
+            Inventory => &[Named(Name::Rows, &List(InventoryRow, Direct))],
+            ManifestRow => &[
+                Named(Name::Source, &Nested(InventoryRow)),
+                Named(Name::Replacement, &MAYBE_HASH),
+                Named(Name::Drop, &Nullable(&Nested(Drop))),
+            ],
         }
     }
 }
