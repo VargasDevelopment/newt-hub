@@ -150,14 +150,13 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         }
         let entropy = &mut self.entropy;
         self.storage.transaction(|tx| {
-            live_relay(tx, &collection, &attempt, now)?;
-            save_grant(
-                tx,
-                entropy,
-                collection,
-                service_key,
-                Scope::Pairing(attempt),
-            )
+            unfenced(tx, &collection)?;
+            let relay = live_relay(tx, &collection, &attempt, now)?;
+            let scope = Scope::Pairing {
+                attempt,
+                expires: relay.expires,
+            };
+            save_grant(tx, entropy, collection, service_key, scope)
         })
     }
 
@@ -265,10 +264,22 @@ fn access(tx: &mut impl Transaction, grant: &Grant, now: u64) -> Result<Access> 
                 chain,
             })
         }
-        Scope::Pairing(attempt) => {
+        Scope::Pairing { attempt, expires } => {
+            unfenced(tx, &grant.collection)?;
+            if expires <= now {
+                return Err(Error::Refused);
+            }
             live_relay(tx, &grant.collection, &attempt, now)?;
             Ok(Access::Pairing(attempt))
         }
+    }
+}
+
+/// SPEC-CUTOVER-1: a fence stops enrollment, so pairing grants and relays.
+fn unfenced(tx: &mut impl Transaction, collection: &Hash) -> Result<()> {
+    match tx.collection(collection)? {
+        Some(stored) if !stored.fenced => Ok(()),
+        _ => Err(Error::Refused),
     }
 }
 
@@ -291,13 +302,18 @@ fn serve(
         ) if granted == attempt => relay(tx, grant.collection, true, attempt, step, message, now),
         (Access::Pairing(_), _) => Err(Error::Refused),
         (
-            Access::Device { .. },
+            Access::Device { collection, .. },
             Request::Relay {
                 attempt,
                 step,
                 message,
             },
-        ) => relay(tx, grant.collection, false, attempt, step, message, now),
+        ) => {
+            if collection.fenced {
+                return Err(Error::Refused);
+            }
+            relay(tx, grant.collection, false, attempt, step, message, now)
+        }
         (
             Access::Device {
                 device,
@@ -431,6 +447,17 @@ impl Context<'_> {
                 if let Some(receipt) = self.receipt(tx, &self.key, current.epoch)? {
                     return self.encode_receipt(&self.key, receipt);
                 }
+                // An exact retry after its receipt expired, even once this
+                // device has handed over authority, reports the commit.
+                if let Some(index) = self
+                    .collection
+                    .successors
+                    .iter()
+                    .position(|stored| stored.as_slice() == signed)
+                {
+                    let head = self.chain[index + 1].checkpoint().head;
+                    return self.remember(tx, current.epoch, Some(head));
+                }
                 if !self.authority {
                     return Err(Error::Refused);
                 }
@@ -514,10 +541,12 @@ impl Context<'_> {
         let predecessor = header.named(Name::Predecessor)?;
         let digest = sha256(envelope.encoded());
         let current = tx.record(&collection, &book)?;
-        // The exact envelope is already live: a lost reply after its receipt expired.
+        // The exact envelope is already live: a lost reply after its receipt
+        // expired. Its revision fixes the only base an exact retry can carry.
         if current
             .as_ref()
             .is_some_and(|record| record.digest == digest)
+            && base == revision.checked_sub(1).filter(|&previous| previous != 0)
         {
             return self.remember(tx, epoch, Some(digest));
         }
@@ -529,10 +558,11 @@ impl Context<'_> {
                     && next_revision(record.revision) == Ok(revision)
             }
             None => {
-                base.is_none()
-                    && predecessor.is_null()
-                    && revision == 1
-                    && tx.record_count(&collection)? < MAX_RECORDS
+                let creates = base.is_none() && predecessor.is_null() && revision == 1;
+                if creates && tx.record_count(&collection)? >= MAX_RECORDS {
+                    return Err(Error::Refused);
+                }
+                creates
             }
         };
         if !matches {
@@ -576,7 +606,10 @@ impl Context<'_> {
             expires: self.now.checked_add(RECEIPT_TTL).ok_or(Error::Invalid)?,
         };
         let encoded = self.encode_receipt(&self.key, receipt)?;
-        tx.save_receipt(self.key, receipt, self.now)?;
+        // A conflict is evaluated again on retry, so it never evicts a commit.
+        if identity.is_some() {
+            tx.save_receipt(self.key, receipt, self.now)?;
+        }
         Ok(encoded)
     }
 

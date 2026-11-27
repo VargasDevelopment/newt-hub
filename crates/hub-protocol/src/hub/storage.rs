@@ -18,11 +18,12 @@ pub struct Grant {
 
 /// A device grant stays active while the head roster lists the device with
 /// the grant's service key. A pairing grant serves only its relay attempt and
-/// expires with it.
+/// keeps that relay's expiry, so a later relay that reuses the attempt ID
+/// cannot revive it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Device(Id),
-    Pairing(Id),
+    Pairing { attempt: Id, expires: u64 },
 }
 
 /// The one active pairing relay of a collection. Step n is messages[n - 1].
@@ -90,6 +91,7 @@ pub trait Transaction {
     fn save_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()>;
     fn receipt(&mut self, key: &ReceiptKey) -> Result<Option<Receipt>>;
     /// Discard expired entries and retain at most 256 receipts per collection.
+    /// Only committed outcomes are saved.
     fn save_receipt(&mut self, key: ReceiptKey, receipt: Receipt, now: u64) -> Result<()>;
 }
 

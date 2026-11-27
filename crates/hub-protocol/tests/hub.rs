@@ -19,7 +19,7 @@ use newt_hub_protocol::{
         RELAY_TTL,
         client::{self, Client, Failure, Outcome, Position, Signer, Transport},
         service_proof,
-        storage::{Collection, Grant, MemoryStorage, Scope, Storage, Transaction},
+        storage::{Collection, Grant, MemoryStorage, Record, Scope, Storage, Transaction},
     },
     roster::{
         Checkpoint, P256, VerifiedRoster,
@@ -815,13 +815,14 @@ fn challenges_expire_after_sixty_seconds_and_relays_after_ten_minutes() {
     assert_eq!(call(&mut net, &b, 1, None), Err(client::Error::Refused));
     assert_eq!(call(&mut net, &a, 1, None), Err(client::Error::Refused));
     assert_eq!(
-        a.call(
-            &mut net,
-            Operation::Relay,
-            &relay(&[41; 16], 1, Some(&hello))
-        ),
+        call(&mut net, &a, 1, Some(&hello)),
         Ok(vec![0xf6]),
-        "a new attempt after expiry"
+        "a new relay that reuses the attempt ID"
+    );
+    assert_eq!(
+        call(&mut net, &b, 1, None),
+        Err(client::Error::Refused),
+        "the old pairing grant stays expired"
     );
 }
 
@@ -855,8 +856,8 @@ fn retries_wait_one_two_and_four_seconds_with_fresh_challenges() {
 }
 
 // TEST-S4-01. Route names, the proof preimage and the receipt are checked
-// against the independent vectors, and a receipt for another grant or request
-// is refused by the client.
+// against the independent vectors. The client refuses a receipt that differs
+// from its request in origin, grant, collection, operation or request digest.
 #[test]
 fn routes_proof_and_receipt_match_the_independent_vectors() {
     for (suffix, operation) in [
@@ -898,26 +899,123 @@ fn routes_proof_and_receipt_match_the_independent_vectors() {
     );
     assert_eq!(net.replies, [vector("Receipt", 0)]);
 
-    net.forged = Some(vector("Receipt", 0));
+    let receipt = vector("Receipt", 0);
+    net.forged = Some(receipt.clone());
     let a = net.device(collection, A, 2);
-    let other = client::record_read(&[5; 16]);
-    for (client, request) in [(&a, &request), (&b, &other)] {
+    // A valid request the Hub serves, with a different digest.
+    let other = client::record_cas(Some(1), &envelope).unwrap();
+    for (client, request, field) in [(&a, &request, "grant"), (&b, &other, "request")] {
         assert_eq!(
             client.mutate(&mut net, Operation::RecordCas, request),
-            Err(client::Error::Invalid)
+            Err(client::Error::Invalid),
+            "{field}"
         );
     }
-    let mut moved = vector("Receipt", 0);
-    let at = moved
-        .windows(32)
-        .position(|bytes| bytes == collection)
+    let find = |needle: &[u8]| {
+        receipt
+            .windows(needle.len())
+            .position(|bytes| bytes == needle)
+            .unwrap()
+    };
+    let (origin_end, collection_at) = (find(ORIGIN.as_bytes()) + ORIGIN.len(), find(&collection));
+    for (field, at, replacement) in [
+        ("origin", origin_end - 3, b"org".as_slice()),
+        ("collection", collection_at, &[0xcc; 32]),
+        // The operation uint follows the collection.
+        (
+            "operation",
+            collection_at + 32,
+            &[Operation::RosterCommit as u8],
+        ),
+    ] {
+        let mut forged = receipt.clone();
+        forged[at..at + replacement.len()].copy_from_slice(replacement);
+        net.forged = Some(forged);
+        assert_eq!(
+            b.mutate(&mut net, Operation::RecordCas, &request),
+            Err(client::Error::Invalid),
+            "{field}"
+        );
+    }
+}
+
+// TEST-S4-02. A cutover fence stops enrollment: relay reads and writes from
+// either side and new or existing pairing grants are refused until it lifts.
+#[test]
+fn a_fence_stops_pairing_relays_and_grants() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, Vec::new(), false);
+    let a = net.device(collection, A, 2);
+    let (attempt, hello) = ([40; 16], [0xa1; 8]);
+    let call = |net: &mut Net, client: &Client<Key>, step, message: Option<&[u8]>| {
+        client.call(net, Operation::Relay, &relay(&attempt, step, message))
+    };
+    assert_eq!(call(&mut net, &a, 1, Some(&hello)), Ok(vec![0xf6]));
+    let joiner = net
+        .hub
+        .issue_pairing_grant(collection, attempt, Key::new(50).public(), net.now)
         .unwrap();
-    moved[at..at + 32].fill(0xcc);
-    net.forged = Some(moved);
+    let b = Client::new(ORIGIN, &ca(), joiner, collection, Key::new(50)).unwrap();
+    let fence = |net: &mut Net, fenced: bool| {
+        net.store(|tx| {
+            let mut stored = tx.collection(&collection)?.unwrap();
+            stored.fenced = fenced;
+            tx.save_collection(collection, stored)
+        })
+    };
+    fence(&mut net, true);
+    for (client, step, message, who) in [
+        (&a, 1, Some(hello.as_slice()), "enrolled write"),
+        (&a, 1, None, "enrolled read"),
+        (&b, 2, Some(&[0xb2; 8]), "joiner write"),
+        (&b, 1, None, "joiner read"),
+    ] {
+        assert_eq!(
+            call(&mut net, client, step, message),
+            Err(client::Error::Refused),
+            "{who}"
+        );
+    }
     assert_eq!(
-        b.mutate(&mut net, Operation::RecordCas, &request),
-        Err(client::Error::Invalid),
-        "another collection's receipt"
+        net.hub
+            .issue_pairing_grant(collection, attempt, Key::new(51).public(), net.now),
+        Err(Error::Refused)
+    );
+    fence(&mut net, false);
+    assert_eq!(call(&mut net, &b, 2, Some(&[0xb2; 8])), Ok(vec![0xf6]));
+}
+
+// TEST-S4-02. A roster commit whose reply was lost reconciles by exact retry
+// after its receipt expired, even once the commit handed authority away.
+#[test]
+fn roster_retries_reconcile_after_receipts_expire_and_a_transfer() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, Vec::new(), false);
+    let a = net.device(collection, A, 2);
+    let commit = |net: &mut Net, name| {
+        a.mutate(
+            net,
+            Operation::RosterCommit,
+            &client::roster_commit(&fixture(name)),
+        )
+    };
+    let added = state(&genesis, &["first-add"]).head;
+    let transferred = state(&genesis, &["first-add", "transfer"]).head;
+    assert_eq!(commit(&mut net, "first-add"), Ok(Outcome::Committed(added)));
+    net.lose_replies = 4;
+    assert_eq!(commit(&mut net, "transfer"), Err(client::Error::Pending));
+    net.now += 24 * 60 * 60;
+    assert_eq!(
+        commit(&mut net, "transfer"),
+        Ok(Outcome::Committed(transferred))
+    );
+    assert_eq!(commit(&mut net, "first-add"), Ok(Outcome::Committed(added)));
+    assert_eq!(
+        commit(&mut net, "provision"),
+        Err(client::Error::Refused),
+        "no longer the authority"
     );
 }
 
@@ -951,10 +1049,15 @@ fn simultaneous_writers_converge_and_lost_replies_reconcile() {
     let (first, d1, _) = write(&mut net, &a, None, 0);
     assert_eq!(first, Ok(Outcome::Committed(d1)));
     let (won, d2, _) = write(&mut net, &a, Some((1, d1)), 0);
-    let (lost, _, _) = write(&mut net, &b, Some((1, d1)), 1);
+    let (lost, _, stale) = write(&mut net, &b, Some((1, d1)), 1);
     assert_eq!(
         (won, lost),
         (Ok(Outcome::Committed(d2)), Ok(Outcome::Conflict))
+    );
+    // A conflict leaves no receipt to crowd out commits; a retry re-evaluates.
+    assert_eq!(
+        b.status(&mut net, Operation::RecordCas, &stale),
+        Ok(Outcome::Pending)
     );
     let live = b
         .call(&mut net, Operation::RecordRead, &client::record_read(&book))
@@ -988,6 +1091,12 @@ fn simultaneous_writers_converge_and_lost_replies_reconcile() {
     assert_eq!(
         a.mutate(&mut net, Operation::RecordCas, &request),
         Ok(Outcome::Committed(d4))
+    );
+    let rebased = client::record_cas(Some(99), &envelope(writer, book, 4, Some(d3), 0)).unwrap();
+    assert_eq!(
+        a.mutate(&mut net, Operation::RecordCas, &rebased),
+        Ok(Outcome::Conflict),
+        "the live envelope under another base"
     );
     let live = a
         .call(&mut net, Operation::RecordRead, &client::record_read(&book))
@@ -1047,8 +1156,8 @@ fn cas_accepts_a_same_epoch_ancestor_and_refuses_unauthorized_writers() {
 }
 
 // TEST-S4-02. A grant whose device a rotation removed, a writer or header from
-// an older epoch and any write into a fenced collection are refused, and an
-// older epoch's receipt no longer answers.
+// an older epoch, any write into a fenced collection and a new book in a full
+// collection are refused, and an older epoch's receipt no longer answers.
 #[test]
 fn cas_refuses_removed_grants_older_epochs_and_fenced_collections() {
     let genesis = fixture("genesis");
@@ -1133,5 +1242,29 @@ fn cas_refuses_removed_grants_older_epochs_and_fenced_collections() {
     assert_eq!(
         b.status(&mut net, Operation::RecordCas, &request),
         Ok(Outcome::Pending)
+    );
+
+    // A full collection refuses a new book rather than report a conflict.
+    net.store(|tx| {
+        for index in 0..200 - tx.record_count(&collection)? {
+            let record = Record {
+                revision: 1,
+                digest: [0; 32],
+                envelope: vec![0xf6],
+            };
+            let mut book = [0xf0; 16];
+            book[0] = index as u8;
+            tx.save_record(collection, book, record)?;
+        }
+        Ok(())
+    });
+    let sealed = envelope(head, [0xee; 16], 1, None, 0);
+    assert_eq!(
+        b.mutate(
+            &mut net,
+            Operation::RecordCas,
+            &client::record_cas(None, &sealed).unwrap()
+        ),
+        Err(client::Error::Refused)
     );
 }
