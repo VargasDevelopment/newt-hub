@@ -13,7 +13,9 @@ use newt_hub_protocol::hub::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-const SCHEMA_VERSION: i64 = 1;
+// Version 2 adds the wraps table. A version 1 database is refused, not
+// migrated: no Hub ran on one.
+const SCHEMA_VERSION: i64 = 2;
 // "NHUB": marks the file as a Hub database before anything changes it.
 const APPLICATION_ID: i64 = 0x4e48_5542;
 // Matches the core's per-collection receipt bound.
@@ -36,6 +38,13 @@ CREATE TABLE grants (
 ) STRICT;
 CREATE TABLE challenges (
     grant_id BLOB PRIMARY KEY, nonce BLOB NOT NULL, expires INTEGER NOT NULL
+) STRICT;
+-- Each wrap is kept under the successor head that issued it, until a later
+-- head stops carrying it.
+CREATE TABLE wraps (
+    collection BLOB NOT NULL, issuing BLOB NOT NULL, recipient BLOB NOT NULL,
+    bytes BLOB NOT NULL,
+    PRIMARY KEY (collection, issuing, recipient)
 ) STRICT;
 CREATE TABLE relays (
     collection BLOB PRIMARY KEY, attempt BLOB NOT NULL, expires INTEGER NOT NULL
@@ -336,6 +345,48 @@ impl Transaction for SqliteTx<'_> {
                 .execute("DELETE FROM challenges WHERE grant_id = ?1", [grant]),
         }
         .map_err(storage)?;
+        Ok(())
+    }
+
+    fn wrap(
+        &mut self,
+        collection: &Hash,
+        issuing: &Hash,
+        recipient: &Id,
+    ) -> Result<Option<Vec<u8>>> {
+        self.0
+            .query_row(
+                "SELECT bytes FROM wraps WHERE collection = ?1 AND issuing = ?2 AND recipient = ?3",
+                params![collection, issuing, recipient],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)
+    }
+
+    fn save_wrap(
+        &mut self,
+        collection: Hash,
+        issuing: Hash,
+        recipient: Id,
+        wrap: Vec<u8>,
+    ) -> Result<()> {
+        self.0
+            .execute(
+                "INSERT INTO wraps (collection, issuing, recipient, bytes) VALUES (?1, ?2, ?3, ?4)",
+                params![collection, issuing, recipient, wrap],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn delete_wrap(&mut self, collection: &Hash, issuing: &Hash, recipient: &Id) -> Result<()> {
+        self.0
+            .execute(
+                "DELETE FROM wraps WHERE collection = ?1 AND issuing = ?2 AND recipient = ?3",
+                params![collection, issuing, recipient],
+            )
+            .map_err(storage)?;
         Ok(())
     }
 

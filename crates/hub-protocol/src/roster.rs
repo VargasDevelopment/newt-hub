@@ -1,5 +1,8 @@
+mod add;
 #[cfg(all(feature = "host-verify", not(target_os = "none")))]
 pub mod durable;
+
+pub use add::{Add, signed_successor};
 
 use crate::{
     crypto::sha256,
@@ -173,6 +176,11 @@ impl VerifiedRoster {
         self.checkpoint
     }
 
+    /// SHA-256 of the canonical core that produced this state; None at genesis.
+    pub fn core_hash(&self) -> Option<Hash> {
+        self.core_hash
+    }
+
     /// Verify a signed successor of this state. The result does not borrow
     /// `bytes`.
     pub fn advance(&self, bytes: &[u8]) -> Result<Self> {
@@ -249,11 +257,40 @@ impl VerifiedRoster {
         Ok(next)
     }
 
+    #[cfg(all(
+        feature = "client-crypto",
+        feature = "host-verify",
+        not(target_os = "none")
+    ))]
     pub(crate) fn device_service(&self, device: &Id) -> Option<([u8; 65], bool)> {
         self.devices()
             .iter()
             .find(|member| &member.id == device)
             .map(|member| (member.service, member.role == 1))
+    }
+
+    /// The roster_version that issued `recipient`'s committed wrap.
+    #[cfg(all(
+        feature = "client-crypto",
+        feature = "host-verify",
+        not(target_os = "none")
+    ))]
+    pub(crate) fn wrap_version(&self, recipient: &Id) -> Option<u64> {
+        self.commitment(recipient).map(|row| row.version)
+    }
+
+    /// This state's commitments that `next` does not carry, as (recipient,
+    /// issuing roster_version): their wraps are superseded.
+    #[cfg(all(
+        feature = "client-crypto",
+        feature = "host-verify",
+        not(target_os = "none")
+    ))]
+    pub(crate) fn superseded<'a>(&'a self, next: &'a Self) -> impl Iterator<Item = (Id, u64)> + 'a {
+        self.commitments[..self.commitment_count]
+            .iter()
+            .filter(|row| next.commitment(&row.id) != Some(row))
+            .map(|row| (row.id, row.version))
     }
 
     fn devices(&self) -> &[Member] {
@@ -350,6 +387,24 @@ impl VerifiedRoster {
             return Err(Error::Commitment);
         }
         Ok(())
+    }
+
+    /// Check the wraps published with this successor state: exactly one for
+    /// each commitment it issues, in recipient order, each bound to this
+    /// state. Carried wraps were published with their issuing state.
+    pub fn verify_issued<'a>(&self, wraps: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
+        let version = self.checkpoint.version;
+        let mut issued = self.commitments[..self.commitment_count]
+            .iter()
+            .filter(|row| row.version == version);
+        for wrap in wraps {
+            let row = issued.next().ok_or(Error::Wrap)?;
+            self.verify_wrap(self, &row.id, wrap)?;
+        }
+        match issued.next() {
+            Some(_) => Err(Error::Wrap),
+            None => Ok(()),
+        }
     }
 
     /// Validate a wrap against this head and its separately verified issuing

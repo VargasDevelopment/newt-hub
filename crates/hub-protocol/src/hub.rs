@@ -3,6 +3,7 @@
 //! transactional storage and entropy.
 
 pub mod client;
+pub mod pairing;
 mod request;
 pub mod storage;
 
@@ -62,17 +63,19 @@ pub enum Operation {
     Relay = 3,
     RosterRead = 4,
     RosterCommit = 5,
+    WrapRead = 6,
     RecordRead = 7,
     RecordCas = 8,
     MutationStatus = 12,
     RosterList = 17,
 }
 
-const ROUTES: [(Operation, &str); 8] = [
+const ROUTES: [(Operation, &str); 9] = [
     (Operation::Challenge, "challenge"),
     (Operation::Relay, "pairing/relay"),
     (Operation::RosterRead, "roster/read"),
     (Operation::RosterCommit, "roster/commit"),
+    (Operation::WrapRead, "wrap/read"),
     (Operation::RecordRead, "record/read"),
     (Operation::RecordCas, "record/cas"),
     (Operation::MutationStatus, "mutation/status"),
@@ -456,7 +459,34 @@ impl Context<'_> {
             Request::RecordRead(book) => Ok(tx
                 .record(&self.scope, &book)?
                 .map_or_else(|| vec![0xf6], |record| record.envelope)),
-            Request::RosterCommit(signed) => {
+            // A device still listed at the head reads only its own wrap, as
+            // committed by any state in the stored chain, so a joiner can
+            // read its enrollment wrap after later commits. A carried wrap is
+            // stored under the head that issued it; a superseded one may
+            // already be released, which reads as null.
+            Request::WrapRead(at, recipient) => {
+                let state = self
+                    .chain
+                    .iter()
+                    .find(|state| state.checkpoint().head == at)
+                    .filter(|_| recipient == self.device)
+                    .ok_or(Error::Refused)?;
+                let Some(version) = state.wrap_version(&recipient) else {
+                    return Ok(vec![0xf6]);
+                };
+                let issuing = usize::try_from(version)
+                    .ok()
+                    .and_then(|index| self.chain.get(index))
+                    .ok_or(Error::Storage)?
+                    .checkpoint()
+                    .head;
+                match tx.wrap(&self.scope, &issuing, &recipient)? {
+                    Some(wrap) => Ok(wrap),
+                    None if head.wrap_version(&recipient) == Some(version) => Err(Error::Storage),
+                    None => Ok(vec![0xf6]),
+                }
+            }
+            Request::RosterCommit(signed, wraps) => {
                 if self.collection.fenced {
                     return Err(Error::Refused);
                 }
@@ -480,19 +510,44 @@ impl Context<'_> {
                     {
                         return Err(Error::Refused);
                     }
-                    let head = self.chain[index + 1].checkpoint().head;
+                    // Its wraps were checked against the same commitments
+                    // when it was stored, so only those exact wraps pass.
+                    let state = &self.chain[index + 1];
+                    state
+                        .verify_issued(wraps.iter().copied())
+                        .map_err(|_| Error::Refused)?;
+                    let head = state.checkpoint().head;
                     return self.remember(tx, current.epoch, Some(head));
                 }
                 if !self.authority {
                     return Err(Error::Refused);
                 }
                 // Rotations change the epoch and go through cutover instead.
-                let next = head
-                    .advance(signed)
-                    .map_err(|_| Error::Refused)?
-                    .checkpoint();
+                let state = head.advance(signed).map_err(|_| Error::Refused)?;
+                let next = state.checkpoint();
                 if next.epoch != current.epoch {
                     return Err(Error::Refused);
+                }
+                state
+                    .verify_issued(wraps.iter().copied())
+                    .map_err(|_| Error::Refused)?;
+                // A refusal still commits this transaction for the consumed
+                // challenge, so the wraps are saved only with their head.
+                for wrap in wraps {
+                    let header = codec().decode(Form::Wrap, wrap)?.field(0)?;
+                    let recipient = fixed(header.view(Form::WrapHeader).field(5)?)?;
+                    tx.save_wrap(self.scope, next.head, recipient, wrap.into())?;
+                }
+                // Keep each recipient's current wrap, a carried one under the
+                // head that issued it, and release the wraps this head replaces.
+                for (recipient, version) in head.superseded(&state) {
+                    let issuing = usize::try_from(version)
+                        .ok()
+                        .and_then(|index| self.chain.get(index))
+                        .ok_or(Error::Storage)?
+                        .checkpoint()
+                        .head;
+                    tx.delete_wrap(&self.scope, &issuing, &recipient)?;
                 }
                 let mut collection = self.collection.clone();
                 collection.successors.push(signed.into());

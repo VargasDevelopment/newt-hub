@@ -2,310 +2,22 @@
 
 mod support;
 
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    fs,
-    path::PathBuf,
-    rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use support::hub::*;
 
 use newt_hub_protocol::{
-    Encoder,
     crypto::{hmac_sha256, open_wrap, sha256},
     hub::{
-        self, CHALLENGE_TTL, Entropy, Error, Hash, Hub, Id, MAX_BODY, MAX_RELAY_MESSAGE, Operation,
-        RELAY_TTL,
-        client::{self, Client, Failure, Outcome, Position, Signer, Transport},
+        CHALLENGE_TTL, Error, Hash, Id, MAX_BODY, MAX_RELAY_MESSAGE, Operation, RELAY_TTL,
+        client::{self, Client, Outcome, Position, Signer},
         service_proof,
-        storage::{Collection, Grant, MemoryStorage, Record, Scope, Storage, Transaction},
+        storage::{Grant, Record, Scope, Transaction},
     },
     roster::{
         Checkpoint, P256, VerifiedRoster,
-        durable::{DurableRoster, Observation},
+        durable::{DurableRoster, Observation, Package},
     },
-    verify::p256_point,
-    wire::{Codec, Form, V1Bounds},
+    wire::Form,
 };
-use p256::ecdsa::{Signature, SigningKey, signature::hazmat::PrehashSigner};
-
-const ORIGIN: &str = "https://example.com";
-const A: Id = [1; 16];
-const B: Id = [2; 16];
-const X: Id = [6; 16];
-// RFC 9180 Appendix A.1.1 recipient, B's synthetic wrap secret.
-const B_WRAP: &str = "4612c550263fc8ad58375df3f557aac531d26850903e55a9f23f21d8534e8ac8";
-
-fn hex(text: &str) -> Vec<u8> {
-    text.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect()
-}
-
-fn fixture(name: &str) -> Vec<u8> {
-    hex(include_str!("fixtures/roster.txt")
-        .lines()
-        .find_map(|line| line.split_once(' ').filter(|(label, _)| *label == name))
-        .unwrap()
-        .1)
-}
-
-fn vector(form: &str, index: usize) -> Vec<u8> {
-    hex(include_str!("fixtures/wire.txt")
-        .lines()
-        .filter_map(|line| line.split_once(' ').filter(|(name, _)| *name == form))
-        .nth(index)
-        .unwrap()
-        .1
-        .split_once(' ')
-        .unwrap()
-        .0)
-}
-
-fn codec() -> Codec<'static> {
-    Codec::new(&V1Bounds, p256_point)
-}
-
-fn ca() -> Vec<u8> {
-    vector("CaTrust", 0)
-}
-
-fn pin(origin: &str) -> Vec<u8> {
-    cbor(|out| {
-        out.array(3)?;
-        out.uint(27)?;
-        out.text(origin)?;
-        out.bytes(&[9; 32])
-    })
-}
-
-fn cbor(write: impl FnOnce(&mut Encoder<'_>) -> Result<(), newt_hub_protocol::Error>) -> Vec<u8> {
-    let mut bytes = vec![0; 4096];
-    let mut out = Encoder::new(&mut bytes);
-    write(&mut out).unwrap();
-    let len = out.finish().len();
-    bytes.truncate(len);
-    bytes
-}
-
-/// A fixture device key. Fixture scalars are small integers.
-struct Key(SigningKey);
-
-impl Key {
-    fn new(scalar: u8) -> Self {
-        let mut bytes = [0; 32];
-        bytes[31] = scalar;
-        Self(SigningKey::from_slice(&bytes).unwrap())
-    }
-
-    fn public(&self) -> [u8; 65] {
-        self.0
-            .verifying_key()
-            .to_sec1_point(false)
-            .as_bytes()
-            .try_into()
-            .unwrap()
-    }
-}
-
-impl Signer for Key {
-    fn sign_prehash(&self, digest: &Hash) -> [u8; 64] {
-        let signature: Signature = self.0.sign_prehash(digest).unwrap();
-        signature
-            .normalize_s()
-            .to_bytes()
-            .as_slice()
-            .try_into()
-            .unwrap()
-    }
-}
-
-/// Scripted draws first, then distinct counter-derived bytes.
-#[derive(Default)]
-struct Draws {
-    script: VecDeque<Vec<u8>>,
-    count: u64,
-}
-
-impl Entropy for Draws {
-    fn fill(&mut self, output: &mut [u8]) -> hub::Result<()> {
-        if let Some(bytes) = self.script.pop_front() {
-            output.copy_from_slice(&bytes);
-        } else {
-            self.count += 1;
-            output.copy_from_slice(&sha256(&self.count.to_be_bytes())[..output.len()]);
-        }
-        Ok(())
-    }
-}
-
-/// Lets a test reach the Hub's store to stage state the routes cannot make
-/// yet, such as a rotation or a fence.
-#[derive(Clone, Default)]
-struct Shared(Rc<RefCell<MemoryStorage>>);
-
-impl Storage for Shared {
-    type Tx<'a> = MemoryStorage;
-
-    fn transaction<T>(
-        &mut self,
-        operation: impl FnOnce(&mut MemoryStorage) -> hub::Result<T>,
-    ) -> hub::Result<T> {
-        self.0.borrow_mut().transaction(operation)
-    }
-}
-
-/// Direct-call transport with a simulated clock and injected faults.
-struct Net {
-    hub: Hub<Shared, Draws>,
-    store: Shared,
-    now: u64,
-    pauses: Vec<u64>,
-    challenges: Vec<Hash>,
-    requests: Vec<Vec<u8>>,
-    replies: Vec<Vec<u8>>,
-    // Drop this many requests before they reach the Hub.
-    fail_before: usize,
-    // Drop this many replies after the Hub served the request.
-    lose_replies: usize,
-    // Answer with these bytes instead of the Hub's reply.
-    forged: Option<Vec<u8>>,
-}
-
-impl Net {
-    fn new(origin: &str) -> Self {
-        Self::scripted(origin, Vec::new())
-    }
-
-    fn scripted(origin: &str, script: Vec<Vec<u8>>) -> Self {
-        let store = Shared::default();
-        let draws = Draws {
-            script: script.into(),
-            count: 0,
-        };
-        Self {
-            hub: Hub::new(origin, store.clone(), draws).unwrap(),
-            store,
-            now: 1_000_000,
-            pauses: Vec::new(),
-            challenges: Vec::new(),
-            requests: Vec::new(),
-            replies: Vec::new(),
-            fail_before: 0,
-            lose_replies: 0,
-            forged: None,
-        }
-    }
-
-    fn store<T>(&self, operation: impl FnOnce(&mut MemoryStorage) -> hub::Result<T>) -> T {
-        self.store.clone().transaction(operation).unwrap()
-    }
-
-    /// Stage a collection's stored chain directly.
-    fn preload(&self, genesis: &[u8], successors: Vec<Vec<u8>>, fenced: bool) -> Hash {
-        let collection = sha256(genesis);
-        let value = Collection {
-            genesis: genesis.into(),
-            successors,
-            fenced,
-        };
-        self.store(|tx| tx.save_collection(collection, value));
-        collection
-    }
-
-    fn device(&mut self, collection: Hash, device: Id, scalar: u8) -> Client<Key> {
-        let grant = self.hub.issue_grant(collection, device).unwrap();
-        Client::new(ORIGIN, &ca(), grant, collection, Key::new(scalar)).unwrap()
-    }
-
-    fn challenge(&mut self, grant: &Id) -> Hash {
-        let reply = self
-            .hub
-            .handle(
-                Operation::Challenge,
-                &[&[0x81, 0x50][..], grant].concat(),
-                self.now,
-            )
-            .unwrap();
-        reply[3..].try_into().unwrap()
-    }
-}
-
-impl Transport for Net {
-    fn post(&mut self, operation: Operation, body: &[u8]) -> Result<Vec<u8>, Failure> {
-        let challenge = operation == Operation::Challenge;
-        if !challenge {
-            // Grant (17 B), challenge (34 B) and signature (66 B) wrap the request.
-            self.requests
-                .push(body[1 + 17 + 34..body.len() - 66].to_vec());
-            if self.fail_before > 0 {
-                self.fail_before -= 1;
-                return Err(Failure::Retryable);
-            }
-        }
-        let reply = self
-            .hub
-            .handle(operation, body, self.now)
-            .map_err(|error| match error {
-                Error::Refused => Failure::Refused,
-                Error::Invalid => Failure::Invalid,
-                Error::Entropy | Error::Storage => Failure::Retryable,
-            })?;
-        if challenge {
-            self.challenges.push(reply[3..].try_into().unwrap());
-            return Ok(reply);
-        }
-        self.replies.push(reply.clone());
-        if self.lose_replies > 0 {
-            self.lose_replies -= 1;
-            return Err(Failure::Retryable);
-        }
-        Ok(self.forged.clone().unwrap_or(reply))
-    }
-
-    fn pause(&mut self, seconds: u64) {
-        self.pauses.push(seconds);
-        self.now += seconds;
-    }
-}
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "newt-hub-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
-fn named(names: &[&str]) -> Vec<Vec<u8>> {
-    names.iter().map(|name| fixture(name)).collect()
-}
-
-/// The verified checkpoint after the named successors.
-fn state(genesis: &[u8], successors: &[&str]) -> Checkpoint {
-    successors
-        .iter()
-        .fold(
-            VerifiedRoster::genesis(P256::HOST, &sha256(genesis), genesis).unwrap(),
-            |state, name| state.advance(&fixture(name)).unwrap(),
-        )
-        .checkpoint()
-}
 
 fn book_id(id_key: &[u8; 32]) -> Id {
     hmac_sha256(id_key, &vector("BookId", 0))[..16]
@@ -381,23 +93,33 @@ fn two_devices_exchange_one_reading_position_through_the_hub() {
     // A created the collection, so it holds the ID and content keys from setup.
     let mut roster_a = DurableRoster::initialize(&dir_a.0, &collection, &genesis).unwrap();
     let a = net.device(collection, A, 2);
-    roster_a.stage(|_| Ok(fixture("first-add"))).unwrap();
-    let add = roster_a.retry().unwrap().unwrap().to_vec();
+    roster_a
+        .stage(|_| {
+            Ok(Package {
+                successor: fixture("first-add"),
+                wraps: named(&["first-wrap"]),
+            })
+        })
+        .unwrap();
+    let add = roster_a.retry().unwrap().unwrap().clone();
     let head = roster_a
         .verified()
         .unwrap()
-        .advance(&add)
+        .advance(&add.successor)
         .unwrap()
         .checkpoint();
     assert_eq!(
         a.mutate(
             &mut net,
             Operation::RosterCommit,
-            &client::roster_commit(&add)
+            &client::roster_commit(&add.successor, &add.wraps).unwrap()
         ),
         Ok(Outcome::Committed(head.head))
     );
-    assert_eq!(roster_a.observe(&add).unwrap(), Observation::Adopted);
+    assert_eq!(
+        roster_a.observe(&add.successor).unwrap(),
+        Observation::Adopted
+    );
 
     // B pinned the genesis while pairing and adopts only verified successors.
     let b = net.device(collection, B, 4);
@@ -680,7 +402,7 @@ fn roster_read_returns_the_full_chain_or_the_suffix_after_a_known_head() {
         b.mutate(
             &mut net,
             Operation::RosterCommit,
-            &client::roster_commit(&limit[64])
+            &client::roster_commit(&limit[64], &Vec::<Vec<u8>>::new()).unwrap()
         ),
         Err(client::Error::Refused)
     );
@@ -995,13 +717,8 @@ fn roster_retries_reconcile_after_receipts_expire_and_a_transfer() {
     let mut net = Net::new(ORIGIN);
     let collection = net.preload(&genesis, Vec::new(), false);
     let a = net.device(collection, A, 2);
-    let commit = |net: &mut Net, name| {
-        a.mutate(
-            net,
-            Operation::RosterCommit,
-            &client::roster_commit(&fixture(name)),
-        )
-    };
+    let commit =
+        |net: &mut Net, name| a.mutate(net, Operation::RosterCommit, &commit_request(name));
     let added = state(&genesis, &["first-add"]).head;
     let transferred = state(&genesis, &["first-add", "transfer"]).head;
     assert_eq!(commit(&mut net, "first-add"), Ok(Outcome::Committed(added)));
@@ -1030,11 +747,7 @@ fn roster_replays_by_others_or_from_older_epochs_are_refused() {
     let collection = net.preload(&genesis, named(&["first-add"]), false);
     let b = net.device(collection, B, 4);
     let replay = |net: &mut Net, client: &Client<Key>, name| {
-        client.mutate(
-            net,
-            Operation::RosterCommit,
-            &client::roster_commit(&fixture(name)),
-        )
+        client.mutate(net, Operation::RosterCommit, &commit_request(name))
     };
     assert_eq!(
         replay(&mut net, &b, "first-add"),
@@ -1196,7 +909,7 @@ fn cas_accepts_a_same_epoch_ancestor_and_refuses_unauthorized_writers() {
         b.mutate(
             &mut net,
             Operation::RosterCommit,
-            &client::roster_commit(&fixture("epoch-y-join"))
+            &commit_request("epoch-y-join")
         ),
         Err(client::Error::Refused),
         "nonauthority"
@@ -1315,4 +1028,257 @@ fn cas_refuses_removed_grants_older_epochs_and_fenced_collections() {
         ),
         Err(client::Error::Refused)
     );
+}
+
+fn request(name: &str) -> Vec<u8> {
+    hex(include_str!("fixtures/requests.txt")
+        .lines()
+        .find_map(|line| line.split_once(' ').filter(|(label, _)| *label == name))
+        .unwrap()
+        .1)
+}
+
+fn flip_last(mut bytes: Vec<u8>) -> Vec<u8> {
+    *bytes.last_mut().unwrap() ^= 1;
+    bytes
+}
+
+// TEST-S1-01. The commit and wrap/read request shapes match the independent
+// encoder, and the largest cutover commit fits one POST with its wrapper.
+// Over-long or old-shape roster/commit requests are malformed.
+#[test]
+fn commit_and_wrap_read_requests_match_the_independent_vectors() {
+    let wrap = fixture("first-wrap");
+    assert_eq!(
+        client::roster_commit(&fixture("first-add"), &[&wrap]).unwrap(),
+        request("roster-commit")
+    );
+    let added = state(&fixture("genesis"), &["first-add"]);
+    assert_eq!(client::wrap_read(&added.head, &B), request("wrap-read"));
+
+    // [intent digest, maximal successor, nine wraps at two-byte counters]
+    let cutover = request("cutover-commit");
+    let maximal = hex(include_str!("fixtures/roster-maximal.txt")
+        .lines()
+        .last()
+        .unwrap());
+    let rest = cutover
+        .strip_prefix(&[0x83, 0x58, 0x20][..])
+        .and_then(|rest| rest.strip_prefix(&sha256(&vector("CutoverIntent", 0))[..]))
+        .and_then(|rest| rest.strip_prefix(maximal.as_slice()))
+        .and_then(|rest| rest.strip_prefix(&[0x89][..]))
+        .unwrap();
+    let wraps: Vec<_> = rest.chunks(251).collect();
+    assert_eq!(wraps.len(), 9);
+    assert_eq!(wraps[0], request("wide-wrap"));
+    for wrap in &wraps {
+        codec().decode(Form::Wrap, wrap).unwrap();
+    }
+    let intent = sha256(&vector("CutoverIntent", 0));
+    assert_eq!(
+        client::cutover_commit(&intent, &maximal, &wraps).unwrap(),
+        cutover
+    );
+    let body = cbor(|out| {
+        out.array(4)?;
+        out.bytes(&[0; 16])?;
+        out.bytes(&[0; 32])?;
+        out.raw(&cutover)?;
+        out.bytes(&[0; 64])
+    });
+    assert_eq!(
+        (maximal.len(), cutover.len(), body.len()),
+        (20_922, 23_217, 23_335)
+    );
+    assert!(body.len() <= MAX_BODY);
+
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&fixture("genesis"), Vec::new(), false);
+    let a = net.device(collection, A, 2);
+    for name in ["ten-wraps", "bare-successor"] {
+        assert_eq!(
+            a.mutate(&mut net, Operation::RosterCommit, &request(name)),
+            Err(client::Error::Invalid),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        a.mutate(&mut net, Operation::RosterCommit, &request("roster-commit")),
+        Ok(Outcome::Committed(added.head))
+    );
+}
+
+// TEST-S5-01. A roster commit carries exactly the wraps its successor issues,
+// in recipient order. The Hub stores them only with their head: a refused
+// commit stores nothing, even though its transaction still commits.
+#[test]
+fn a_commit_stores_exactly_the_issued_wraps_with_its_head() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, Vec::new(), false);
+    let a = net.device(collection, A, 2);
+    let add = fixture("first-add");
+    let wrap = fixture("first-wrap");
+    let added = state(&genesis, &["first-add"]).head;
+    let stored = |net: &Net, head: Hash, recipient: Id| {
+        net.store(|tx| tx.wrap(&collection, &head, &recipient))
+    };
+    let commit = |net: &mut Net, client: &Client<Key>, signed: &[u8], wraps: &[Vec<u8>]| {
+        let request = client::roster_commit(signed, wraps).unwrap();
+        client.mutate(net, Operation::RosterCommit, &request)
+    };
+    for wraps in [
+        vec![],
+        vec![wrap.clone(), wrap.clone()],
+        vec![flip_last(wrap.clone())],
+        // A's wrap, then B's: no commitment for A, so out of order too.
+        vec![fixture("transfer-wrap-a"), wrap.clone()],
+        vec![fixture("transfer-wrap-z")],
+    ] {
+        assert_eq!(
+            commit(&mut net, &a, &add, &wraps),
+            Err(client::Error::Refused)
+        );
+    }
+    assert_eq!(stored(&net, added, B), None);
+    assert_eq!(
+        commit(&mut net, &a, &add, std::slice::from_ref(&wrap)),
+        Ok(Outcome::Committed(added))
+    );
+    assert_eq!(stored(&net, added, B), Some(wrap.clone()));
+
+    // B is no authority: its replay of the transfer A signed, with the right
+    // wraps, is refused and leaves no wrap behind.
+    let b = net.device(collection, B, 4);
+    let transfer = state(&genesis, &["first-add", "transfer"]).head;
+    let transfer_wraps = named(&["transfer-wrap-a", "transfer-wrap-z"]);
+    assert_eq!(
+        commit(&mut net, &b, &fixture("transfer"), &transfer_wraps),
+        Err(client::Error::Refused)
+    );
+    assert_eq!(stored(&net, transfer, A), None);
+    assert_eq!(stored(&net, transfer, B), None);
+    assert_eq!(
+        commit(&mut net, &a, &fixture("transfer"), &transfer_wraps),
+        Ok(Outcome::Committed(transfer))
+    );
+    assert_eq!(stored(&net, transfer, A), Some(transfer_wraps[0].clone()));
+    assert_eq!(stored(&net, transfer, B), Some(transfer_wraps[1].clone()));
+    // The transfer issued B a fresh wrap, so B's first one is released.
+    assert_eq!(stored(&net, added, B), None);
+}
+
+// A commit keeps a carried wrap under the head that issued it and stores
+// the one it issues. Recovery provisioning carries B's wrap.
+#[test]
+fn a_commit_keeps_carried_wraps_with_their_issuing_head() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, Vec::new(), false);
+    let a = net.device(collection, A, 2);
+    let recovery = [3; 16];
+    let added = state(&genesis, &["first-add"]).head;
+    let provisioned = state(&genesis, &["first-add", "carry-provision"]).head;
+    for (name, wraps) in [
+        ("first-add", named(&["first-wrap"])),
+        ("carry-provision", named(&["carry-wrap"])),
+    ] {
+        let request = client::roster_commit(&fixture(name), &wraps).unwrap();
+        assert!(matches!(
+            a.mutate(&mut net, Operation::RosterCommit, &request),
+            Ok(Outcome::Committed(_))
+        ));
+    }
+    let stored = |net: &Net, head: Hash, recipient: Id| {
+        net.store(|tx| tx.wrap(&collection, &head, &recipient))
+    };
+    assert_eq!(stored(&net, added, B), Some(fixture("first-wrap")));
+    assert_eq!(
+        stored(&net, provisioned, recovery),
+        Some(fixture("carry-wrap"))
+    );
+}
+
+// TEST-S5-01. A retry must resend the same wraps: once the receipt is gone,
+// a stored successor with changed or missing wraps is refused, not reported
+// as committed, and the stored wrap is unchanged.
+#[test]
+fn a_retried_commit_with_other_wraps_is_refused() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, Vec::new(), false);
+    let a = net.device(collection, A, 2);
+    let add = fixture("first-add");
+    let wrap = fixture("first-wrap");
+    let added = state(&genesis, &["first-add"]).head;
+    let commit = |net: &mut Net, wraps: &[Vec<u8>]| {
+        let request = client::roster_commit(&add, wraps).unwrap();
+        a.mutate(net, Operation::RosterCommit, &request)
+    };
+    assert_eq!(
+        commit(&mut net, std::slice::from_ref(&wrap)),
+        Ok(Outcome::Committed(added))
+    );
+    net.now += 24 * 60 * 60;
+    for wraps in [vec![flip_last(wrap.clone())], vec![]] {
+        assert_eq!(commit(&mut net, &wraps), Err(client::Error::Refused));
+    }
+    assert_eq!(
+        net.store(|tx| tx.wrap(&collection, &added, &B)),
+        Some(wrap.clone())
+    );
+    assert_eq!(
+        commit(&mut net, std::slice::from_ref(&wrap)),
+        Ok(Outcome::Committed(added))
+    );
+}
+
+// TEST-S5-01. A device still listed at the head reads only its own wrap, as
+// committed by any state in the stored chain, so a joiner can read its
+// enrollment wrap after later commits. A carried wrap comes from the head
+// that issued it, a device without a commitment gets null, and a head
+// outside the chain or a device no longer listed is refused.
+#[test]
+fn wrap_read_serves_the_devices_own_wrap_from_any_state_in_its_chain() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, named(&["first-add", "carry-provision"]), false);
+    let added = state(&genesis, &["first-add"]).head;
+    let head = state(&genesis, &["first-add", "carry-provision"]).head;
+    net.store(|tx| tx.save_wrap(collection, added, B, fixture("first-wrap")));
+    let (a, b) = (net.device(collection, A, 2), net.device(collection, B, 4));
+    let read = |net: &mut Net, client: &Client<Key>, head: &Hash, recipient: &Id| {
+        client.call(
+            net,
+            Operation::WrapRead,
+            &client::wrap_read(head, recipient),
+        )
+    };
+    assert_eq!(read(&mut net, &b, &head, &B), Ok(fixture("first-wrap")));
+    assert_eq!(read(&mut net, &b, &added, &B), Ok(fixture("first-wrap")));
+    assert_eq!(read(&mut net, &b, &collection, &B), Ok(vec![0xf6]));
+    assert_eq!(read(&mut net, &a, &head, &A), Ok(vec![0xf6]));
+    assert_eq!(read(&mut net, &a, &head, &B), Err(client::Error::Refused));
+    assert_eq!(
+        read(&mut net, &b, &[0xaa; 32], &B),
+        Err(client::Error::Refused)
+    );
+
+    // A's grant predates a removal that leaves only B listed.
+    let mut net = Net::new(ORIGIN);
+    let chain = ["first-add", "transfer", "provision", "replace", "remove"];
+    let collection = net.preload(&genesis, named(&chain), false);
+    let removed = [77; 16];
+    let grant = Grant {
+        collection,
+        service_key: Key::new(2).public(),
+        scope: Scope::Device(A),
+    };
+    net.store(|tx| tx.save_grant(removed, grant));
+    let a = Client::new(ORIGIN, &ca(), removed, collection, Key::new(2)).unwrap();
+    let added = state(&genesis, &chain[..1]).head;
+    assert_eq!(read(&mut net, &a, &added, &A), Err(client::Error::Refused));
+    // Later commits superseded B's enrollment wrap, so it reads as released.
+    let b = net.device(collection, B, 4);
+    assert_eq!(read(&mut net, &b, &added, &B), Ok(vec![0xf6]));
 }

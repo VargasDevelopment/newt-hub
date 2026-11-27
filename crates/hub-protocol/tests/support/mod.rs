@@ -1,3 +1,6 @@
+#[cfg(feature = "host-verify")]
+pub mod hub;
+
 use newt_hub_protocol::crypto::{NetworkEntropy, TryCryptoRng, TryRng};
 
 /// Returns fixed bytes for a vector, or writes a partial output and fails.

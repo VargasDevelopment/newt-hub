@@ -406,7 +406,7 @@ fn a_wrap_for_a_sibling_member_with_other_keys_is_rejected() {
     assert_eq!(other.verify_wrap(&y, &[8; 16], &wrap), Err(Error::Wrap));
 }
 
-use newt_hub_protocol::roster::durable::{DurableRoster, Observation, StoreError};
+use newt_hub_protocol::roster::durable::{DurableRoster, Observation, Package, StoreError};
 use std::{
     fs,
     path::PathBuf,
@@ -474,24 +474,39 @@ fn a_lost_reply_retries_only_the_exact_durable_successor_after_reboot() {
     let genesis = fixture("genesis");
     let collection = sha256(&genesis);
     let first = fixture("first-add");
+    let package = Package {
+        successor: first.clone(),
+        wraps: vec![fixture("first-wrap")],
+    };
     let mut roster = DurableRoster::initialize(&dir.0, &collection, &genesis).unwrap();
     assert!(DurableRoster::open(&dir.0, &collection).is_err());
+    // The successor is staged only with exactly the wraps it issues.
+    for wraps in [vec![], vec![fixture("first-wrap"); 2]] {
+        assert!(matches!(
+            roster.stage(|_| Ok(Package {
+                successor: first.clone(),
+                wraps,
+            })),
+            Err(StoreError::Protocol(Error::Wrap))
+        ));
+    }
+    assert_eq!(roster.retry().unwrap(), None);
     roster
         .stage(|checkpoint| {
             assert_eq!(checkpoint.head, collection);
-            Ok(first.clone())
+            Ok(package.clone())
         })
         .unwrap();
     assert_eq!(roster.verified().unwrap().checkpoint().version, 0);
     drop(roster);
 
     let mut roster = DurableRoster::open(&dir.0, &collection).unwrap();
-    assert_eq!(roster.retry().unwrap(), Some(first.as_slice()));
+    assert_eq!(roster.retry().unwrap(), Some(&package));
     assert!(matches!(
         roster.stage(|_| panic!("signed a competing child while pending")),
         Err(StoreError::Uncertain)
     ));
-    assert_eq!(roster.retry().unwrap(), Some(first.as_slice()));
+    assert_eq!(roster.retry().unwrap(), Some(&package));
     assert_eq!(roster.observe(&first).unwrap(), Observation::Adopted);
     assert_eq!(roster.retry().unwrap(), None);
     drop(roster);
@@ -532,4 +547,32 @@ fn unknown_and_forged_heads_stay_pending_but_a_proven_fork_survives_reboot() {
         Err(StoreError::Frozen)
     ));
     assert_eq!(roster.observe(&first).unwrap(), Observation::Frozen);
+}
+
+// An oversized chain is refused on its sizes and count before anything is
+// copied, locked or saved.
+#[test]
+fn install_refuses_an_oversized_chain_before_saving() {
+    let genesis = fixture("genesis");
+    let collection = sha256(&genesis);
+    let first = fixture("first-add");
+    let large = vec![0; 64 * 1024 + 1];
+    let too_many = vec![first.as_slice(); 65];
+    for (genesis, successors) in [
+        (genesis.as_slice(), too_many.as_slice()),
+        (large.as_slice(), &[][..]),
+        (
+            genesis.as_slice(),
+            &[first.as_slice(), large.as_slice()][..],
+        ),
+    ] {
+        let dir = Scratch::new();
+        assert!(matches!(
+            DurableRoster::install(&dir.0, &collection, genesis, successors),
+            Err(StoreError::Protocol(Error::Wire(
+                newt_hub_protocol::Error::Bound
+            )))
+        ));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
 }

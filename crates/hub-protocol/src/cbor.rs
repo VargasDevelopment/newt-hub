@@ -59,6 +59,18 @@ impl<'a> Encoder<'a> {
     pub fn null(&mut self) -> Result<(), Error> {
         self.item(7, 22, &[])
     }
+
+    /// Append an item that is already encoded. The caller validates the
+    /// finished bytes against their form.
+    pub fn raw(&mut self, encoded: &[u8]) -> Result<(), Error> {
+        let remaining = &mut self.output[self.offset..];
+        remaining
+            .get_mut(..encoded.len())
+            .ok_or(Error::Space)?
+            .copy_from_slice(encoded);
+        self.offset += encoded.len();
+        Ok(())
+    }
 }
 
 fn header(major: u8, value: u64) -> ([u8; 9], usize) {
