@@ -4,6 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    string::String,
     vec::Vec,
 };
 
@@ -173,6 +174,39 @@ impl DurableRoster {
         Ok(self.snapshot.find(head)?)
     }
 
+    /// The durable signed successor at `version`, if the chain reaches it.
+    pub fn successor(&self, version: u64) -> Result<Option<&[u8]>> {
+        self.active()?;
+        let index = version
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok());
+        Ok(index
+            .and_then(|index| self.snapshot.chain.get(index))
+            .map(Vec::as_slice))
+    }
+
+    /// One book's saved sync journal, read up to `limit` bytes.
+    pub(crate) fn journal(&self, book: &[u8; 16], limit: usize) -> Result<Option<Vec<u8>>> {
+        let file = match File::open(self.directory.join(journal_name(book))) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Replace one book's sync journal under this handle's lock.
+    pub(crate) fn save_journal(&self, book: &[u8; 16], bytes: &[u8]) -> Result<()> {
+        self.active()?;
+        let name = journal_name(book);
+        replace(&self.directory, &name, &(name.clone() + ".next"), bytes)
+    }
+
     pub fn status(&self, head: &Hash) -> Result<Observation> {
         if self.frozen()? {
             return Ok(Observation::Frozen);
@@ -227,6 +261,16 @@ impl DurableRoster {
         self.uncertain = false;
         Ok(())
     }
+}
+
+fn journal_name(book: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = String::from("book-");
+    for byte in book {
+        name.push(char::from(HEX[usize::from(byte >> 4)]));
+        name.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    name
 }
 
 /// Replace `name` with `bytes` through `next`: write and sync, rename, sync

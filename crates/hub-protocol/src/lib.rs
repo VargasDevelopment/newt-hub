@@ -20,6 +20,8 @@ pub mod verify;
 ))]
 pub mod hub;
 #[cfg(feature = "client-crypto")]
+pub mod record;
+#[cfg(feature = "client-crypto")]
 pub mod roster;
 #[cfg(all(
     feature = "client-crypto",

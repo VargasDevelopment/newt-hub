@@ -8,7 +8,7 @@ use newt_hub_protocol::{
     crypto::{hmac_sha256, open_wrap, sha256},
     hub::{
         CHALLENGE_TTL, Error, Hash, Id, MAX_BODY, MAX_RELAY_MESSAGE, Operation, RELAY_TTL,
-        client::{self, Client, Outcome, Position, Signer},
+        client::{self, Binding, Client, Outcome, Position, Signer},
         service_proof,
         storage::{Grant, Record, Scope, Transaction},
     },
@@ -39,7 +39,7 @@ fn envelope(
             book,
             revision,
             predecessor,
-            writer,
+            binding: Binding::Writer(writer),
             locator: &vector("Locator", locator),
         },
     )
@@ -143,7 +143,7 @@ fn two_devices_exchange_one_reading_position_through_the_hub() {
             book,
             revision: 1,
             predecessor: None,
-            writer: roster_a.verified().unwrap().checkpoint(),
+            binding: Binding::Writer(roster_a.verified().unwrap().checkpoint()),
             locator: &locator,
         },
     )
@@ -167,7 +167,7 @@ fn two_devices_exchange_one_reading_position_through_the_hub() {
     let opened = client::open_position(&roster_b, &content_key, &book, &reply).unwrap();
     assert_eq!(opened.locator, locator);
     assert_eq!((opened.revision, opened.predecessor), (1, None));
-    assert_eq!(opened.writer, head);
+    assert_eq!(opened.binding, Binding::Writer(head));
 }
 
 // TEST-S4-01. Two independent Hub configurations, CA and pin trust, serve the

@@ -169,6 +169,8 @@ pub struct Net {
     pub lose_replies: usize,
     // Answer with these bytes instead of the Hub's reply.
     pub forged: Option<Vec<u8>>,
+    // When set, the faults above apply only to this operation.
+    pub faulty: Option<Operation>,
 }
 
 impl Net {
@@ -193,6 +195,7 @@ impl Net {
             fail_before: 0,
             lose_replies: 0,
             forged: None,
+            faulty: None,
         }
     }
 
@@ -233,11 +236,12 @@ impl Net {
 impl Transport for Net {
     fn post(&mut self, operation: Operation, body: &[u8]) -> Result<Vec<u8>, Failure> {
         let challenge = operation == Operation::Challenge;
+        let targeted = self.faulty.is_none_or(|faulty| faulty == operation);
         if !challenge {
             // Grant (17 B), challenge (34 B) and signature (66 B) wrap the request.
             self.requests
                 .push(body[1 + 17 + 34..body.len() - 66].to_vec());
-            if self.fail_before > 0 {
+            if targeted && self.fail_before > 0 {
                 self.fail_before -= 1;
                 return Err(Failure::Retryable);
             }
@@ -255,7 +259,7 @@ impl Transport for Net {
             return Ok(reply);
         }
         self.replies.push(reply.clone());
-        if self.lose_replies > 0 {
+        if targeted && self.lose_replies > 0 {
             self.lose_replies -= 1;
             return Err(Failure::Retryable);
         }

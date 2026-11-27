@@ -20,7 +20,7 @@ use newt_hub_protocol::{
     crypto::{NetworkEntropy, TryCryptoRng, TryRng, sha256},
     hub::{
         Hash, Hub, Operation,
-        client::{self, Failure, Position, Signer, Transport},
+        client::{self, Binding, Failure, Position, Signer, Transport},
     },
     roster::{Checkpoint, P256, VerifiedRoster},
 };
@@ -132,7 +132,7 @@ pub fn seal(writer: Checkpoint, book: [u8; 16], nonce: u8) -> Vec<u8> {
             book,
             revision: 1,
             predecessor: None,
-            writer,
+            binding: Binding::Writer(writer),
             locator: &vector("Locator"),
         },
     )

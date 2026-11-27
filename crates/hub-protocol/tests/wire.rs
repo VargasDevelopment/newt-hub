@@ -179,6 +179,114 @@ fn independent_book_id_sas_and_confirmation_domains() {
     }
 }
 
+// TEST-S6-01. The record API derives the independent initial keys and book
+// ID. Identical file bytes match under any name; another collection or file
+// does not.
+#[test]
+fn record_keys_and_book_id_match_the_independent_vectors() {
+    use newt_hub_protocol::record::{FileDigest, book_id, initial_keys};
+
+    let named = |label: &str| {
+        include_str!("fixtures/derivations.txt")
+            .lines()
+            .find_map(|line| line.strip_prefix(label)?.strip_prefix(' '))
+            .map(hex)
+            .unwrap()
+    };
+    let collection = sha256(&vector("Genesis", 0));
+    let keys = initial_keys(&[23; 32], &collection).unwrap();
+    assert_eq!(keys.content.as_slice(), named("initial-content-key"));
+    assert_eq!(keys.id.as_slice(), named("id-key"));
+
+    let id = book_id(&[18; 32], &collection, &[17; 32]);
+    assert_eq!(id.as_slice(), named("book-id"));
+    assert_ne!(book_id(&[18; 32], &[0; 32], &[17; 32]), id);
+    assert_ne!(book_id(&[18; 32], &collection, &[16; 32]), id);
+
+    // The streamed digest depends on the bytes alone, however they arrive.
+    let file = b"the same book under two names";
+    let mut whole = FileDigest::default();
+    whole.update(file);
+    let mut chunked = FileDigest::default();
+    file.chunks(4).for_each(|chunk| chunked.update(chunk));
+    assert_eq!(whole.finish(), chunked.finish());
+}
+
+// SPEC-RECORD-2. Sealing reproduces the independent ordinary and migrated
+// envelopes byte for byte, so both bindings encode in the specified order.
+#[test]
+fn sealing_reproduces_the_independent_envelopes() {
+    use newt_hub_protocol::{
+        hub::client::{Binding, Position, seal_position},
+        roster::Checkpoint,
+    };
+
+    let collection = sha256(&vector("Genesis", 0));
+    let book: [u8; 16] = hmac_sha256(&[18; 32], &vector("BookId", 0))[..16]
+        .try_into()
+        .unwrap();
+    let at = |head, version, epoch| Checkpoint {
+        collection,
+        head,
+        version,
+        epoch,
+    };
+    let writer = at(sha256(&vector("SignedBody", 0)), 1, 0);
+    let ordinary = seal_position(
+        &mut entropy(&[8; 12]),
+        &[7; 32],
+        &Position {
+            book,
+            revision: 1,
+            predecessor: None,
+            binding: Binding::Writer(writer),
+            locator: &vector("Locator", 0),
+        },
+    )
+    .unwrap();
+    assert_eq!(ordinary, vector("Envelope", 0));
+
+    let migration = vector("MigrationBinding", 0);
+    let core: [u8; 32] = Codec::new(&V1Bounds, p256_point)
+        .decode(MigrationBinding, &migration)
+        .unwrap()
+        .field(3)
+        .unwrap()
+        .bytes()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let migrated = |binding, predecessor| {
+        seal_position(
+            &mut entropy(&[11; 12]),
+            &[21; 32],
+            &Position {
+                book,
+                revision: 2,
+                predecessor,
+                binding,
+                locator: &vector("Locator", 0),
+            },
+        )
+    };
+    let binding = Binding::Migration {
+        parent: writer,
+        target: at([0; 32], 2, 1),
+        core,
+    };
+    let source = Some(sha256(&ordinary));
+    assert_eq!(migrated(binding, source).unwrap(), vector("Envelope", 1));
+    // A migration needs its source as the predecessor.
+    assert!(migrated(binding, None).is_err());
+    // Another adopting core gives other bytes.
+    let other = Binding::Migration {
+        parent: writer,
+        target: at([0; 32], 2, 1),
+        core: [0; 32],
+    };
+    assert_ne!(migrated(other, source).unwrap(), vector("Envelope", 1));
+}
+
 #[test]
 fn independent_low_s_signatures_cover_the_validated_preimages() {
     let codec = Codec::new(&V1Bounds, p256_point);

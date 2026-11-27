@@ -9,7 +9,7 @@ use super::{Hash, Id, Operation, codec, encode, encode_form, fixed, service_proo
 use crate::{
     Decoder,
     crypto::{NetworkEntropy, TryCryptoRng, open_record, seal_record, sha256},
-    roster::{Checkpoint, durable::DurableRoster},
+    roster::{Checkpoint, VerifiedRoster, durable::DurableRoster},
     wire::{Bounds, Form, MAX_SUCCESSORS, Name, V1Bounds},
 };
 
@@ -26,6 +26,16 @@ pub enum Error {
     Refused,
     Invalid,
     Crypto,
+    /// The record cites roster state this reader has not adopted. Fetch and
+    /// adopt the chain after the durable head, then open it again.
+    Ahead,
+    /// A proven fork froze sync.
+    Frozen,
+    /// The verified head is in an epoch whose content key this reader does
+    /// not hold yet. Open its wrap at the head first.
+    Rekey,
+    /// A local durable read or write failed.
+    Store,
 }
 
 impl From<crate::Error> for Error {
@@ -327,39 +337,86 @@ pub fn chain(reply: &[u8]) -> Result<Chain<'_>> {
     })
 }
 
-/// A reading position for one book, written by the verified `writer` state.
+/// The roster state a record is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// An ordinary write by the verified writer state.
+    Writer(Checkpoint),
+    /// A rotation's replacement of the predecessor: `target` is the adopting
+    /// state, `parent` its parent and `core` the hash of its core.
+    Migration {
+        parent: Checkpoint,
+        target: Checkpoint,
+        core: Hash,
+    },
+}
+
+impl Binding {
+    /// The state the record was written in: the writer, or the adopting
+    /// rotation.
+    pub fn state(&self) -> Checkpoint {
+        match *self {
+            Self::Writer(writer) => writer,
+            Self::Migration { target, .. } => target,
+        }
+    }
+}
+
+/// A reading position for one book under `binding`.
 pub struct Position<'a> {
     pub book: Id,
     pub revision: u32,
     pub predecessor: Option<Hash>,
-    pub writer: Checkpoint,
+    pub binding: Binding,
     pub locator: &'a [u8],
 }
 
 /// Seal a fresh envelope. A retry sends the saved bytes, never a new seal.
+/// A migration seals the original locator over its source, the predecessor.
 pub fn seal_position(
     entropy: &mut NetworkEntropy<impl TryCryptoRng>,
     content_key: &[u8; 32],
     position: &Position<'_>,
 ) -> Result<Vec<u8>> {
-    let writer = position.writer;
+    let state = position.binding.state();
     let header = encode_form(Form::RecordHeader, 256, |out| {
         out.array(9)?;
         out.uint(20)?;
         out.uint(1)?;
         out.uint(1)?;
-        out.bytes(&writer.collection)?;
+        out.bytes(&state.collection)?;
         out.bytes(&position.book)?;
         out.uint(position.revision.into())?;
-        out.uint(writer.epoch)?;
+        out.uint(state.epoch)?;
         match &position.predecessor {
             Some(digest) => out.bytes(digest)?,
             None => out.null()?,
         }
-        out.array(3)?;
-        out.uint(21)?;
-        out.uint(writer.version)?;
-        out.bytes(&writer.head)
+        match (position.binding, &position.predecessor) {
+            (Binding::Writer(writer), _) => {
+                out.array(3)?;
+                out.uint(21)?;
+                out.uint(writer.version)?;
+                out.bytes(&writer.head)
+            }
+            (
+                Binding::Migration {
+                    parent,
+                    target,
+                    core,
+                },
+                Some(source),
+            ) => {
+                out.array(6)?;
+                out.uint(22)?;
+                out.uint(parent.version)?;
+                out.bytes(&parent.head)?;
+                out.uint(target.version)?;
+                out.bytes(&core)?;
+                out.bytes(source)
+            }
+            (Binding::Migration { .. }, None) => Err(crate::Error::Schema),
+        }
     })?;
     let mut bucket = vec![0; V1Bounds.record_bucket()];
     codec().pad_locator(position.locator, &mut bucket)?;
@@ -379,43 +436,86 @@ pub fn seal_position(
 pub struct Opened {
     pub revision: u32,
     pub predecessor: Option<Hash>,
-    pub writer: Checkpoint,
+    pub binding: Binding,
     pub locator: Vec<u8>,
+    /// SHA-256 of the complete envelope.
+    pub digest: Hash,
 }
 
-/// Open a live envelope for `book`. The cited writer must be a same-epoch
-/// state at or before the durable verified head; the Hub's word is not enough.
+/// Open a live envelope for `book` in the durable head's epoch. An ordinary
+/// writer must be a same-epoch state at or before the head. A migrated record
+/// must be the exact replacement its adopting rotation's signed manifest
+/// lists for the predecessor. The Hub's word is not enough for either.
 pub fn open_position(
     roster: &DurableRoster,
     content_key: &[u8; 32],
     book: &Id,
-    envelope: &[u8],
+    bytes: &[u8],
 ) -> Result<Opened> {
-    let envelope = codec().decode(Form::Envelope, envelope)?;
+    let envelope = codec().decode(Form::Envelope, bytes)?;
+    let digest = sha256(bytes);
     let header = envelope.field(0)?.view(Form::RecordHeader);
     let field = |index| header.field(index);
     let head = roster.verified().map_err(|_| Error::Refused)?.checkpoint();
-    let binding = header.named(Name::Binding)?;
-    if Some(binding.tag()?) != Form::OrdinaryBinding.tag() {
-        return Err(Error::Refused);
-    }
-    let binding = binding.view(Form::OrdinaryBinding);
-    let cited: Hash = fixed(binding.field(1)?)?;
-    let writer = roster
-        .find(&cited)
-        .map_err(|_| Error::Refused)?
-        .ok_or(Error::Refused)?
-        .checkpoint();
     let epoch = field(5)?.uint()?;
+    if epoch > head.epoch {
+        return Err(Error::Ahead);
+    }
     if fixed::<32>(field(2)?).ok() != Some(head.collection)
         || fixed::<16>(field(3)?).ok().as_ref() != Some(book)
         || epoch != head.epoch
-        || writer.epoch != epoch
-        || binding.field(0)?.uint()? != writer.version
     {
         return Err(Error::Refused);
     }
+    let revision = u32::try_from(field(4)?.uint()?).map_err(|_| Error::Invalid)?;
     let predecessor = field(6)?;
+    let predecessor = if predecessor.is_null() {
+        None
+    } else {
+        Some(fixed(predecessor)?)
+    };
+    let binding = header.named(Name::Binding)?;
+    let binding = if Some(binding.tag()?) == Form::OrdinaryBinding.tag() {
+        let binding = binding.view(Form::OrdinaryBinding);
+        let writer = known(roster, &fixed(binding.field(1)?)?)?.checkpoint();
+        if writer.epoch != epoch || binding.field(0)?.uint()? != writer.version {
+            return Err(Error::Refused);
+        }
+        Binding::Writer(writer)
+    } else {
+        let binding = binding.view(Form::MigrationBinding);
+        let parent = known(roster, &fixed(binding.field(1)?)?)?;
+        let core: Hash = fixed(binding.field(3)?)?;
+        let version = binding.field(2)?.uint()?;
+        if binding.field(0)?.uint()? != parent.checkpoint().version
+            || parent.checkpoint().version.checked_add(1) != Some(version)
+        {
+            return Err(Error::Refused);
+        }
+        let signed = roster
+            .successor(version)
+            .map_err(|_| Error::Refused)?
+            .ok_or(Error::Ahead)?;
+        let state = parent.advance(signed).map_err(|_| Error::Refused)?;
+        let target = state.checkpoint();
+        // The source equals the predecessor; the codec has checked that.
+        let source = (
+            book,
+            revision.checked_sub(1).ok_or(Error::Refused)?,
+            predecessor.ok_or(Error::Refused)?,
+        );
+        if state.core_hash() != Some(core)
+            || target.epoch != epoch
+            || !replaces(signed, source, &digest)?
+        {
+            return Err(Error::Refused);
+        }
+        Binding::Migration {
+            parent: parent.checkpoint(),
+            target,
+            core,
+        }
+    };
     let nonce: [u8; 12] = fixed(envelope.field(1)?)?;
     let tag: [u8; 16] = fixed(envelope.field(3)?)?;
     let mut bucket = envelope.field(2)?.bytes()?.to_vec();
@@ -423,13 +523,82 @@ pub fn open_position(
         .map_err(|_| Error::Crypto)?;
     let locator = codec().unpad_locator(&bucket)?.to_vec();
     Ok(Opened {
-        revision: u32::try_from(field(4)?.uint()?).map_err(|_| Error::Invalid)?,
-        predecessor: if predecessor.is_null() {
-            None
-        } else {
-            Some(fixed(predecessor)?)
-        },
-        writer,
+        revision,
+        predecessor,
+        binding,
         locator,
+        digest,
     })
+}
+
+/// A cited state at or before the durable head, or `Ahead` for one this
+/// reader has not adopted.
+fn known(roster: &DurableRoster, head: &Hash) -> Result<VerifiedRoster> {
+    roster
+        .find(head)
+        .map_err(|_| Error::Refused)?
+        .ok_or(Error::Ahead)
+}
+
+/// One manifest outcome for a book's source record: the replacement's
+/// digest, or the canonical drop that stands in for it. Either is the
+/// source's next revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Replaced(Hash),
+    Dropped(Hash),
+}
+
+/// A manifest row: the frozen source's revision and digest, and its edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub revision: u32,
+    pub digest: Hash,
+    pub edge: Edge,
+}
+
+/// The row a rotation's signed manifest lists for `book`, or None if it
+/// lists none or the successor is no rotation.
+pub fn manifest_entry(signed: &[u8], book: &Id) -> Result<Option<Entry>> {
+    let codec = codec();
+    let successor = codec.decode(Form::SignedSuccessor, signed)?;
+    let manifest = successor.field(0)?.view(Form::SignedBody).field(2)?;
+    if manifest.is_null() {
+        return Ok(None);
+    }
+    for row in manifest
+        .view(Form::RotationManifest)
+        .named(Name::Rows)?
+        .items()?
+    {
+        let row = row?.view(Form::ManifestRow);
+        let source = row.named(Name::Source)?.view(Form::InventoryRow);
+        if source.named(Name::Id)?.bytes()? != book {
+            continue;
+        }
+        let replacement = row.named(Name::Replacement)?;
+        let edge = if replacement.is_null() {
+            let mut drop = [0; 128];
+            let drop = codec
+                .rebuild_drop(row.encoded(), &mut drop)?
+                .ok_or(Error::Invalid)?;
+            Edge::Dropped(sha256(drop))
+        } else {
+            Edge::Replaced(fixed(replacement)?)
+        };
+        return Ok(Some(Entry {
+            revision: u32::try_from(source.named(Name::Revision)?.uint()?)
+                .map_err(|_| Error::Invalid)?,
+            digest: fixed(source.named(Name::Digest)?)?,
+            edge,
+        }));
+    }
+    Ok(None)
+}
+
+fn replaces(signed: &[u8], source: (&Id, u32, Hash), digest: &Hash) -> Result<bool> {
+    let (book, revision, from) = source;
+    Ok(manifest_entry(signed, book)?.is_some_and(|entry| {
+        entry.revision == revision && entry.digest == from && entry.edge == Edge::Replaced(*digest)
+    }))
 }

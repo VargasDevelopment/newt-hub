@@ -6,6 +6,7 @@ pub mod client;
 pub mod pairing;
 mod request;
 pub mod storage;
+pub mod sync;
 
 use std::{string::String, vec, vec::Vec};
 

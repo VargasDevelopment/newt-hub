@@ -1,0 +1,820 @@
+#![cfg(all(feature = "client-crypto", feature = "host-verify"))]
+
+#[allow(dead_code)]
+mod support;
+
+use std::{fs, path::PathBuf};
+
+use support::hub::*;
+
+use newt_hub_protocol::{
+    crypto::{open_record, sha256},
+    hub::{
+        Hash, Id, Operation,
+        client::{self, Binding, Client, Error, Outcome, Position},
+        storage::{Record, Transaction},
+        sync::{Journal, Session},
+    },
+    record::{Settle, Verdict},
+    roster::{Checkpoint, P256, VerifiedRoster, durable::DurableRoster},
+    wire::{Form, View},
+};
+
+const C: Id = [7; 16];
+const BOOKS: [Id; 5] = [[0x41; 16], [0x42; 16], [0x43; 16], [0x44; 16], [0x45; 16]];
+// A synthetic loss reason code for signed drops.
+const LOST: u64 = 1;
+
+fn locator(index: usize) -> Vec<u8> {
+    vector("Locator", index)
+}
+
+/// A device descriptor with an arbitrary canonical wrap key.
+fn member(id: Id, signing: u8, wrap: u8) -> Vec<u8> {
+    cbor(|out| {
+        out.array(5)?;
+        out.bytes(&id)?;
+        out.uint(2)?;
+        out.bytes(&Key::new(signing).public())?;
+        out.bytes(&Key::new(signing + 1).public())?;
+        out.bytes(&[wrap; 32])
+    })
+}
+
+/// The collection's authority and its Hub. Test-only rotations are loaded
+/// straight into Hub storage, as a cutover will publish them, with every
+/// live record migrated under the new content key or dropped.
+struct World {
+    net: Net,
+    genesis: Vec<u8>,
+    chain: Vec<Vec<u8>>,
+    devices: Vec<Vec<u8>>,
+    commitments: Vec<(Id, u64, Hash)>,
+    /// The content key of each epoch.
+    keys: Vec<[u8; 32]>,
+    a: Client<Key>,
+    b: Client<Key>,
+}
+
+impl World {
+    /// A and B after the first add, in epoch zero.
+    fn new() -> Self {
+        let genesis = fixture("genesis");
+        let add = fixture("first-add");
+        let signed = codec().decode(Form::SignedSuccessor, &add).unwrap();
+        let body = nested(&signed, 0, Form::SignedBody);
+        let devices = nested(&body, 0, Form::Core).field(7).unwrap();
+        let devices = devices
+            .items()
+            .unwrap()
+            .map(|device| device.unwrap().encoded().to_vec())
+            .collect();
+        let commitments = body
+            .field(1)
+            .unwrap()
+            .items()
+            .unwrap()
+            .map(|row| {
+                let row = codec()
+                    .decode(Form::Commitment, row.unwrap().encoded())
+                    .unwrap();
+                let field = |index| row.field(index).unwrap();
+                (
+                    field(0).bytes().unwrap().try_into().unwrap(),
+                    field(1).uint().unwrap(),
+                    field(2).bytes().unwrap().try_into().unwrap(),
+                )
+            })
+            .collect();
+        let mut net = Net::new(ORIGIN);
+        let collection = net.preload(&genesis, vec![add.clone()], false);
+        let a = net.device(collection, A, 2);
+        let b = net.device(collection, B, 4);
+        Self {
+            net,
+            genesis,
+            chain: vec![add],
+            devices,
+            commitments,
+            keys: vec![[2; 32]],
+            a,
+            b,
+        }
+    }
+
+    fn collection(&self) -> Hash {
+        sha256(&self.genesis)
+    }
+
+    fn head(&self) -> VerifiedRoster {
+        self.chain.iter().fold(
+            VerifiedRoster::genesis(P256::HOST, &self.collection(), &self.genesis).unwrap(),
+            |state, signed| state.advance(signed).unwrap(),
+        )
+    }
+
+    fn epoch(&self) -> u64 {
+        self.head().checkpoint().epoch
+    }
+
+    /// B's durable roster at the first add.
+    fn reader(&self) -> (Scratch, DurableRoster) {
+        let dir = Scratch::new();
+        let roster =
+            DurableRoster::install(&dir.0, &self.collection(), &self.genesis, &[&self.chain[0]])
+                .unwrap();
+        (dir, roster)
+    }
+
+    fn reboot(&self, dir: &Scratch, roster: DurableRoster) -> DurableRoster {
+        drop(roster);
+        DurableRoster::open(&dir.0, &self.collection()).unwrap()
+    }
+
+    /// B's sync session with the content key of `epoch`.
+    fn b<'a>(&'a mut self, roster: &'a mut DurableRoster, epoch: u64) -> Session<'a, Key, Net> {
+        Session {
+            client: &self.b,
+            transport: &mut self.net,
+            roster,
+            epoch,
+            content_key: &self.keys[epoch as usize],
+        }
+    }
+
+    /// Sign `core` as the authority with `manifest` and store it on the Hub.
+    fn commit(&mut self, core: Vec<u8>, manifest: Option<&[u8]>) -> Checkpoint {
+        let signed = sign(&core, &self.commitments, manifest, &Key::new(1));
+        let state = self.head().advance(&signed).unwrap();
+        self.chain.push(signed);
+        self.net.preload(&self.genesis, self.chain.clone(), false);
+        state.checkpoint()
+    }
+
+    /// Add device `id` in the current epoch.
+    fn add(&mut self, id: Id, signing: u8) {
+        let at = self.head().checkpoint();
+        self.devices.push(member(id, signing, signing));
+        self.devices.sort();
+        self.commitments.push((id, at.version + 1, [0x33; 32]));
+        self.commitments.sort();
+        let devices: Vec<&[u8]> = self.devices.iter().map(Vec::as_slice).collect();
+        self.commit(core(&at, 1, &devices, None), None);
+    }
+
+    /// Remove device `id`: a rotation whose signed manifest carries every
+    /// live record in `books` into the new epoch, except `drops`.
+    fn remove(&mut self, id: Id, books: &[Id], drops: &[Id]) {
+        let parent = self.head().checkpoint();
+        self.devices.retain(|device| device[2..18] != id);
+        let devices: Vec<&[u8]> = self.devices.iter().map(Vec::as_slice).collect();
+        let core = core(&parent, 2, &devices, None);
+        let target = Checkpoint {
+            version: parent.version + 1,
+            epoch: parent.epoch + 1,
+            ..parent
+        };
+        let key = [0x40 + target.epoch as u8; 32];
+        let mut books = books.to_vec();
+        books.sort();
+        let mut rows = Vec::new();
+        let mut migrated = Vec::new();
+        for book in books {
+            let Some(source) = self.record(&book) else {
+                continue;
+            };
+            let replacement = (!drops.contains(&book)).then(|| {
+                client::seal_position(
+                    &mut fresh(u64::from(book[0]) << 8 | target.version),
+                    &key,
+                    &Position {
+                        book,
+                        revision: source.revision + 1,
+                        predecessor: Some(source.digest),
+                        binding: Binding::Migration {
+                            parent,
+                            target,
+                            core: sha256(&core),
+                        },
+                        locator: &self.open(&source.envelope, parent.epoch),
+                    },
+                )
+                .unwrap()
+            });
+            rows.push(cbor(|out| {
+                out.array(3)?;
+                out.array(3)?;
+                out.bytes(&book)?;
+                out.uint(source.revision.into())?;
+                out.bytes(&source.digest)?;
+                match &replacement {
+                    Some(envelope) => {
+                        out.bytes(&sha256(envelope))?;
+                        out.null()
+                    }
+                    None => {
+                        out.null()?;
+                        out.uint(LOST)
+                    }
+                }
+            }));
+            if let Some(envelope) = replacement {
+                migrated.push((book, envelope));
+            }
+        }
+        let manifest = cbor(|out| {
+            out.array(2)?;
+            out.uint(24)?;
+            out.array(rows.len())?;
+            rows.iter().try_for_each(|row| out.raw(row))
+        });
+        self.commitments = self
+            .devices
+            .iter()
+            .map(|device| {
+                (
+                    device[2..18].try_into().unwrap(),
+                    target.version,
+                    [0x34; 32],
+                )
+            })
+            .collect();
+        self.commit(core, Some(&manifest));
+        self.keys.push(key);
+        let records = migrated
+            .into_iter()
+            .map(|(book, envelope)| (book, Self::stored(envelope)))
+            .collect();
+        self.republish(records);
+    }
+
+    /// A fresh Hub holding the current chain and exactly `records`: the
+    /// cutover's new live set, or a Hub that withholds a record.
+    fn republish(&mut self, records: Vec<(Id, Record)>) {
+        let mut net = Net::new(ORIGIN);
+        let collection = net.preload(&self.genesis, self.chain.clone(), false);
+        for (book, record) in records {
+            net.store(|tx| tx.save_record(collection, book, record));
+        }
+        self.a = net.device(collection, A, 2);
+        self.b = net.device(collection, B, 4);
+        self.net = net;
+    }
+
+    fn withhold(&mut self, book: &Id, books: &[Id]) {
+        let records = books
+            .iter()
+            .filter(|other| *other != book)
+            .filter_map(|other| Some((*other, self.record(other)?)))
+            .collect();
+        self.republish(records);
+    }
+
+    fn record(&self, book: &Id) -> Option<Record> {
+        let collection = self.collection();
+        self.net.store(|tx| tx.record(&collection, book))
+    }
+
+    fn stored(envelope: Vec<u8>) -> Record {
+        let header = codec().decode(Form::Envelope, &envelope).unwrap();
+        let header = nested(&header, 0, Form::RecordHeader);
+        Record {
+            revision: header.field(4).unwrap().uint().unwrap() as u32,
+            digest: sha256(&envelope),
+            envelope,
+        }
+    }
+
+    /// Store `envelope` as the live record directly, as a misbehaving Hub
+    /// would.
+    fn plant(&mut self, book: Id, envelope: Vec<u8>) {
+        let collection = self.collection();
+        self.net
+            .store(|tx| tx.save_record(collection, book, Self::stored(envelope)));
+    }
+
+    /// The locator sealed in `envelope` under the key of `epoch`.
+    fn open(&self, envelope: &[u8], epoch: u64) -> Vec<u8> {
+        let view = codec().decode(Form::Envelope, envelope).unwrap();
+        let field = |index| view.field(index).unwrap();
+        let mut bucket = field(2).bytes().unwrap().to_vec();
+        open_record(
+            &self.keys[epoch as usize],
+            field(1).bytes().unwrap().try_into().unwrap(),
+            field(0).encoded(),
+            field(3).bytes().unwrap().try_into().unwrap(),
+            &mut bucket,
+        )
+        .unwrap();
+        codec().unpad_locator(&bucket).unwrap().to_vec()
+    }
+
+    /// A's envelope for `book` at the head, over the live record.
+    fn seal(&self, book: Id, locator: &[u8], seed: u64) -> Vec<u8> {
+        let live = self.record(&book);
+        self.seal_at(
+            book,
+            live.as_ref().map(|record| (record.revision, record.digest)),
+            locator,
+            seed,
+        )
+    }
+
+    fn seal_at(&self, book: Id, base: Option<(u32, Hash)>, locator: &[u8], seed: u64) -> Vec<u8> {
+        client::seal_position(
+            &mut fresh(seed),
+            &self.keys[self.epoch() as usize],
+            &Position {
+                book,
+                revision: base.map_or(1, |(revision, _)| revision + 1),
+                predecessor: base.map(|(_, digest)| digest),
+                binding: Binding::Writer(self.head().checkpoint()),
+                locator,
+            },
+        )
+        .unwrap()
+    }
+
+    /// A writes the next revision of `book` through the Hub.
+    fn write(&mut self, book: Id, locator: &[u8], seed: u64) -> Hash {
+        let envelope = self.seal(book, locator, seed);
+        let base = self.record(&book).map(|record| record.revision);
+        let request = client::record_cas(base, &envelope).unwrap();
+        assert_eq!(
+            self.a.mutate(&mut self.net, Operation::RecordCas, &request),
+            Ok(Outcome::Committed(sha256(&envelope)))
+        );
+        sha256(&envelope)
+    }
+
+    /// Make the next `count` requests of `operation` fail before the Hub,
+    /// or lose their replies after it.
+    fn fault(&mut self, operation: Operation, fail_before: usize, lose_replies: usize) {
+        self.net.faulty = Some(operation);
+        self.net.fail_before = fail_before;
+        self.net.lose_replies = lose_replies;
+    }
+
+    /// The envelopes of every record/cas request sent so far.
+    fn sent(&self) -> Vec<Vec<u8>> {
+        self.net
+            .requests
+            .iter()
+            .filter_map(|request| {
+                let envelope = request.strip_prefix(&[0x82])?.get(1..)?;
+                codec().decode(Form::Envelope, envelope).ok()?;
+                Some(envelope.to_vec())
+            })
+            .collect()
+    }
+}
+
+/// A nested canonical object, decoded as its own form.
+fn nested<'a>(view: &View<'a>, index: usize, form: Form) -> View<'a> {
+    codec()
+        .decode(form, view.field(index).unwrap().encoded())
+        .unwrap()
+}
+
+fn journal_path(dir: &Scratch, book: &Id) -> PathBuf {
+    let hex: String = book.iter().map(|byte| format!("{byte:02x}")).collect();
+    dir.0.join(format!("book-{hex}"))
+}
+
+/// The saved upload's envelope.
+fn saved(journal: &Journal) -> Vec<u8> {
+    journal.intent.as_ref().unwrap().envelope.clone()
+}
+
+// TEST-S6-01. Each live record is judged against the verified observation:
+// a repeat, a successor, the same revision with another digest, a
+// regression, a gap and absence. Only a new record or a successor moves the
+// observation, and it is durable before the verdict returns: a cut before
+// the save judges the record new again. A gap waits for review. The header
+// is authenticated.
+#[test]
+fn observations_follow_verified_records_and_survive_a_cut() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    let (dir, mut roster) = world.reader();
+    let observe = |world: &mut World, roster: &mut DurableRoster| world.b(roster, 0).observe(&book);
+    let observed = |world: &mut World, roster: &mut DurableRoster| {
+        let journal = world.b(roster, 0).journal(&book).unwrap();
+        journal.observed.map(|seen| (seen.revision, seen.digest))
+    };
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Nothing));
+
+    let first = world.write(book, &locator(0), 1);
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::New));
+    // A cut before the journal replacement leaves no observation.
+    fs::remove_file(journal_path(&dir, &book)).unwrap();
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::New));
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Repeat));
+
+    let second = world.write(book, &locator(1), 2);
+    let tampered = world.seal_at(book, Some((1, first)), &locator(0), 3);
+    let live = world.record(&book).unwrap();
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Successor));
+    assert_eq!(observed(&mut world, &mut roster), Some((2, second)));
+
+    world.plant(book, tampered);
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Conflict));
+    world.plant(book, world.seal_at(book, None, &locator(0), 4));
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Regression));
+    world.plant(
+        book,
+        world.seal_at(book, Some((3, [9; 32])), &locator(0), 5),
+    );
+    for _ in 0..2 {
+        assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Gap));
+    }
+    world.withhold(&book, &BOOKS);
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Absent));
+    assert_eq!(observed(&mut world, &mut roster), Some((2, second)));
+
+    // The revision is in the authenticated header: another revision's
+    // header on these ciphertext bytes does not open.
+    let mut forged = live.envelope.clone();
+    let other = world.seal_at(book, Some((2, first)), &locator(1), 2);
+    let header = |bytes: &[u8]| {
+        let view = codec().decode(Form::Envelope, bytes).unwrap();
+        view.field(0).unwrap().encoded().to_vec()
+    };
+    let (mine, theirs) = (header(&forged), header(&other));
+    assert_eq!(mine.len(), theirs.len());
+    let at = forged
+        .windows(mine.len())
+        .position(|window| window == mine)
+        .unwrap();
+    forged[at..at + mine.len()].copy_from_slice(&theirs);
+    world.plant(book, forged);
+    assert_eq!(observe(&mut world, &mut roster), Err(Error::Crypto));
+}
+
+// TEST-S6-01. A damaged journal is refused, never read as an empty one that
+// would judge the next record new or drop a saved upload.
+#[test]
+fn a_damaged_journal_is_refused() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    let (dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    let path = journal_path(&dir, &book);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[5] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Err(Error::Store));
+}
+
+// TEST-S6-02. A saved upload settles from the record read back. A lost
+// reply after the commit confirms without another send; a send lost before
+// the Hub retries the exact saved bytes, which still apply after an add.
+#[test]
+fn a_saved_upload_settles_after_lost_replies_and_an_add() {
+    let [replied, unsent, ..] = BOOKS;
+    let mut world = World::new();
+    let (dir, mut roster) = world.reader();
+
+    world.fault(Operation::RecordCas, 0, 4);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &replied, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(2), &unsent, &locator(1));
+    assert_eq!(upload, Err(Error::Pending));
+    let journals = [replied, unsent].map(|book| world.b(&mut roster, 0).journal(&book).unwrap());
+    world.add(C, 7);
+
+    let mut roster = world.reboot(&dir, roster);
+    let sent = world.sent().len();
+    assert_eq!(
+        world.b(&mut roster, 0).reconcile(&mut fresh(3), &replied),
+        Ok(Some(Settle::Confirmed))
+    );
+    assert_eq!(world.sent().len(), sent);
+    assert_eq!(
+        world.b(&mut roster, 0).reconcile(&mut fresh(4), &unsent),
+        Ok(Some(Settle::Confirmed))
+    );
+    assert_eq!(world.sent()[sent..], [saved(&journals[1])]);
+    for (book, journal) in [replied, unsent].iter().zip(&journals) {
+        let digest = sha256(&saved(journal));
+        assert_eq!(world.record(book).unwrap().digest, digest);
+        let settled = world.b(&mut roster, 0).journal(book).unwrap();
+        assert_eq!(settled.intent, None);
+        assert_eq!(settled.observed.map(|seen| seen.digest), Some(digest));
+    }
+}
+
+// TEST-S6-02. An upload the Hub accepted before an add and two consecutive
+// rotations confirms from the signed sources after a reboot, even under a
+// later edit by A, which is then judged as an ordinary successor of the
+// migrated copy.
+#[test]
+fn an_accepted_upload_confirms_from_signed_migrations() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 0, 4);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+
+    world.add(X, 9);
+    world.remove(C, &BOOKS, &[]);
+    world.remove(X, &BOOKS, &[]);
+    let migrated = world.record(&book).unwrap();
+    assert_eq!(migrated.revision, 3);
+    world.write(book, &locator(1), 2);
+
+    // The rotations are adopted durably before the old key is refused.
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(
+        world.b(&mut roster, 0).reconcile(&mut fresh(3), &book),
+        Err(Error::Rekey)
+    );
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(roster.verified().unwrap().checkpoint().epoch, 2);
+    assert_eq!(
+        world.b(&mut roster, 2).reconcile(&mut fresh(4), &book),
+        Ok(Some(Settle::Confirmed))
+    );
+    let journal = world.b(&mut roster, 2).journal(&book).unwrap();
+    assert_eq!(journal.intent, None);
+    let seen = journal.observed.unwrap();
+    assert_eq!((seen.revision, seen.digest), (3, migrated.digest));
+    assert_eq!(
+        world.b(&mut roster, 2).observe(&book),
+        Ok(Verdict::Successor)
+    );
+}
+
+// TEST-S6-02. After a rotation migrates the saved upload's base, B reboots
+// holding only the new key and reseals the saved locator at the next
+// revision over the migrated copy, without a prompt. The reseal replaces the
+// journal before it is sent: a cut after the replacement retries exactly
+// those bytes; a cut before it reseals afresh.
+#[test]
+fn a_migrated_base_reseals_the_saved_locator_after_the_key_is_retired() {
+    let [after, before, ..] = BOOKS;
+    let mut world = World::new();
+    world.add(C, 7);
+    let (dir, mut roster) = world.reader();
+    for (seed, book) in [after, before].into_iter().enumerate() {
+        world.write(book, &locator(0), seed as u64);
+        assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload = world
+            .b(&mut roster, 0)
+            .upload(&mut fresh(10), &book, &locator(1));
+        assert_eq!(upload, Err(Error::Pending));
+    }
+    world.remove(C, &BOOKS, &[]);
+    let mut roster = world.reboot(&dir, roster);
+
+    for book in [after, before] {
+        let old = fs::read(journal_path(&dir, &book)).unwrap();
+        let base = world.record(&book).unwrap();
+        world.fault(Operation::RecordCas, 4, 0);
+        let settle = world.b(&mut roster, 1).reconcile(&mut fresh(20), &book);
+        assert_eq!(settle, Err(Error::Pending));
+        let resealed = saved(&world.b(&mut roster, 1).journal(&book).unwrap());
+        let record = World::stored(resealed.clone());
+        assert_eq!(record.revision, 3);
+        if book == before {
+            fs::write(journal_path(&dir, &book), old).unwrap();
+        }
+        let mut rebooted = world.reboot(&dir, roster);
+        assert_eq!(
+            world.b(&mut rebooted, 1).reconcile(&mut fresh(30), &book),
+            Ok(Some(Settle::Confirmed))
+        );
+        roster = rebooted;
+        let live = world.record(&book).unwrap();
+        assert_eq!(live.digest == record.digest, book == after);
+        assert_eq!(world.sent().last(), Some(&live.envelope));
+        assert_eq!(world.open(&live.envelope, 1), locator(1));
+        let header = codec().decode(Form::Envelope, &live.envelope).unwrap();
+        let header = nested(&header, 0, Form::RecordHeader);
+        assert_eq!(header.field(6).unwrap().bytes().unwrap(), base.digest);
+    }
+}
+
+// TEST-S6-02 and TEST-S6-04. A competing edit, before or after a rotation,
+// and a signed drop of the base go to reader choice; nothing is sent. A
+// withheld record or an unreachable chain leaves the intent unconfirmed.
+#[test]
+fn competing_records_and_missing_evidence_keep_the_intent() {
+    let [same, edited, dropped, withheld, ..] = BOOKS;
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    for (seed, book) in [same, edited, dropped, withheld].into_iter().enumerate() {
+        world.write(book, &locator(0), seed as u64);
+        assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload = world
+            .b(&mut roster, 0)
+            .upload(&mut fresh(10), &book, &locator(1));
+        assert_eq!(upload, Err(Error::Pending));
+    }
+    let journals = BOOKS.map(|book| world.b(&mut roster, 0).journal(&book).unwrap());
+    world.write(same, &locator(1), 20);
+    world.write(edited, &locator(1), 21);
+    let sent = world.sent().len();
+    assert_eq!(
+        world.b(&mut roster, 0).reconcile(&mut fresh(1), &same),
+        Ok(Some(Settle::Choice))
+    );
+    assert_eq!(world.sent().len(), sent);
+
+    world.remove(C, &BOOKS, &[dropped]);
+    world.withhold(&withheld, &BOOKS);
+    let reconcile = |world: &mut World, roster: &mut DurableRoster, book| {
+        world.b(roster, 1).reconcile(&mut fresh(2), &book)
+    };
+    assert_eq!(
+        reconcile(&mut world, &mut roster, edited),
+        Ok(Some(Settle::Choice))
+    );
+    assert_eq!(
+        reconcile(&mut world, &mut roster, dropped),
+        Ok(Some(Settle::Choice))
+    );
+    assert_eq!(
+        reconcile(&mut world, &mut roster, withheld),
+        Ok(Some(Settle::Unconfirmed))
+    );
+    world.fault(Operation::RosterRead, 4, 0);
+    assert_eq!(
+        reconcile(&mut world, &mut roster, edited),
+        Err(Error::Pending)
+    );
+    assert!(world.sent().is_empty());
+    for (book, journal) in BOOKS.iter().zip(&journals) {
+        assert_eq!(&world.b(&mut roster, 1).journal(book).unwrap(), journal);
+    }
+}
+
+// TEST-S6-03. A record citing a newer same-epoch head or a newer adopting
+// rotation is judged only after B fetches and durably adopts that state. A
+// head the Hub cannot prove stays pending, an alternate valid child freezes
+// sync, and an old-epoch record is refused after the rotation.
+#[test]
+fn records_citing_newer_state_are_judged_after_adoption() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    let (dir, mut roster) = world.reader();
+    world.add(C, 7);
+    world.write(book, &locator(0), 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(roster.verified().unwrap().checkpoint().version, 2);
+
+    let old = world.record(&book).unwrap();
+    world.remove(C, &BOOKS, &[]);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Err(Error::Rekey));
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(
+        world.b(&mut roster, 1).observe(&book),
+        Ok(Verdict::Migrated)
+    );
+    world.plant(book, old.envelope);
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Err(Error::Refused));
+
+    // A writer head the Hub's chain does not contain, then one whose
+    // successor is signed by a non-member.
+    let head = roster.verified().unwrap().checkpoint();
+    let unknown = Checkpoint {
+        head: [0x77; 32],
+        version: head.version + 1,
+        ..head
+    };
+    let ahead = |world: &World, writer| {
+        client::seal_position(
+            &mut fresh(5),
+            &world.keys[1],
+            &Position {
+                book,
+                revision: 3,
+                predecessor: Some(world.record(&book).unwrap().digest),
+                binding: Binding::Writer(writer),
+                locator: &locator(1),
+            },
+        )
+        .unwrap()
+    };
+    world.plant(book, ahead(&world, unknown));
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Err(Error::Pending));
+    let devices: Vec<&[u8]> = world.devices.iter().map(Vec::as_slice).collect();
+    let forged = sign(
+        &core(&head, 1, &devices, None),
+        &world.commitments,
+        None,
+        &Key::new(9),
+    );
+    let mut chain = world.chain.clone();
+    chain.push(forged.clone());
+    world.net.preload(&world.genesis, chain, false);
+    assert_eq!(world.b(&mut roster, 1).catch_up(), Err(Error::Pending));
+    assert_eq!(roster.verified().unwrap().checkpoint(), head);
+
+    // An alternate valid child at B's head version proves a fork.
+    let mut fork = World::new();
+    fork.add(C, 7);
+    fork.add(X, 9);
+    world.net.preload(&world.genesis, fork.chain.clone(), false);
+    assert_eq!(world.b(&mut roster, 1).catch_up(), Err(Error::Frozen));
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Err(Error::Frozen));
+}
+
+// TEST-S6-04. First uploads across a removal. One accepted before the fence
+// confirms from the signed source. One the Hub never saw reseals at the
+// first revision on verified absence, and a cut after its journal
+// replacement retries those bytes. A competing creation migrated by the
+// rotation or a signed drop goes to reader choice. An unreachable chain
+// leaves the intent unconfirmed.
+#[test]
+fn first_uploads_across_a_removal() {
+    let [accepted, absent, created, dropped, unreachable] = BOOKS;
+    let mut world = World::new();
+    world.add(C, 7);
+    let (dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 0, 4);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &accepted, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+    for book in [absent, created, dropped, unreachable] {
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload = world
+            .b(&mut roster, 0)
+            .upload(&mut fresh(2), &book, &locator(1));
+        assert_eq!(upload, Err(Error::Pending));
+    }
+    world.write(created, &locator(0), 3);
+    world.write(dropped, &locator(0), 4);
+    let accepted_digest = world.record(&accepted).unwrap().digest;
+    world.remove(C, &BOOKS, &[dropped]);
+    let mut roster = world.reboot(&dir, roster);
+    let reconcile = |world: &mut World, roster: &mut DurableRoster, book| {
+        world.b(roster, 1).reconcile(&mut fresh(5), &book)
+    };
+
+    assert_eq!(
+        reconcile(&mut world, &mut roster, accepted),
+        Ok(Some(Settle::Confirmed))
+    );
+    let seen = world
+        .b(&mut roster, 1)
+        .journal(&accepted)
+        .unwrap()
+        .observed
+        .unwrap();
+    assert_eq!(seen.revision, 2);
+    assert_ne!(seen.digest, accepted_digest);
+    assert_eq!(
+        Some(seen.digest),
+        world.record(&accepted).map(|record| record.digest)
+    );
+
+    world.fault(Operation::RecordCas, 4, 0);
+    assert_eq!(
+        reconcile(&mut world, &mut roster, absent),
+        Err(Error::Pending)
+    );
+    let resealed = saved(&world.b(&mut roster, 1).journal(&absent).unwrap());
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(
+        reconcile(&mut world, &mut roster, absent),
+        Ok(Some(Settle::Confirmed))
+    );
+    let live = world.record(&absent).unwrap();
+    assert_eq!((live.revision, &live.envelope), (1, &resealed));
+    assert_eq!(world.open(&live.envelope, 1), locator(1));
+
+    assert_eq!(
+        reconcile(&mut world, &mut roster, created),
+        Ok(Some(Settle::Choice))
+    );
+    assert_eq!(
+        reconcile(&mut world, &mut roster, dropped),
+        Ok(Some(Settle::Choice))
+    );
+    world.fault(Operation::RosterRead, 4, 0);
+    assert_eq!(
+        reconcile(&mut world, &mut roster, unreachable),
+        Err(Error::Pending)
+    );
+    let journal = world.b(&mut roster, 1).journal(&unreachable).unwrap();
+    assert!(journal.intent.is_some());
+}
