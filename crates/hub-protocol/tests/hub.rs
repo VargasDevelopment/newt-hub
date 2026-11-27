@@ -1041,6 +1041,15 @@ fn roster_replays_by_others_or_from_older_epochs_are_refused() {
         "not the authority over the parent"
     );
 
+    // B is a member of the parent here, and the authority after it.
+    let collection = net.preload(&genesis, named(&["first-add", "transfer"]), false);
+    let b = net.device(collection, B, 4);
+    assert_eq!(
+        replay(&mut net, &b, "transfer"),
+        Err(client::Error::Refused),
+        "a member, not the authority, of the parent"
+    );
+
     let chain = ["first-add", "transfer", "provision", "replace", "remove"];
     let collection = net.preload(&genesis, named(&chain), false);
     assert_ne!(
