@@ -3,7 +3,11 @@
 #[allow(dead_code)]
 mod support;
 
-use std::{fs, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+};
 
 use support::hub::*;
 
@@ -1143,9 +1147,9 @@ fn an_unconfirmed_journal_sends_nothing_until_reopened() {
 }
 
 // SPEC-REPLAY-1 and SPEC-CUTOVER-2. Hub absence never outweighs the
-// adopted manifests. With no observation, a signed drop is the base, so the
-// upload is a re-upload over it, never a first revision; it confirms once
-// the Hub serves the drop again. A withheld replacement is no absence:
+// adopted manifests. With no observation, a signed drop stands for the
+// record: observe shows it, and the upload is a re-upload over it, never a
+// first revision; it confirms once the Hub serves the drop again. A withheld replacement is no absence:
 // observe stops, upload asks for an observation, and a saved first upload
 // stays unconfirmed. A book no manifest lists still uploads at the first
 // revision.
@@ -1169,6 +1173,14 @@ fn absence_is_judged_against_the_adopted_manifests() {
     assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
     world.republish(Vec::new());
 
+    let upload = world
+        .b(&mut roster, 1)
+        .upload(&mut fresh(3), &dropped, &locator(1));
+    assert_eq!(upload, Err(Error::Refused));
+    assert_eq!(
+        world.b(&mut roster, 1).observe(&dropped),
+        Ok(Verdict::Dropped)
+    );
     let upload = world
         .b(&mut roster, 1)
         .upload(&mut fresh(3), &dropped, &locator(1));
@@ -1596,4 +1608,428 @@ fn a_hub_behind_at_the_absence_check_leaves_the_edges_to_decide() {
         Ok(Some(Settle::Confirmed))
     );
     assert_eq!(world.net.forge_after, 0);
+}
+
+// Every judgement walks the signed history edge by edge. B saved an upload
+// over rev 1, then observed A's rev 2. A Hub presents rev 1 for rotation and
+// three migrations carry it to rev 4. The first entry already conflicts
+// with rev 2, so nothing is written, though the endpoints alone would
+// allow a reseal.
+#[test]
+fn a_conflicting_first_edge_stops_a_reseal() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    let first = world.record(&book).unwrap();
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(2), &book, &locator(1));
+    assert_eq!(upload, Err(Error::Pending));
+    world.write(book, &locator(0), 3);
+    assert_eq!(
+        world.b(&mut roster, 0).observe(&book),
+        Ok(Verdict::Successor)
+    );
+    world.plant(book, first.envelope);
+    world.remove(C, &BOOKS, &[]);
+    world.add(X, 9);
+    world.remove(X, &BOOKS, &[]);
+    world.add(C, 7);
+    world.remove(C, &BOOKS, &[]);
+    assert_eq!(world.record(&book).unwrap().revision, 4);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+
+    let sent = world.sent().len();
+    assert_eq!(
+        world.b(&mut roster, 3).reconcile(&mut fresh(4), &book),
+        Ok(Some(Settle::Unconfirmed))
+    );
+    assert_eq!(world.sent().len(), sent);
+    assert_eq!(
+        world.b(&mut roster, 3).observe(&book),
+        Ok(Verdict::Conflict)
+    );
+}
+
+// A drop on the signed path is shown first, whatever the live read. B
+// observed rev 1; it is dropped at rev 2, re-uploaded at rev 3 and
+// migrated to rev 4, which the Hub withholds.
+#[test]
+fn a_drop_on_the_path_is_shown_through_a_withheld_read() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.remove(C, &BOOKS, &[book]);
+    let drop = world.record(&book).unwrap();
+    world.write(book, &locator(1), 2);
+    world.add(X, 9);
+    world.remove(X, &BOOKS, &[]);
+    world.withhold(&book, &BOOKS);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+
+    assert_eq!(world.b(&mut roster, 2).observe(&book), Ok(Verdict::Dropped));
+    let journal = world.b(&mut roster, 2).journal(&book).unwrap();
+    let seen = journal.observed().map(|seen| (seen.revision, seen.digest));
+    assert_eq!(seen, Some((2, drop.digest)));
+    assert_eq!(world.b(&mut roster, 2).observe(&book), Ok(Verdict::Absent));
+}
+
+// SPEC-CUTOVER-2: every adopting reader sees a signed loss. With no
+// observation, the walk starts at the book's earliest adopted entry, so a
+// drop comes before the re-upload over it.
+#[test]
+fn a_first_read_shows_an_earlier_drop() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    world.remove(C, &BOOKS, &[book]);
+    let drop = world.record(&book).unwrap();
+    let reupload = world.write(book, &locator(1), 2);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let observed = |world: &mut World, roster: &mut DurableRoster| {
+        let journal = world.b(roster, 1).journal(&book).unwrap();
+        journal.observed().map(|seen| (seen.revision, seen.digest))
+    };
+
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Dropped));
+    assert_eq!(observed(&mut world, &mut roster), Some((2, drop.digest)));
+    assert_eq!(
+        world.b(&mut roster, 1).observe(&book),
+        Ok(Verdict::Successor)
+    );
+    assert_eq!(observed(&mut world, &mut roster), Some((3, reupload)));
+}
+
+// B observes its own accepted upload while the intent is still saved,
+// then a rotation drops it. Confirmation judges the upload at its writer
+// state and keeps the observation, so observe still shows the loss.
+#[test]
+fn an_observed_upload_that_is_dropped_still_shows_the_loss() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 0, 4);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.remove(C, &BOOKS, &[book]);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(2), &book),
+        Ok(Some(Settle::ConfirmedLost))
+    );
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Dropped));
+}
+
+// Found by the model check. A drop reached only across a gap is shown, but
+// the observation stays: the skipped records may be another history, as
+// when B observed its own rev 1 that a Hub then replaced with A's.
+#[test]
+fn a_drop_past_a_gap_is_shown_without_moving_the_observation() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    let seen = world.record(&book).unwrap().digest;
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.write(book, &locator(1), 2);
+    world.remove(C, &BOOKS, &[book]);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let observed = |world: &mut World, roster: &mut DurableRoster| {
+        let journal = world.b(roster, 1).journal(&book).unwrap();
+        journal.observed().map(|seen| (seen.revision, seen.digest))
+    };
+
+    for _ in 0..2 {
+        assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Dropped));
+        assert_eq!(observed(&mut world, &mut roster), Some((1, seen)));
+    }
+}
+
+// SPEC-REPLAY-3 rule 1 needs an unbroken edge from the saved digest. B's
+// upload over rev 1 never reached the Hub; A wrote revs 2 and 3, and a
+// rotation migrates rev 3. That later edge confirms nothing: reader choice.
+#[test]
+fn a_migration_past_a_gap_does_not_confirm_an_unsent_upload() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(2), &book, &locator(1));
+    assert_eq!(upload, Err(Error::Pending));
+    world.write(book, &locator(0), 3);
+    world.write(book, &locator(1), 4);
+    world.remove(C, &BOOKS, &[]);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+
+    let sent = world.sent().len();
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(5), &book),
+        Ok(Some(Settle::Choice))
+    );
+    assert_eq!(world.sent().len(), sent);
+}
+
+/// A small xorshift generator: deterministic scenarios without a dependency.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % bound
+    }
+}
+
+/// The book's true history, as the test stored it: every record with its
+/// predecessor, which records are migrated copies or signed drops, and
+/// which a rotation listed as its source.
+#[derive(Default)]
+struct History {
+    parent: HashMap<Hash, Option<Hash>>,
+    envelopes: Vec<(u64, Vec<u8>)>,
+    copies: HashSet<Hash>,
+    drops: HashSet<Hash>,
+    listed: HashSet<Hash>,
+}
+
+impl History {
+    /// Record a stored or sent envelope and return its base.
+    fn learn(&mut self, envelope: &[u8], epoch: u64) -> Option<Hash> {
+        let header = codec().decode(Form::Envelope, envelope).unwrap();
+        let header = nested(&header, 0, Form::RecordHeader);
+        let base = header.field(6).unwrap().bytes().ok();
+        let base = base.map(|digest| digest.try_into().unwrap());
+        if self.parent.insert(sha256(envelope), base).is_none() {
+            self.envelopes.push((epoch, envelope.to_vec()));
+        }
+        base
+    }
+
+    /// The records strictly between `to` and its ancestor `from`; None if
+    /// `from` is no ancestor of `to`.
+    fn between(&self, to: Hash, from: Option<Hash>) -> Option<Vec<Hash>> {
+        let mut path = Vec::new();
+        let mut at = *self.parent.get(&to)?;
+        while at != from {
+            let digest = at?;
+            path.push(digest);
+            at = *self.parent.get(&digest)?;
+        }
+        Some(path)
+    }
+
+    /// An automatic send's base: the observation itself while no rotation
+    /// superseded it, its migrated copy, or none while the book has no
+    /// signed history and nothing was observed.
+    fn authorizes(&self, base: Option<Hash>, seen: Option<Hash>) -> bool {
+        let Some(mut base) = base else {
+            return seen.is_none() && self.listed.is_empty() && self.drops.is_empty();
+        };
+        if Some(base) == seen {
+            return !self.listed.contains(&base);
+        }
+        while self.copies.contains(&base) {
+            match self.parent[&base] {
+                Some(source) if Some(source) == seen => return true,
+                Some(source) => base = source,
+                None => return false,
+            }
+        }
+        false
+    }
+}
+
+fn broken(seed: u64, log: &[String], why: &str) -> ! {
+    panic!("seed {seed}: {why}\nsteps: {log:#?}")
+}
+
+// A model check of SPEC-REPLAY-1 and 3. Seeded scenarios mix A's writes,
+// B's observations, uploads and reconciles with lost or failed requests,
+// up to three rotations that migrate or drop the book, withheld reads and
+// a Hub rolling back to an older record. After each step, against the
+// true history: (1) B's observation only moves to a descendant, skipping
+// no signed drop, and every send is over the observation or its migrated
+// copy; (2) observe shows a signed drop past the observation before
+// anything later.
+// Seeds run on their own threads; each World is independent.
+#[test]
+fn generated_scenarios_keep_the_replay_rules() {
+    const SEEDS: u64 = 24;
+    std::thread::scope(|scope| {
+        for seed in 1..=SEEDS {
+            scope.spawn(move || scenario(seed));
+        }
+    });
+}
+
+fn scenario(seed: u64) {
+    let book = BOOKS[0];
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    let mut history = History::default();
+    let mut log = Vec::new();
+    let mut rotations = 0;
+    for index in 0..12 {
+        if let Err(error) = world.b(&mut roster, 0).catch_up() {
+            broken(seed, &log, &format!("catch-up: {error:?}"));
+        }
+        let epoch = world.epoch();
+        let observed = |world: &mut World, roster: &mut DurableRoster| {
+            let journal = world.b(roster, epoch).journal(&book).unwrap();
+            journal.observed().map(|seen| seen.digest)
+        };
+        let seen = observed(&mut world, &mut roster);
+        let entropy = &mut fresh(rng.below(1 << 32));
+        // B's steps may see one withheld read; the Hub serves the record
+        // again afterwards.
+        let held = (rng.below(4) == 0).then(|| world.record(&book)).flatten();
+        let mut sends = Vec::new();
+        // Most scenarios start from a record, half of them observed.
+        let pick = match index {
+            0 => 0,
+            1 if rng.below(2) == 0 => 4,
+            _ => rng.below(16),
+        };
+        let step = match pick {
+            0..=2 => {
+                world.write(book, &locator(rng.below(2) as usize), rng.below(1 << 32));
+                "A writes".to_string()
+            }
+            choice @ 3..=10 => {
+                if held.is_some() {
+                    world.withhold(&book, &BOOKS[..1]);
+                }
+                let sent = world.sent().len();
+                let step = match choice {
+                    3..=6 => {
+                        let verdict = world.b(&mut roster, epoch).observe(&book);
+                        let shown = matches!(verdict, Ok(Verdict::Dropped | Verdict::Conflict));
+                        let skipped = history.drops.iter().any(|drop| {
+                            Some(*drop) != seen && history.between(*drop, seen).is_some()
+                        });
+                        log.push(format!("B observes: {verdict:?}"));
+                        if skipped && !shown {
+                            broken(
+                                seed,
+                                &log,
+                                "a signed drop past the observation was not shown",
+                            );
+                        }
+                        log.pop().unwrap()
+                    }
+                    7 | 8 => {
+                        let (before, lost) = [(0, 0), (4, 0), (0, 4)][rng.below(3) as usize];
+                        world.fault(Operation::RecordCas, before, lost);
+                        let upload =
+                            world
+                                .b(&mut roster, epoch)
+                                .upload(entropy, &book, &locator(1));
+                        world.fault(Operation::RecordCas, 0, 0);
+                        format!("B uploads ({before} failed, {lost} lost): {upload:?}")
+                    }
+                    _ => {
+                        let settled = world.b(&mut roster, epoch).reconcile(entropy, &book);
+                        format!("B reconciles: {settled:?}")
+                    }
+                };
+                sends = world.sent().split_off(sent);
+                match held.clone() {
+                    Some(record) => {
+                        world.republish(vec![(book, record)]);
+                        format!("{step} (read withheld)")
+                    }
+                    None => step,
+                }
+            }
+            11..=13 if rotations < 3 => {
+                rotations += 1;
+                let dropped = rng.below(2) == 0;
+                let source = world.record(&book);
+                world.remove(C, &BOOKS[..1], if dropped { &BOOKS[..1] } else { &[] });
+                world.add(C, 7);
+                let target = world.record(&book);
+                if let (Some(source), Some(target)) = (source, &target)
+                    && source.envelope[0] != 0x82
+                {
+                    history.listed.insert(source.digest);
+                    if target.envelope[0] == 0x82 {
+                        history.parent.insert(target.digest, Some(source.digest));
+                        history.drops.insert(target.digest);
+                    } else {
+                        history.learn(&target.envelope, world.epoch());
+                        history.copies.insert(target.digest);
+                    }
+                }
+                format!("rotation, dropped: {dropped}")
+            }
+            14 => {
+                let current: Vec<_> = history
+                    .envelopes
+                    .iter()
+                    .filter(|(at, _)| *at == epoch)
+                    .map(|(_, envelope)| envelope.clone())
+                    .collect();
+                if current.is_empty() {
+                    continue;
+                }
+                let older = current[rng.below(current.len() as u64) as usize].clone();
+                world.plant(book, older);
+                "Hub rolls back".to_string()
+            }
+            15 => {
+                world.withhold(&book, &BOOKS[..1]);
+                "Hub loses the record".to_string()
+            }
+            _ => continue,
+        };
+        log.push(step);
+        if let Some(record) = world.record(&book)
+            && record.envelope[0] != 0x82
+        {
+            history.learn(&record.envelope, world.epoch());
+        }
+        for envelope in &sends {
+            let base = history.learn(envelope, epoch);
+            if !history.authorizes(base, seen) {
+                broken(
+                    seed,
+                    &log,
+                    "a send over a base the observation does not reach",
+                );
+            }
+        }
+        let now = observed(&mut world, &mut roster);
+        if now != seen {
+            match now.and_then(|now| history.between(now, seen)) {
+                None => broken(seed, &log, "the observation moved off its history"),
+                Some(path) if path.iter().any(|digest| history.drops.contains(digest)) => {
+                    broken(seed, &log, "the observation skipped a signed drop")
+                }
+                Some(_) => {}
+            }
+        }
+    }
 }

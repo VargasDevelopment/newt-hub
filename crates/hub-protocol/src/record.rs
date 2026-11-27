@@ -79,15 +79,22 @@ pub struct Observed {
     pub binding: Checkpoint,
 }
 
-/// Where signed migration edges lead from an observed record: the last
-/// revision and digest reached, how many edges were followed, and whether the
-/// last edge was a signed drop.
+/// Where a book's signed history leads from a record, edge by edge: the
+/// last revision and digest reached, and how many edges were followed
+/// unbroken from the record itself. The walk ends at the first signed drop
+/// or conflicting entry. An entry past the position is a gap: the walk goes
+/// on from it, but continuity is lost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Walk {
     pub revision: u32,
     pub digest: Hash,
     pub edges: usize,
+    /// The last edge was a signed drop.
     pub dropped: bool,
+    /// An entry skipped revisions this walk never saw.
+    pub gap: bool,
+    /// An entry at or below the position named another record.
+    pub conflict: bool,
 }
 
 impl Walk {
@@ -97,7 +104,14 @@ impl Walk {
             digest,
             edges: 0,
             dropped: false,
+            gap: false,
+            conflict: false,
         }
+    }
+
+    /// Edges lead unbroken from the record to a live replacement.
+    pub fn migrated(&self) -> bool {
+        self.edges > 0 && !(self.dropped || self.gap || self.conflict)
     }
 }
 
@@ -126,7 +140,7 @@ pub enum Verdict {
     Migrated,
     /// A signed drop continues this reader's history, or is the first it
     /// sees of the book: show the loss. A walk that crosses a drop gives
-    /// this too, even under a later record, so the loss is never skipped.
+    /// this whatever the live record, so the loss is never skipped.
     Dropped,
     /// A higher revision without continuity. Offer only with explicit review.
     Gap,
@@ -150,19 +164,24 @@ impl Verdict {
     }
 }
 
-/// Judge `live` against the observation, after following its signed
-/// migration edges to `walk`; `None` when nothing was observed. Compare on
+/// Judge `live` against the observation, after walking its signed history
+/// to `walk`; `None` when nothing was observed. The first conflicting entry
+/// or drop on that path decides before the live record. Compare on
 /// revision and digest only; the caller has already verified the record in
 /// the current epoch.
 pub fn judge(walk: Option<&Walk>, live: Option<&Live>) -> Verdict {
-    let crossed = walk.is_some_and(|walk| walk.dropped);
+    match walk {
+        Some(walk) if walk.conflict => return Verdict::Conflict,
+        Some(walk) if walk.dropped => return Verdict::Dropped,
+        Some(walk) if walk.gap && live.is_some() => return Verdict::Gap,
+        _ => {}
+    }
     match continuity(walk, live) {
         Verdict::New | Verdict::Successor | Verdict::Migrated
             if live.is_some_and(|live| live.dropped) =>
         {
             Verdict::Dropped
         }
-        Verdict::Absent | Verdict::Successor | Verdict::Migrated if crossed => Verdict::Dropped,
         verdict => verdict,
     }
 }
@@ -246,12 +265,12 @@ pub struct Evidence<'a> {
     /// The verified head's key_epoch.
     pub epoch: u64,
     pub current: Current,
-    /// Signed migration edges followed from the upload itself.
+    /// The signed history walked from the upload itself.
     pub saved: &'a Walk,
-    /// Edges followed from the base; None for a first revision.
+    /// The signed history walked from the base; None for a first revision.
     pub base: Option<&'a Walk>,
-    /// This reader's durable observation, carried along its signed
-    /// migration edges; None if it has observed nothing.
+    /// The signed history walked from this reader's durable observation;
+    /// None if it has observed nothing.
     pub observed: Option<&'a Walk>,
 }
 
@@ -337,7 +356,8 @@ pub fn found(upload: &Upload, evidence: &Evidence<'_>) -> Found {
     {
         return Found::Ours;
     }
-    if evidence.saved.dropped {
+    // Only an unbroken edge from our digest names it.
+    if evidence.saved.dropped && !evidence.saved.gap {
         return Found::OursDropped;
     }
     if evidence.saved.edges > 0 {
@@ -357,7 +377,7 @@ pub fn found(upload: &Upload, evidence: &Evidence<'_>) -> Found {
     };
     match evidence.base {
         Some(_) if !rotated && upload.base == Some(live.digest) => Found::Base,
-        Some(base) if rotated && base.edges > 0 && !base.dropped && base.digest == live.digest => {
+        Some(base) if rotated && base.migrated() && base.digest == live.digest => {
             Found::MigratedBase {
                 revision: base.revision,
                 digest: base.digest,
@@ -471,6 +491,8 @@ mod tests {
             digest: D[2],
             edges: 2,
             dropped: false,
+            gap: false,
+            conflict: false,
         };
         let judged = |walk: &Walk, live: Option<Live>| judge(Some(walk), live.as_ref());
         assert_eq!(
@@ -507,8 +529,25 @@ mod tests {
         );
         assert_eq!(
             judged(&dropped, Some(live(4, D[1], Some(D[0])))),
-            Verdict::Regression
+            Verdict::Dropped
         );
+        // A conflicting entry on the path stops before anything after it,
+        // and a gap gives no continuity even to a matching record.
+        let conflict = Walk {
+            conflict: true,
+            ..migrated
+        };
+        assert_eq!(
+            judged(&conflict, Some(live(6, D[3], Some(D[2])))),
+            Verdict::Conflict
+        );
+        assert_eq!(judged(&conflict, None), Verdict::Conflict);
+        let gap = Walk {
+            gap: true,
+            ..migrated
+        };
+        assert_eq!(judged(&gap, Some(live(5, D[2], Some(D[1])))), Verdict::Gap);
+        assert_eq!(judged(&gap, None), Verdict::Absent);
         // Without the edges the same records are a gap.
         let unwalked = Walk::from(3, D[0]);
         assert_eq!(
@@ -624,6 +663,8 @@ mod tests {
             digest: D[3],
             edges: 1,
             dropped: false,
+            gap: false,
+            conflict: false,
         };
         let lost = Walk {
             dropped: true,
@@ -638,6 +679,13 @@ mod tests {
         }
         let edit = live(6, D[2], Some(D[3]));
         assert_eq!(check(Current::Record(edit), &migrated), Found::Migrated);
+        // A drop reached only across a gap is not ours.
+        let elsewhere = Walk {
+            edges: 0,
+            gap: true,
+            ..lost
+        };
+        assert_eq!(check(Current::Absent, &elsewhere), Found::AbsentRotated);
         // Without the edge the same edit competes, and withholding is
         // only withholding.
         assert_eq!(check(Current::Record(edit), &unwalked), Found::Competing);
@@ -675,6 +723,8 @@ mod tests {
             digest: D[2],
             edges: 1,
             dropped: false,
+            gap: false,
+            conflict: false,
         };
         let copy = live(4, D[2], Some(D[0]));
         assert_eq!(
@@ -705,6 +755,20 @@ mod tests {
         );
         let edit = live(5, D[3], Some(D[2]));
         assert_eq!(check(2, &migrated, Current::Record(edit)), Found::Competing);
+        // The same copy reached across a gap or past a conflict is no
+        // migration of the base.
+        for broken in [
+            Walk {
+                gap: true,
+                ..migrated
+            },
+            Walk {
+                conflict: true,
+                ..migrated
+            },
+        ] {
+            assert_eq!(check(2, &broken, Current::Record(copy)), Found::Competing);
+        }
         assert_eq!(check(2, &migrated, Current::Absent), Found::AbsentRotated);
         assert_eq!(check(1, &at, Current::Absent), Found::Absent);
     }
@@ -737,6 +801,8 @@ mod tests {
             digest: D[3],
             edges: 1,
             dropped: true,
+            gap: false,
+            conflict: false,
         };
         assert_eq!(
             check(Some(&crossed), Current::Record(drop(2, D[3], D[2]))),

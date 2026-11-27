@@ -107,16 +107,13 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     }
 
     /// Read, verify and judge `book`'s live record against this reader's
-    /// observation, carried along signed migration edges. A new observation
-    /// is saved before the verdict returns. A stop or a gap keeps the old one.
+    /// observation, after walking the signed history between them. A new
+    /// observation is saved before the verdict returns. A stop or a gap
+    /// keeps the old one.
     pub fn observe(&mut self, book: &Id) -> Result<Verdict> {
         let mut journal = self.journal(book)?;
-        let live = match self.live(book, journal.observed)? {
-            Read::Record(live, binding) => Some((live, binding)),
-            Read::Absent => None,
-            Read::Withheld => return Ok(Verdict::Absent),
-        };
-        let (verdict, next) = self.judged(book, &journal, live)?;
+        let read = self.live(book, journal.observed)?;
+        let (verdict, next) = self.judged(book, &journal, read)?;
         if let Some(next) = next
             && journal.observe(next)
         {
@@ -128,9 +125,9 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     /// Seal `locator` as the next revision over the observed record and
     /// journal it before the first send, then settle it. A saved upload must
     /// settle first. An observation from an older epoch must be renewed,
-    /// unless it is the drop that still stands. With no observation, a
-    /// standing signed drop is the base; a signed replacement must be
-    /// observed first.
+    /// unless it is the drop that still stands. With no observation, the
+    /// book must have no signed history: a drop or replacement is observed
+    /// first.
     pub fn upload(
         &mut self,
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
@@ -157,7 +154,6 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             {
                 Some((drop.revision, drop.digest))
             }
-            (None, Some(drop)) => Some((drop.revision, drop.digest)),
             (None, None) if latest.is_none() => None,
             _ => return Err(Error::Refused),
         };
@@ -241,15 +237,17 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
                 Read::Withheld => Current::Withheld,
             },
         };
-        let observed = self
-            .walk_observed(book, journal.observed)?
-            .map(|(walk, _)| walk);
+        let until = head.version;
+        let observed = match journal.observed {
+            Some(seen) => Some(self.walk_from(book, seen, until)?.0),
+            None => None,
+        };
         let upload = &saved.upload;
-        let (walk, _) = self.walk(book, upload.revision, upload.digest, &saved.writer)?;
+        let (walk, _) = self.walk(book, upload.revision, upload.digest, &saved.writer, until)?;
         let base = match upload.base {
             Some(digest) => {
                 let revision = upload.revision.checked_sub(1).ok_or(Error::Invalid)?;
-                Some(self.walk(book, revision, digest, &saved.writer)?.0)
+                Some(self.walk(book, revision, digest, &saved.writer, until)?.0)
             }
             None => None,
         };
@@ -271,9 +269,9 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             return Ok(Some(settled));
         }
         // Confirmation itself only clears the intent. In the same journal
-        // replacement, the upload is judged like any record, so a conflict
-        // keeps the old observation, and observe later walks on to its
-        // migrations or drop. A crossed drop is left for observe to report.
+        // replacement, the upload is judged like any record at its writer
+        // state, so a conflict keeps the old observation, and observe later
+        // walks on to its migrations or drop.
         let writer = self.roster.find(&saved.writer).map_err(store)?;
         let writer = writer.ok_or(Error::Refused)?.checkpoint();
         let ours = Live {
@@ -282,9 +280,7 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             predecessor: upload.base,
             dropped: false,
         };
-        if let (verdict, Some(next)) = self.judged(book, &journal, Some((ours, writer)))?
-            && verdict != Verdict::Dropped
-        {
+        if let (_, Some(next)) = self.judged(book, &journal, Read::Record(ours, writer))? {
             journal.observe(next);
         }
         journal.intent = None;
@@ -448,62 +444,95 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         Ok(Some(state))
     }
 
-    /// The one judgement that moves an observation (SPEC-REPLAY-1): `record`
-    /// against the durable observation carried along signed edges. A
-    /// crossed signed drop is judged first, so the record waits for the
-    /// next judgement. Returns the verdict and, if it observes, the next
-    /// observation.
+    /// The one judgement that moves an observation (SPEC-REPLAY-1): `read`
+    /// against the book's signed history, walked edge by edge from the
+    /// durable observation, or with none from the earliest adopted manifest
+    /// entry, up to the record's state. The first conflicting entry or drop
+    /// on that path is reported, and a drop observed, before the record.
+    /// Returns the verdict and, if it observes, the next observation.
     fn judged(
         &self,
         book: &Id,
         journal: &Journal,
-        record: Option<(Live, Checkpoint)>,
+        read: Read,
     ) -> Result<(Verdict, Option<Observed>)> {
-        let walked = self.walk_observed(book, journal.observed)?;
-        let (verdict, next) = match (walked, record) {
-            (Some((walk, at)), _) if walk.dropped => (
-                Verdict::Dropped,
-                Some(Observed {
-                    revision: walk.revision,
-                    digest: walk.digest,
-                    binding: at,
-                }),
-            ),
-            (walked, record) => (
-                judge(
-                    walked.as_ref().map(|(walk, _)| walk),
-                    record.as_ref().map(|(live, _)| live),
-                ),
-                record.map(|(live, binding)| Observed {
-                    revision: live.revision,
-                    digest: live.digest,
-                    binding,
-                }),
-            ),
+        let until = match &read {
+            Read::Record(_, at) => at.version,
+            Read::Absent | Read::Withheld => self.head()?.version,
         };
+        let walked = match journal.observed {
+            Some(seen) => Some(self.walk_from(book, seen, until)?),
+            None => match self.earliest_entry(book)? {
+                Some((entry, from)) => {
+                    Some(self.walk(book, entry.revision, entry.digest, &from, until)?)
+                }
+                None => None,
+            },
+        };
+        // A drop is observed only along an unbroken path. After a gap it is
+        // still shown, but the observation stays: the skipped records may be
+        // another history.
+        if let Some((walk, at)) = walked
+            && (walk.dropped || walk.conflict)
+        {
+            let next = (walk.dropped && !walk.gap).then_some(Observed {
+                revision: walk.revision,
+                digest: walk.digest,
+                binding: at,
+            });
+            return Ok((judge(Some(&walk), None), next));
+        }
+        let record = match read {
+            Read::Record(live, binding) => Some((live, binding)),
+            Read::Absent => None,
+            Read::Withheld => return Ok((Verdict::Absent, None)),
+        };
+        // Only an observation's walk carries continuity.
+        let walked = walked.filter(|_| journal.observed.is_some());
+        let verdict = judge(
+            walked.as_ref().map(|(walk, _)| walk),
+            record.as_ref().map(|(live, _)| live),
+        );
+        let next = record.map(|(live, binding)| Observed {
+            revision: live.revision,
+            digest: live.digest,
+            binding,
+        });
         Ok((verdict, next.filter(|_| verdict.observes())))
     }
 
-    /// The durable observation carried along signed migration edges, and
-    /// the state that adopted its last edge.
-    fn walk_observed(
-        &self,
-        book: &Id,
-        seen: Option<Observed>,
-    ) -> Result<Option<(Walk, Checkpoint)>> {
-        seen.map(|seen| self.walk(book, seen.revision, seen.digest, &seen.binding.head))
-            .transpose()
+    /// The first manifest entry for `book` in the adopted chain, and the
+    /// head of the state its rotation advances from.
+    fn earliest_entry(&self, book: &Id) -> Result<Option<(Entry, Hash)>> {
+        let mut from = self.head()?.collection;
+        for version in 1..=self.head()?.version {
+            let signed = self.roster.successor(version).map_err(store)?;
+            let signed = signed.ok_or(Error::Store)?;
+            if let Some(entry) = client::manifest_entry(signed, book)? {
+                return Ok(Some((entry, from)));
+            }
+            from = client::successor_head(signed)?;
+        }
+        Ok(None)
     }
 
-    /// Follow `book`'s signed migration edges from (`revision`, `digest`) at
-    /// state `from` through each later rotation, stopping at any edit, drop
-    /// or gap. Also returns the state that adopted the last edge.
+    fn walk_from(&self, book: &Id, seen: Observed, until: u64) -> Result<(Walk, Checkpoint)> {
+        self.walk(book, seen.revision, seen.digest, &seen.binding.head, until)
+    }
+
+    /// Walk `book`'s signed history from (`revision`, `digest`) at state
+    /// `from` through each later rotation up to version `until`, edge by
+    /// edge. An entry for the position follows its edge. An entry past it
+    /// is a gap, and the walk goes on from that entry. An entry at or below
+    /// it with another digest is a conflict. The walk ends at the first
+    /// conflict or drop. Also returns the state that adopted the last edge.
     fn walk(
         &self,
         book: &Id,
         revision: u32,
         digest: Hash,
         from: &Hash,
+        until: u64,
     ) -> Result<(Walk, Checkpoint)> {
         let mut state = self
             .roster
@@ -512,8 +541,11 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             .ok_or(Error::Refused)?;
         let mut walk = Walk::from(revision, digest);
         let mut at = state.checkpoint();
-        while !walk.dropped {
+        while !walk.dropped && !walk.conflict {
             let version = state.checkpoint().version + 1;
+            if version > until {
+                break;
+            }
             let Some(signed) = self.roster.successor(version).map_err(store)? else {
                 break;
             };
@@ -523,25 +555,27 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
                 continue;
             }
             let Some(entry) = client::manifest_entry(signed, book)? else {
-                break;
+                continue;
             };
-            let Some(next) = walk.revision.checked_add(1) else {
-                break;
-            };
+            at = state.checkpoint();
             if (entry.revision, entry.digest) != (walk.revision, walk.digest) {
-                break;
+                if entry.revision <= walk.revision {
+                    walk.conflict = true;
+                    break;
+                }
+                walk.gap = true;
             }
             let (digest, dropped) = match entry.edge {
                 Edge::Replaced(digest) => (digest, false),
                 Edge::Dropped(digest) => (digest, true),
             };
             walk = Walk {
-                revision: next,
+                revision: entry.revision.checked_add(1).ok_or(Error::Invalid)?,
                 digest,
-                edges: walk.edges + 1,
+                edges: walk.edges + usize::from(!walk.gap),
                 dropped,
+                ..walk
             };
-            at = state.checkpoint();
         }
         Ok((walk, at))
     }
