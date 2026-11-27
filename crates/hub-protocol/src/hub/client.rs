@@ -31,7 +31,7 @@ pub enum Error {
     Ahead,
     /// A proven fork froze sync.
     Frozen,
-    /// The Hub's chain stops before this reader's verified head, so its
+    /// The Hub's chain does not end at this reader's verified head, so its
     /// replies prove neither absence nor missing edges.
     Behind,
     /// The verified head is in an epoch whose content key this reader does
@@ -362,9 +362,16 @@ pub fn drop_proof(reply: &[u8]) -> Result<DropProof<'_>> {
     }
     Ok(DropProof {
         successor: successor.encoded(),
-        head: sha256(successor.field(0)?.encoded()),
+        head: successor_head(successor.encoded())?,
         book,
     })
+}
+
+/// The head of the state a signed successor adopts: the hash of its signed
+/// body.
+pub fn successor_head(signed: &[u8]) -> Result<Hash> {
+    let successor = codec().decode(Form::SignedSuccessor, signed)?;
+    Ok(sha256(successor.field(0)?.encoded()))
 }
 
 /// The roster state a record is bound to.

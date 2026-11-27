@@ -183,10 +183,16 @@ impl World {
         let mut rows = Vec::new();
         let mut migrated = Vec::new();
         let mut lost = Vec::new();
+        let mut carried = Vec::new();
         for book in books {
             let Some(source) = self.record(&book) else {
                 continue;
             };
+            // A standing drop is no frozen source; it stays the live base.
+            if source.envelope.first() == Some(&0x82) {
+                carried.push((book, source));
+                continue;
+            }
             let replacement = (!drops.contains(&book)).then(|| {
                 client::seal_position(
                     &mut fresh(u64::from(book[0]) << 8 | target.version),
@@ -267,6 +273,7 @@ impl World {
             };
             records.push((book, record));
         }
+        records.extend(carried);
         self.republish(records);
     }
 
@@ -1051,8 +1058,8 @@ fn an_upload_over_an_older_epoch_observation_is_refused() {
 }
 
 // A Hub whose full chain stops before B's verified head proves no absence:
-// the saved first upload is neither retried nor resealed until the Hub
-// serves B's head again.
+// the saved first upload is neither retried nor resealed, and an unseen
+// book is not judged, until the Hub serves B's head again.
 #[test]
 fn a_hub_behind_this_reader_proves_no_absence() {
     let book = BOOKS[0];
@@ -1075,10 +1082,18 @@ fn a_hub_behind_this_reader_proves_no_absence() {
         Err(Error::Behind)
     );
     assert_eq!(world.b(&mut roster, 0).journal(&book).unwrap(), journal);
+    assert_eq!(
+        world.b(&mut roster, 0).observe(&BOOKS[1]),
+        Err(Error::Behind)
+    );
     let sent = world.sent().len();
     world
         .net
         .preload(&world.genesis, world.chain.clone(), false);
+    assert_eq!(
+        world.b(&mut roster, 0).observe(&BOOKS[1]),
+        Ok(Verdict::Nothing)
+    );
     assert_eq!(
         world.b(&mut roster, 0).reconcile(&mut fresh(3), &book),
         Ok(Some(Settle::Confirmed))
@@ -1126,4 +1141,195 @@ fn an_unconfirmed_journal_sends_nothing_until_reopened() {
         Ok(Some(Settle::Confirmed))
     );
     assert_eq!(world.sent(), [installed]);
+}
+
+// SPEC-REPLAY-1 and SPEC-CUTOVER-2. Hub absence never outweighs the
+// adopted manifests. With no observation, a signed drop is the base, so the
+// upload is a re-upload over it, never a first revision; it confirms once
+// the Hub serves the drop again. A withheld replacement is no absence:
+// observe stops, upload asks for an observation, and a saved first upload
+// stays unconfirmed. A book no manifest lists still uploads at the first
+// revision.
+#[test]
+fn absence_is_judged_against_the_adopted_manifests() {
+    let [dropped, migrated, unlisted, saved_first, ..] = BOOKS;
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &saved_first, &locator(1));
+    assert_eq!(upload, Err(Error::Pending));
+    let journal = world.b(&mut roster, 0).journal(&saved_first).unwrap();
+    world.write(saved_first, &locator(0), 7);
+    world.write(dropped, &locator(0), 1);
+    world.write(migrated, &locator(0), 2);
+    world.remove(C, &BOOKS, &[dropped]);
+    let drop = world.record(&dropped).unwrap();
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    world.republish(Vec::new());
+
+    let upload = world
+        .b(&mut roster, 1)
+        .upload(&mut fresh(3), &dropped, &locator(1));
+    assert_eq!(upload, Ok(Some(Settle::Unconfirmed)));
+    let sent = world.sent();
+    assert_eq!(sent.len(), 1);
+    let header = codec().decode(Form::Envelope, &sent[0]).unwrap();
+    let header = nested(&header, 0, Form::RecordHeader);
+    assert_eq!(header.field(4).unwrap().uint().unwrap(), 3);
+    assert_eq!(header.field(6).unwrap().bytes().unwrap(), drop.digest);
+    let collection = world.collection();
+    world
+        .net
+        .store(|tx| tx.save_record(collection, dropped, drop.clone()));
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(4), &dropped),
+        Ok(Some(Settle::Confirmed))
+    );
+    assert_eq!(world.record(&dropped).unwrap().envelope, sent[0]);
+
+    assert_eq!(
+        world.b(&mut roster, 1).observe(&migrated),
+        Ok(Verdict::Absent)
+    );
+    let upload = world
+        .b(&mut roster, 1)
+        .upload(&mut fresh(5), &migrated, &locator(1));
+    assert_eq!(upload, Err(Error::Refused));
+    assert_eq!(
+        world.b(&mut roster, 1).journal(&migrated).unwrap(),
+        Journal::default()
+    );
+    let sent = world.sent().len();
+    assert_eq!(
+        world
+            .b(&mut roster, 1)
+            .reconcile(&mut fresh(7), &saved_first),
+        Ok(Some(Settle::Unconfirmed))
+    );
+    assert_eq!(world.sent().len(), sent);
+    assert_eq!(
+        world.b(&mut roster, 1).journal(&saved_first).unwrap(),
+        journal
+    );
+    let upload = world
+        .b(&mut roster, 1)
+        .upload(&mut fresh(6), &unlisted, &locator(1));
+    assert_eq!(upload, Ok(Some(Settle::Confirmed)));
+    assert_eq!(world.record(&unlisted).unwrap().revision, 1);
+}
+
+// A chain reply must end at the pinned head: the first add served twice is
+// as many successors as B holds, but stops at version 1.
+#[test]
+fn a_repeated_chain_does_not_reach_the_pin() {
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let reply = |successors: [&[u8]; 2]| {
+        cbor(|out| {
+            out.array(2)?;
+            out.raw(&world.genesis)?;
+            out.array(2)?;
+            successors.iter().try_for_each(|signed| out.raw(signed))
+        })
+    };
+    let repeated = reply([&world.chain[0], &world.chain[0]]);
+    let whole = reply([&world.chain[0], &world.chain[1]]);
+    world.net.forged = Some(repeated);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Err(Error::Behind));
+    world.net.forged = Some(whole);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+}
+
+// SPEC-CUTOVER-2: a signed drop is kept "as a valid base through the
+// retained signed chain until verified re-upload supersedes it". A drop
+// signed in epoch 1 that no later manifest lists still stands in epoch 2,
+// for a reader that saw it and one that did not, and B re-uploads over it.
+#[test]
+fn a_drop_stands_across_a_later_rotation() {
+    let [seen, unseen, ..] = BOOKS;
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.write(seen, &locator(0), 1);
+    world.write(unseen, &locator(0), 2);
+    world.remove(C, &BOOKS, &[seen, unseen]);
+    let drop = world.record(&seen).unwrap();
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    assert_eq!(world.b(&mut roster, 1).observe(&seen), Ok(Verdict::Dropped));
+    world.add(X, 9);
+    world.remove(X, &BOOKS, &[]);
+    assert_eq!(world.b(&mut roster, 1).catch_up(), Ok(()));
+
+    assert_eq!(world.b(&mut roster, 2).observe(&seen), Ok(Verdict::Repeat));
+    assert_eq!(
+        world.b(&mut roster, 2).observe(&unseen),
+        Ok(Verdict::Dropped)
+    );
+    let upload = world
+        .b(&mut roster, 2)
+        .upload(&mut fresh(3), &seen, &locator(1));
+    assert_eq!(upload, Ok(Some(Settle::Confirmed)));
+    let live = world.record(&seen).unwrap();
+    assert_eq!(live.revision, 3);
+    let header = codec().decode(Form::Envelope, &live.envelope).unwrap();
+    let header = nested(&header, 0, Form::RecordHeader);
+    assert_eq!(header.field(6).unwrap().bytes().unwrap(), drop.digest);
+}
+
+// A walk from rev 1 that crosses the signed drop (rev 2) shows the loss,
+// even when the live record is already a re-upload (rev 3) over it. The
+// drop is observed first; the re-upload is then its successor.
+#[test]
+fn a_crossed_drop_is_shown_before_its_successor() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.remove(C, &BOOKS, &[book]);
+    let drop = world.record(&book).unwrap();
+    let reupload = world.write(book, &locator(1), 2);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let observed = |world: &mut World, roster: &mut DurableRoster| {
+        let journal = world.b(roster, 1).journal(&book).unwrap();
+        journal.observed().map(|seen| (seen.revision, seen.digest))
+    };
+
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Dropped));
+    assert_eq!(observed(&mut world, &mut roster), Some((2, drop.digest)));
+    assert_eq!(
+        world.b(&mut roster, 1).observe(&book),
+        Ok(Verdict::Successor)
+    );
+    assert_eq!(observed(&mut world, &mut roster), Some((3, reupload)));
+}
+
+// SPEC-REPLAY-1. A signed drop of another record at the revision B
+// observed reveals a fork even when the Hub withholds it: Conflict, and
+// the observation stays.
+#[test]
+fn a_signed_drop_of_another_record_is_a_conflict() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    let seen = world.write(book, &locator(0), 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.plant(book, world.seal_at(book, None, &locator(1), 2));
+    world.remove(C, &BOOKS, &[book]);
+    world.republish(Vec::new());
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    assert_eq!(
+        world.b(&mut roster, 1).observe(&book),
+        Ok(Verdict::Conflict)
+    );
+    let journal = world.b(&mut roster, 1).journal(&book).unwrap();
+    let observed = journal.observed().map(|seen| (seen.revision, seen.digest));
+    assert_eq!(observed, Some((1, seen)));
 }

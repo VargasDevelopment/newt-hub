@@ -309,9 +309,11 @@ fn sync_directory(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Failure injection for host tests. The feature is never enabled in a
-/// shipped build.
+/// Failure injection for this crate's host tests only, not API. Only
+/// `--all-features` test builds enable `test-faults`; the device and server
+/// crates never do.
 #[cfg(feature = "test-faults")]
+#[doc(hidden)]
 pub mod faults {
     use core::cell::Cell;
 

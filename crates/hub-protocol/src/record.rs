@@ -125,7 +125,8 @@ pub enum Verdict {
     /// The observed record carried into a later epoch. It needs no new choice.
     Migrated,
     /// A signed drop continues this reader's history, or is the first it
-    /// sees of the book: show the loss.
+    /// sees of the book: show the loss. A walk that crosses a drop gives
+    /// this too, even under a later record, so the loss is never skipped.
     Dropped,
     /// A higher revision without continuity. Offer only with explicit review.
     Gap,
@@ -154,12 +155,14 @@ impl Verdict {
 /// revision and digest only; the caller has already verified the record in
 /// the current epoch.
 pub fn judge(walk: Option<&Walk>, live: Option<&Live>) -> Verdict {
+    let crossed = walk.is_some_and(|walk| walk.dropped);
     match continuity(walk, live) {
         Verdict::New | Verdict::Successor | Verdict::Migrated
             if live.is_some_and(|live| live.dropped) =>
         {
             Verdict::Dropped
         }
+        Verdict::Absent | Verdict::Successor | Verdict::Migrated if crossed => Verdict::Dropped,
         verdict => verdict,
     }
 }
@@ -225,14 +228,13 @@ pub enum Settle {
 pub struct Evidence<'a> {
     /// The verified head's key_epoch.
     pub epoch: u64,
-    /// The live record in that epoch.
+    /// The live record in that epoch. None only for absence that
+    /// `hub::sync` has verified against the adopted manifests.
     pub live: Option<&'a Live>,
     /// Signed migration edges followed from the upload itself.
     pub saved: &'a Walk,
     /// Edges followed from the base; None for a first revision.
     pub base: Option<&'a Walk>,
-    /// Whether any later rotation manifest lists the book.
-    pub listed: bool,
     /// This reader's durable observation, carried along its signed
     /// migration edges; None if it has observed nothing.
     pub observed: Option<&'a Walk>,
@@ -280,7 +282,7 @@ pub fn settle(upload: &Upload, evidence: &Evidence<'_>) -> Settle {
         }
         (Some(_), None) => Settle::Unconfirmed,
         // An observation with no live record already stopped above.
-        (None, None) if !evidence.listed => Settle::Reseal {
+        (None, None) => Settle::Reseal {
             revision: 1,
             predecessor: None,
         },
@@ -346,7 +348,9 @@ mod tests {
             judged(&migrated, Some(live(4, D[1], Some(D[0])))),
             Verdict::Regression
         );
-        // The signed drop of the observed record, and a re-upload over it.
+        // A walk that crosses a signed drop shows the loss, whether the
+        // live record is the drop, nothing, or a re-upload over it. From
+        // the observed drop itself, the re-upload is a successor.
         let dropped = Walk {
             dropped: true,
             ..migrated
@@ -355,12 +359,18 @@ mod tests {
             dropped: true,
             ..live(5, D[2], Some(D[1]))
         };
+        let reupload = live(6, D[3], Some(D[2]));
         assert_eq!(judged(&dropped, Some(drop)), Verdict::Dropped);
         assert_eq!(judge(None, Some(&drop)), Verdict::Dropped);
-        assert_eq!(judged(&dropped, None), Verdict::Absent);
+        assert_eq!(judged(&dropped, None), Verdict::Dropped);
+        assert_eq!(judged(&dropped, Some(reupload)), Verdict::Dropped);
         assert_eq!(
-            judged(&dropped, Some(live(6, D[3], Some(D[2])))),
+            judged(&Walk::from(5, D[2]), Some(reupload)),
             Verdict::Successor
+        );
+        assert_eq!(
+            judged(&dropped, Some(live(4, D[1], Some(D[0])))),
+            Verdict::Regression
         );
         // Without the edges the same records are a gap.
         let unwalked = Walk::from(3, D[0]);
@@ -385,7 +395,6 @@ mod tests {
             live,
             saved,
             base: None,
-            listed: false,
             observed: None,
         }
     }
@@ -503,34 +512,38 @@ mod tests {
     }
 
     // TEST-S6-04. A first revision reseals across an epoch advance only on
-    // verified absence: no live record, no manifest row and no observation.
+    // verified absence with no observation. Manifest rows reach settle as
+    // a drop or as withheld evidence, never as absence.
     #[test]
     fn a_first_revision_reseals_only_on_verified_absence() {
         let first = upload(1, D[1], None);
         let unwalked = Walk::from(1, D[1]);
-        let check = |live: Option<&Live>, listed, observed: Option<&Walk>| {
+        let check = |live: Option<&Live>, observed: Option<&Walk>| {
             settle(
                 &first,
                 &Evidence {
-                    listed,
                     observed,
                     ..evidence(2, live, &unwalked)
                 },
             )
         };
         assert_eq!(
-            check(None, false, None),
+            check(None, None),
             Settle::Reseal {
                 revision: 1,
                 predecessor: None,
             }
         );
         let creation = live(1, D[2], None);
-        assert_eq!(check(Some(&creation), false, None), Settle::Choice);
-        assert_eq!(check(None, true, None), Settle::Choice);
+        assert_eq!(check(Some(&creation), None), Settle::Choice);
+        let drop = Live {
+            dropped: true,
+            ..live(2, D[3], Some(D[2]))
+        };
+        assert_eq!(check(Some(&drop), None), Settle::Choice);
         // An observed creation that is now absent is a rollback, not absence.
         let seen = Walk::from(1, D[2]);
-        assert_eq!(check(None, false, Some(&seen)), Settle::Unconfirmed);
+        assert_eq!(check(None, Some(&seen)), Settle::Unconfirmed);
         let accepted = Walk {
             revision: 2,
             digest: D[3],

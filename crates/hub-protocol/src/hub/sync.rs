@@ -9,7 +9,8 @@ use std::vec::Vec;
 use super::{
     Hash, Id, Operation,
     client::{
-        self, Binding, Client, DropProof, Edge, Error, Outcome, Position, Result, Signer, Transport,
+        self, Binding, Client, DropProof, Edge, Entry, Error, Outcome, Position, Result, Signer,
+        Transport,
     },
     codec, fixed,
 };
@@ -42,6 +43,16 @@ pub struct Intent {
     pub locator: Vec<u8>,
 }
 
+/// What a record/read proves for a book once checked against the signed
+/// chain.
+enum Read {
+    Record(Live, Checkpoint),
+    /// Absence that the adopted manifests do not contradict.
+    Absent,
+    /// Absence where the adopted manifests prove a live replacement.
+    Withheld,
+}
+
 /// One sync pass holding the content key of `epoch`.
 pub struct Session<'a, S, T> {
     pub client: &'a Client<S>,
@@ -62,17 +73,20 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
 
     /// Fetch and adopt every verified successor after the durable head. A
     /// Hub that no longer serves this head sends its full chain instead, in
-    /// which a valid alternate child proves a fork and freezes sync.
-    /// A full chain that neither reaches this head nor proves a fork is
-    /// a Hub behind this reader.
+    /// which a valid alternate child proves a fork and freezes sync. A
+    /// reply that does not end at the durable head, such as a shorter or
+    /// repeated chain, is a Hub behind this reader.
     pub fn catch_up(&mut self) -> Result<()> {
         let head = self.head()?;
-        let (reply, full) = match self.read_roster(Some(&head.head)) {
-            Err(Error::Refused) => (self.read_roster(None)?, true),
-            reply => (reply?, false),
+        let (reply, start) = match self.read_roster(Some(&head.head)) {
+            Err(Error::Refused) => (self.read_roster(None)?, head.collection),
+            reply => (reply?, head.head),
         };
         let successors = client::chain(&reply)?.successors;
-        let served = successors.len() as u64;
+        let tip = match successors.last() {
+            Some(last) => client::successor_head(last)?,
+            None => start,
+        };
         for successor in successors {
             match self.roster.observe(successor).map_err(store)? {
                 Observation::Adopted | Observation::Known => {}
@@ -80,7 +94,7 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
                 Observation::Pending => return Err(Error::Pending),
             }
         }
-        if full && served < head.version {
+        if tip != self.head()?.head {
             return Err(Error::Behind);
         }
         Ok(())
@@ -91,14 +105,29 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     /// is saved before the verdict returns. A stop or a gap keeps the old one.
     pub fn observe(&mut self, book: &Id) -> Result<Verdict> {
         let mut journal = self.journal(book)?;
-        let live = self.live(book)?;
-        let walked = self.walk_observed(book, &journal)?;
-        let verdict = judge(walked.as_ref(), live.as_ref().map(|(live, _)| live));
-        // Every observing verdict has a live record or drop.
-        if let (true, Some((live, binding))) = (verdict.observes(), live)
+        let live = match self.live(book, journal.observed)? {
+            Read::Record(live, binding) => Some((live, binding)),
+            Read::Absent => None,
+            Read::Withheld => return Ok(Verdict::Absent),
+        };
+        let walked = self.walk_observed(book, journal.observed)?;
+        let verdict = judge(
+            walked.as_ref().map(|(walk, _)| walk),
+            live.as_ref().map(|(live, _)| live),
+        );
+        // A crossed drop is observed before anything after it.
+        let next = match (walked, live) {
+            (Some((walk, binding)), _) if walk.dropped => {
+                Some((walk.revision, walk.digest, binding))
+            }
+            (_, Some((live, binding))) => Some((live.revision, live.digest, binding)),
+            _ => None,
+        };
+        if verdict.observes()
+            && let Some((revision, digest, binding)) = next
             && journal.observe(Observed {
-                revision: live.revision,
-                digest: live.digest,
+                revision,
+                digest,
                 binding,
             })
         {
@@ -109,7 +138,10 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
 
     /// Seal `locator` as the next revision over the observed record and
     /// journal it before the first send, then settle it. A saved upload must
-    /// settle first, and an observation from an older epoch must be renewed.
+    /// settle first. An observation from an older epoch must be renewed,
+    /// unless it is the drop that still stands. With no observation, a
+    /// standing signed drop is the base; a signed replacement must be
+    /// observed first.
     pub fn upload(
         &mut self,
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
@@ -121,13 +153,30 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             return Err(Error::Pending);
         }
         let head = self.current()?;
-        let (revision, predecessor) = match journal.observed {
+        let latest = self.latest_entry(book)?;
+        let standing = latest
+            .as_ref()
+            .map(|(entry, _)| signed_drop(entry))
+            .transpose()?
+            .flatten();
+        let base = match (journal.observed, standing) {
+            (Some(seen), _) if seen.binding.epoch == head.epoch => {
+                Some((seen.revision, seen.digest))
+            }
+            (Some(seen), Some(drop))
+                if (seen.revision, seen.digest) == (drop.revision, drop.digest) =>
+            {
+                Some((drop.revision, drop.digest))
+            }
+            (None, Some(drop)) => Some((drop.revision, drop.digest)),
+            (None, None) if latest.is_none() => None,
+            _ => return Err(Error::Refused),
+        };
+        let (revision, predecessor) = match base {
+            Some((revision, digest)) => {
+                (revision.checked_add(1).ok_or(Error::Refused)?, Some(digest))
+            }
             None => (1, None),
-            Some(seen) if seen.binding.epoch == head.epoch => (
-                seen.revision.checked_add(1).ok_or(Error::Refused)?,
-                Some(seen.digest),
-            ),
-            Some(_) => return Err(Error::Refused),
         };
         let envelope = client::seal_position(
             entropy,
@@ -185,11 +234,17 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             return Ok(None);
         };
         let saved = Saved::parse(&intent.envelope)?;
-        // Absence and missing edges mean something only on the complete chain.
+        // Missing edges mean something only on the complete chain.
         self.catch_up()?;
         let head = self.current()?;
-        let live = self.live(book)?;
-        let observed = self.walk_observed(book, &journal)?;
+        let live = match self.live(book, journal.observed)? {
+            Read::Record(live, _) => Some(live),
+            Read::Absent => None,
+            Read::Withheld => return Ok(Some(Settle::Unconfirmed)),
+        };
+        let observed = self
+            .walk_observed(book, journal.observed)?
+            .map(|(walk, _)| walk);
         let upload = &saved.upload;
         let (walk, at) = self.walk(book, upload.revision, upload.digest, &saved.writer)?;
         let base = match upload.base {
@@ -203,10 +258,9 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             upload,
             &Evidence {
                 epoch: head.epoch,
-                live: live.as_ref().map(|(live, _)| live),
+                live: live.as_ref(),
                 saved: &walk,
                 base: base.as_ref(),
-                listed: self.listed(book, saved.version)?,
                 observed: observed.as_ref(),
             },
         );
@@ -265,10 +319,11 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         }
     }
 
-    /// The live record for `book`, verified in the current epoch. A record
-    /// that cites unadopted state opens again after catching up, and stays
-    /// pending if the chain still does not reach that state.
-    fn live(&mut self, book: &Id) -> Result<Option<(Live, Checkpoint)>> {
+    /// The live record for `book`, verified in the current epoch, or what
+    /// the signed chain makes of its absence. A record that cites unadopted
+    /// state opens again after catching up, and stays pending if the chain
+    /// still does not reach that state.
+    fn live(&mut self, book: &Id, seen: Option<Observed>) -> Result<Read> {
         self.current()?;
         let reply = self.client.call(
             self.transport,
@@ -276,8 +331,8 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             &client::record_read(book),
         )?;
         match reply.first() {
-            Some(0xf6) if reply.len() == 1 => return Ok(None),
-            Some(0x82) => return self.dropped(book, &reply).map(Some),
+            Some(0xf6) if reply.len() == 1 => return self.absence(book, seen),
+            Some(0x82) => return self.dropped(book, &reply),
             _ => {}
         }
         let opened = match client::open_position(self.roster, self.content_key, book, &reply) {
@@ -299,13 +354,36 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             predecessor: opened.predecessor,
             dropped: false,
         };
-        Ok(Some((live, opened.binding.state())))
+        Ok(Read::Record(live, opened.binding.state()))
+    }
+
+    /// The one rule for Hub absence (SPEC-REPLAY-1, SPEC-CUTOVER-2): it is
+    /// evidence only once catch-up has verified that the Hub's chain ends
+    /// at the pinned head, and no adopted manifest lists `book` beyond the
+    /// observation `seen`. Otherwise the last signed entry decides: a drop
+    /// stands as the live record, and a replacement is being withheld.
+    fn absence(&mut self, book: &Id, seen: Option<Observed>) -> Result<Read> {
+        self.catch_up()?;
+        self.current()?;
+        let walked = self.walk_observed(book, seen)?;
+        let Some((entry, at)) = self.latest_entry(book)? else {
+            return Ok(Read::Absent);
+        };
+        if walked.is_some_and(|(walk, _)| walk.revision > entry.revision) {
+            return Ok(Read::Absent);
+        }
+        Ok(match signed_drop(&entry)? {
+            Some(drop) => Read::Record(drop, at),
+            None => Read::Withheld,
+        })
     }
 
     /// A drop proof standing for `book`'s live record. Its rotation must be
-    /// the exact adopted successor, adopt the current epoch, and drop this
-    /// book. Like a record, one citing unadopted state waits for catch-up.
-    fn dropped(&mut self, book: &Id, reply: &[u8]) -> Result<(Live, Checkpoint)> {
+    /// the exact adopted successor and hold the book's last signed entry, a
+    /// drop: SPEC-CUTOVER-2 keeps a drop as the base until a re-upload or a
+    /// later manifest entry supersedes it. Like a record, one citing
+    /// unadopted state waits for catch-up.
+    fn dropped(&mut self, book: &Id, reply: &[u8]) -> Result<Read> {
         let proof = client::drop_proof(reply)?;
         if proof.book != *book {
             return Err(Error::Refused);
@@ -318,20 +396,31 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
                 self.adopted(&proof)?.ok_or(Error::Pending)?
             }
         };
-        let entry = client::manifest_entry(proof.successor, book)?.ok_or(Error::Refused)?;
-        let Edge::Dropped(digest) = entry.edge else {
-            return Err(Error::Refused);
-        };
-        if state.epoch != self.current()?.epoch {
-            return Err(Error::Refused);
+        match self.latest_entry(book)? {
+            Some((entry, at)) if at == state => Ok(Read::Record(
+                signed_drop(&entry)?.ok_or(Error::Refused)?,
+                at,
+            )),
+            _ => Err(Error::Refused),
         }
-        let live = Live {
-            revision: entry.revision.checked_add(1).ok_or(Error::Invalid)?,
-            digest,
-            predecessor: Some(entry.digest),
-            dropped: true,
-        };
-        Ok((live, state))
+    }
+
+    /// The last manifest entry for `book` in the adopted chain, and the
+    /// state whose rotation signed it.
+    fn latest_entry(&self, book: &Id) -> Result<Option<(Entry, Checkpoint)>> {
+        for version in (1..=self.head()?.version).rev() {
+            let signed = self.roster.successor(version).map_err(store)?;
+            let signed = signed.ok_or(Error::Store)?;
+            if let Some(entry) = client::manifest_entry(signed, book)? {
+                let state = self
+                    .roster
+                    .find(&client::successor_head(signed)?)
+                    .map_err(store)?
+                    .ok_or(Error::Store)?;
+                return Ok(Some((entry, state.checkpoint())));
+            }
+        }
+        Ok(None)
     }
 
     /// The state a drop proof's rotation adopts, if this reader holds it.
@@ -346,15 +435,14 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         Ok(Some(state))
     }
 
-    /// The durable observation carried along signed migration edges.
-    fn walk_observed(&self, book: &Id, journal: &Journal) -> Result<Option<Walk>> {
-        journal
-            .observed
-            .map(|seen| {
-                Ok(self
-                    .walk(book, seen.revision, seen.digest, &seen.binding.head)?
-                    .0)
-            })
+    /// The durable observation carried along signed migration edges, and
+    /// the state that adopted its last edge.
+    fn walk_observed(
+        &self,
+        book: &Id,
+        seen: Option<Observed>,
+    ) -> Result<Option<(Walk, Checkpoint)>> {
+        seen.map(|seen| self.walk(book, seen.revision, seen.digest, &seen.binding.head))
             .transpose()
     }
 
@@ -409,17 +497,6 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         Ok((walk, at))
     }
 
-    /// Whether any rotation after `version` lists `book` in its manifest.
-    fn listed(&self, book: &Id, version: u64) -> Result<bool> {
-        for version in version + 1..=self.head()?.version {
-            let signed = self.roster.successor(version).map_err(store)?;
-            if client::manifest_entry(signed.ok_or(Error::Store)?, book)?.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     fn read_roster(&mut self, after: Option<&Hash>) -> Result<Vec<u8>> {
         self.client.call(
             self.transport,
@@ -448,6 +525,19 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     }
 }
 
+/// The live drop a manifest entry signs, or None for a replacement.
+fn signed_drop(entry: &Entry) -> Result<Option<Live>> {
+    let Edge::Dropped(digest) = entry.edge else {
+        return Ok(None);
+    };
+    Ok(Some(Live {
+        revision: entry.revision.checked_add(1).ok_or(Error::Invalid)?,
+        digest,
+        predecessor: Some(entry.digest),
+        dropped: true,
+    }))
+}
+
 fn store(error: StoreError) -> Error {
     match error {
         StoreError::Frozen => Error::Frozen,
@@ -459,7 +549,6 @@ fn store(error: StoreError) -> Error {
 /// writer state it cites.
 struct Saved {
     upload: Upload,
-    version: u64,
     writer: Hash,
 }
 
@@ -486,7 +575,6 @@ impl Saved {
                 },
                 epoch: header.field(5)?.uint()?,
             },
-            version: binding.field(0)?.uint()?,
             writer: fixed(binding.field(1)?)?,
         })
     }
