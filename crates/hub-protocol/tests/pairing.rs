@@ -37,10 +37,14 @@ const CONTENT_KEY: [u8; 32] = [2; 32];
 const START: u64 = 1_000_000;
 
 fn descriptor(id: Id, signing: &Key, service: &Key, wrap: &str) -> Vec<u8> {
+    member(id, 2, signing, service, wrap)
+}
+
+fn member(id: Id, role: u64, signing: &Key, service: &Key, wrap: &str) -> Vec<u8> {
     cbor(|out| {
         out.array(5)?;
         out.bytes(&id)?;
-        out.uint(2)?;
+        out.uint(role)?;
         out.bytes(&signing.public())?;
         out.bytes(&service.public())?;
         out.bytes(&hex(wrap))
@@ -800,14 +804,42 @@ fn a_second_attempt_cannot_replace_a_pending_enrollment() {
     assert_eq!(fs::read(dir.0.join("enroll.pending")).unwrap(), second);
 }
 
+/// B's exchange, A's approval and the add published through a Hub: the
+/// signed add and B's enrollment wrap.
+fn enroll(cast: &Cast, roster: &mut DurableRoster) -> (Vec<u8>, Vec<u8>) {
+    let evidence = {
+        let (mut a, hello, mut b) = cast.readers(roster, 1);
+        let run = exchange(&mut a, &mut b, hello, 11, false, |_, message| message).unwrap();
+        run.sent[10].clone()
+    };
+    approve(
+        roster,
+        &cast.endpoint(),
+        &evidence,
+        &mut fresh(9),
+        &ID_KEY,
+        &CONTENT_KEY,
+        &cast.keys[0],
+    )
+    .unwrap();
+    let mut net = Net::new(ORIGIN);
+    let collection = net.hub.install_collection(&cast.genesis).unwrap();
+    let client_a = net.device(collection, A, 2);
+    let head = publish(&mut net, &client_a, roster);
+    let (reply, enrollment) = fetch(&mut net, collection, B, 4, &head.head);
+    let add = client::chain(&reply).unwrap().successors[0].to_vec();
+    (add, enrollment)
+}
+
 /// After B's enrollment, A provisions a recovery member and then turns it
-/// off: a rotation that issues A and B fresh wraps. B's later wrap is sealed
-/// to `seal_to`.
+/// off: a rotation that issues A and B fresh wraps. B's later wrap carries
+/// `id_key` and a new content key, sealed to `seal_to`.
 fn rotate(
     cast: &Cast,
     enrolled: &VerifiedRoster,
     enrollment: &[u8],
     seal_to: &str,
+    id_key: &[u8; 32],
 ) -> ([Vec<u8>; 2], Vec<u8>) {
     let recovery = cbor(|out| {
         out.array(4)?;
@@ -836,7 +868,7 @@ fn rotate(
         2,
         &secret(B_WRAP_PUBLIC),
         &secret(seal_to),
-        (&[5; 32], &[6; 32]),
+        (id_key, &[6; 32]),
     );
     let version = at.version + 2;
     let manifest = cbor(|out| {
@@ -858,9 +890,10 @@ fn rotate(
 
 // TEST-S5-01. After a later rotation, activation needs both wraps: the exact
 // enrollment wrap must open, and the keys come from B's wrap at the head, so
-// the installed head and the key share an epoch. The rotation wrap is no
-// enrollment wrap, and a missing or unopenable head wrap, or an unopenable
-// enrollment wrap, is refused with nothing saved.
+// the installed head and the content key share an epoch. The ID key stays
+// stable. The rotation wrap is no enrollment wrap, and a missing or
+// unopenable head wrap, an unopenable enrollment wrap, or a head wrap with
+// another ID key is refused with nothing saved.
 #[test]
 fn activation_after_a_rotation_opens_both_wraps_and_returns_the_head_keys() {
     // (B holds C's wrap secret, the head wrap is sealed to C's key.)
@@ -869,64 +902,101 @@ fn activation_after_a_rotation_opens_both_wraps_and_returns_the_head_keys() {
         if holds_c {
             cast.b_wrap = secret(C_WRAP);
         }
-        let evidence = {
-            let (mut a, hello, mut b) = cast.readers(&roster, 1);
-            let run = exchange(&mut a, &mut b, hello, 11, false, |_, message| message).unwrap();
-            run.sent[10].clone()
-        };
-        approve(
-            &mut roster,
-            &cast.endpoint(),
-            &evidence,
-            &mut fresh(9),
-            &ID_KEY,
-            &CONTENT_KEY,
-            &cast.keys[0],
-        )
-        .unwrap();
-        let mut net = Net::new(ORIGIN);
-        let collection = net.hub.install_collection(&cast.genesis).unwrap();
-        let client_a = net.device(collection, A, 2);
-        let head = publish(&mut net, &client_a, &mut roster);
-        let (reply, enrollment) = fetch(&mut net, collection, B, 4, &head.head);
-        let add = client::chain(&reply).unwrap().successors[0].to_vec();
+        let (add, enrollment) = enroll(&cast, &mut roster);
+        let enrolled = roster.verified().unwrap();
         let seal_to = if sealed_to_c {
             C_WRAP_PUBLIC
         } else {
             B_WRAP_PUBLIC
         };
-        let ([provision, off], later) =
-            rotate(&cast, &roster.verified().unwrap(), &enrollment, seal_to);
+        let ([provision, off], later) = rotate(&cast, &enrolled, &enrollment, seal_to, &ID_KEY);
         let full = chain(&cast.genesis, &[&add, &provision, &off]);
         let dir = cast.b_dir();
-        let resumed = |enrollment: &[u8], head: Option<&[u8]>| {
+        let resumed = |full: &[u8], enrollment: &[u8], head: Option<&[u8]>| {
             resume(
                 &dir,
                 &cast.b,
                 &cast.b_wrap,
-                &full,
+                full,
                 Wraps { enrollment, head },
             )
         };
 
-        assert_eq!(resumed(&later, Some(&later)).err(), Some(Error::Mismatch));
-        assert_eq!(resumed(&enrollment, None).err(), Some(Error::Mismatch));
         assert_eq!(
-            resumed(&enrollment, Some(&enrollment)).err(),
+            resumed(&full, &later, Some(&later)).err(),
             Some(Error::Mismatch)
         );
-        if holds_c == sealed_to_c && !holds_c {
-            let active = resumed(&enrollment, Some(&later)).unwrap();
-            assert_eq!((*active.id_key, *active.content_key), ([5; 32], [6; 32]));
+        assert_eq!(
+            resumed(&full, &enrollment, None).err(),
+            Some(Error::Mismatch)
+        );
+        assert_eq!(
+            resumed(&full, &enrollment, Some(&enrollment)).err(),
+            Some(Error::Mismatch)
+        );
+        let opens = holds_c == sealed_to_c && !holds_c;
+        if opens {
+            let ([provision, off], other_id) =
+                rotate(&cast, &enrolled, &enrollment, seal_to, &[9; 32]);
+            let other = chain(&cast.genesis, &[&add, &provision, &off]);
+            assert_eq!(
+                resumed(&other, &enrollment, Some(&other_id)).err(),
+                Some(Error::Mismatch)
+            );
+            assert!(!persisted(&dir));
+            let active = resumed(&full, &enrollment, Some(&later)).unwrap();
+            assert_eq!((*active.id_key, *active.content_key), (ID_KEY, [6; 32]));
             assert_eq!(active.roster.verified().unwrap().checkpoint().version, 3);
         } else {
             assert_eq!(
-                resumed(&enrollment, Some(&later)).err(),
+                resumed(&full, &enrollment, Some(&later)).err(),
                 Some(Error::Crypto)
             );
         }
-        assert_eq!(persisted(&dir), holds_c == sealed_to_c && !holds_c);
+        assert_eq!(persisted(&dir), opens);
     }
+}
+
+// TEST-S5-01. A legal transfer of authority to B after the add changes only
+// B's role at the head. B still activates from its enrollment wrap and its
+// head wrap, which binds the new role.
+#[test]
+fn activation_after_authority_moves_to_the_joiner() {
+    let (cast, mut roster) = Cast::new();
+    let (add, enrollment) = enroll(&cast, &mut roster);
+    let enrolled = roster.verified().unwrap();
+    let a = member(A, 2, &cast.keys[0], &cast.keys[1], &"0b".repeat(32));
+    let b = member(B, 1, &cast.keys[2], &cast.keys[3], B_WRAP_PUBLIC);
+    let transfer_core = core(&enrolled.checkpoint(), 3, &[&a, &b], None);
+    let wrap = issue_wrap(
+        &transfer_core,
+        &B,
+        1,
+        &secret(B_WRAP_PUBLIC),
+        &secret(B_WRAP_PUBLIC),
+        (&ID_KEY, &CONTENT_KEY),
+    );
+    let version = enrolled.checkpoint().version + 1;
+    let transfer = sign(
+        &transfer_core,
+        &[(A, version, [0x22; 32]), (B, version, sha256(&wrap))],
+        None,
+        &cast.keys[0],
+    );
+    let full = chain(&cast.genesis, &[&add, &transfer]);
+    let active = resume(
+        &cast.b_dir(),
+        &cast.b,
+        &cast.b_wrap,
+        &full,
+        Wraps {
+            enrollment: &enrollment,
+            head: Some(&wrap),
+        },
+    )
+    .unwrap();
+    assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
+    assert_eq!(active.roster.verified().unwrap().checkpoint().version, 2);
 }
 
 // TEST-S5-01. A start whose roster_version leaves no room for an add, up to

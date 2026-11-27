@@ -740,7 +740,9 @@ pub fn resume(
         _ => return Err(Error::Mismatch),
     };
     let head = &states[states.len() - 1];
-    if at_pin.checkpoint() != pinned || !head.lists(descriptor)? {
+    // The exact descriptor is checked at the enrolled state; a later
+    // transfer may change only the role.
+    if at_pin.checkpoint() != pinned || !head.lists_keys(descriptor)? {
         return Err(Error::Mismatch);
     }
     let peer_a = start.named(Name::PeerA)?.encoded();
@@ -775,7 +777,14 @@ pub fn resume(
     let open = |wrap| open_committed(wrap_secret, codec().decode(Form::Wrap, wrap)?);
     let enrollment = open(wraps.enrollment)?;
     let (id_key, content_key) = match current {
-        Some(wrap) => open(wrap)?,
+        Some(wrap) => {
+            let (id_key, content_key) = open(wrap)?;
+            // The ID key stays stable through rotations.
+            if *id_key != *enrollment.0 {
+                return Err(Error::Mismatch);
+            }
+            (id_key, content_key)
+        }
         None => enrollment,
     };
 

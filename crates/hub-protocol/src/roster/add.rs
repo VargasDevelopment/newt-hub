@@ -44,6 +44,16 @@ impl VerifiedRoster {
         Ok(self.devices().contains(&member))
     }
 
+    /// Whether a current device has `descriptor`'s ID and keys in any role,
+    /// as it may after a transfer of authority.
+    pub fn lists_keys(&self, descriptor: &[u8]) -> Result<bool> {
+        let member = Member::decode(codec(self.p256).decode(Form::Device, descriptor)?)?;
+        Ok(self
+            .devices()
+            .iter()
+            .any(|device| device.id == member.id && device.keys() == member.keys()))
+    }
+
     /// The kind 1 core that adds `joiner` (a canonical device descriptor) as
     /// an ordinary member of this state.
     pub fn add_core<'a>(&self, joiner: &[u8], out: &'a mut [u8]) -> Result<&'a [u8]> {
