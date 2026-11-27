@@ -79,11 +79,7 @@ pub fn seal_wrap(
         aad,
         &mut seed,
     );
-    if seed.invalid || seed.calls != 1 {
-        entropy.suspend_for_entropy_failure();
-        buffer.zeroize();
-        return Err(Error::Entropy);
-    }
+    finish_seed(&seed, entropy, buffer)?;
     match result {
         Ok((encapsulation, tag)) => Ok(WrapSeal {
             encapsulation: encapsulation.to_bytes().into(),
@@ -97,7 +93,7 @@ pub fn seal_wrap(
 }
 
 pub fn open_wrap(
-    recipient: &[u8; 32],
+    recipient_secret: &[u8; 32],
     encapsulation: &[u8; 32],
     info: &[u8],
     aad: &[u8],
@@ -107,7 +103,8 @@ pub fn open_wrap(
     if !canonical_x25519(encapsulation) {
         return Err(Error::Key);
     }
-    let private = <SuiteKem as Kem>::PrivateKey::from_bytes(recipient).map_err(|_| Error::Key)?;
+    let private =
+        <SuiteKem as Kem>::PrivateKey::from_bytes(recipient_secret).map_err(|_| Error::Key)?;
     let encapsulated =
         <SuiteKem as Kem>::EncappedKey::from_bytes(encapsulation).map_err(|_| Error::Key)?;
     let tag = AeadTag::<AesGcm128>::from_bytes(tag).map_err(|_| Error::Bounds)?;
@@ -126,4 +123,63 @@ pub fn open_wrap(
         return Err(Error::Authentication);
     }
     Ok(())
+}
+
+fn finish_seed(
+    seed: &KemSeed,
+    entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+    buffer: &mut [u8],
+) -> Result<(), Error> {
+    if seed.invalid || seed.calls != 1 {
+        entropy.suspend_for_entropy_failure();
+        buffer.zeroize();
+        return Err(Error::Entropy);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kem_seed_guard_fails_closed() {
+        for pattern in 0..5 {
+            let mut seed = KemSeed {
+                bytes: Zeroizing::new([7; 32]),
+                calls: 0,
+                invalid: false,
+            };
+            let mut entropy = NetworkEntropy::from_ready_source(KemSeed {
+                bytes: Zeroizing::new([9; 32]),
+                calls: 0,
+                invalid: false,
+            });
+            let mut output = [1; 32];
+            if matches!(pattern, 1 | 2) {
+                seed.try_fill_bytes(&mut [0; 32]).unwrap();
+            }
+            if pattern == 2 {
+                seed.try_fill_bytes(&mut [0; 32]).unwrap();
+            }
+            if pattern == 3 {
+                seed.try_fill_bytes(&mut [0; 31]).unwrap();
+            }
+            if pattern == 4 {
+                seed.try_next_u32().unwrap();
+            }
+            if pattern == 1 {
+                assert_eq!(finish_seed(&seed, &mut entropy, &mut output), Ok(()));
+                assert_eq!(output, [1; 32]);
+                assert!(entropy.key().is_ok());
+            } else {
+                assert_eq!(
+                    finish_seed(&seed, &mut entropy, &mut output),
+                    Err(Error::Entropy)
+                );
+                assert_eq!(output, [0; 32]);
+                assert_eq!(entropy.key().err(), Some(Error::Entropy));
+            }
+        }
+    }
 }

@@ -1,10 +1,12 @@
 mod origin;
 mod schema;
+mod view;
 
 use crate::{Decoder, Encoder, Error, canonical_x25519};
 
-pub use schema::Form;
 use schema::{Field, ListOrder};
+pub use schema::{Form, Name};
+pub use view::{Value, View};
 
 /// Field indexes are zero-based positions after the purpose tag, if present.
 /// Return None for a missing limit. Nested fields use their own form.
@@ -38,8 +40,9 @@ impl<'a> Codec<'a> {
     }
 
     /// Validate the complete shape before exposing a cursor over borrowed fields.
-    pub fn decode<'b>(&self, form: Form, bytes: &'b [u8]) -> Result<Decoder<'b>, Error> {
-        self.validate(form, bytes).map(Decoder::new)
+    pub fn decode<'b>(&self, form: Form, bytes: &'b [u8]) -> Result<View<'b>, Error> {
+        self.validate(form, bytes)
+            .map(|bytes| View::new(form, bytes))
     }
 
     pub fn unpad_locator<'b>(&self, bucket: &'b [u8]) -> Result<&'b [u8], Error> {
@@ -75,12 +78,7 @@ impl<'a> Codec<'a> {
 
     fn form(&self, form: Form, input: &mut Decoder<'_>) -> Result<(), Error> {
         if form == Form::Inventory {
-            return self.field(
-                form,
-                0,
-                Field::List(Form::InventoryRow, ListOrder::Direct),
-                input,
-            );
+            return self.field(form, 0, form.fields()[0], input);
         }
         let original = input.remaining();
         let fields = form.fields();
@@ -95,36 +93,35 @@ impl<'a> Codec<'a> {
             return Err(Error::Schema);
         }
 
-        let relationship = form.checked_fields();
-        let mut checked = [&[][..]; 4];
         for (index, &field) in fields.iter().enumerate() {
-            let start = input.remaining();
             self.field(form, index, field, input)?;
-            if let Some(slot) = relationship.iter().position(|&position| position == index) {
-                checked[slot] = &start[..start.len() - input.remaining().len()];
-            }
         }
+        let view = View::new(form, &original[..original.len() - input.remaining().len()]);
         match form {
-            Form::Device | Form::Recovery => {
-                same_member(&member(form, &mut Decoder::new(original))?)
-            }
+            Form::Device | Form::Recovery => same_member(&member(view)?),
             Form::Genesis => {
-                if member(Form::Device, &mut Decoder::new(checked[0]))?.role != 1 {
+                if view
+                    .named(Name::Initial)?
+                    .view(Form::Device)
+                    .named(Name::Role)?
+                    .uint()?
+                    != 1
+                {
                     return Err(Error::Schema);
                 }
                 Ok(())
             }
-            Form::Core => roster(checked[0], checked[1]),
+            Form::Core => roster(view.named(Name::Devices)?, view.named(Name::Recovery)?),
             Form::PairStart => {
                 distinguish(
-                    &member(Form::Device, &mut Decoder::new(checked[0]))?,
-                    &member(Form::Device, &mut Decoder::new(checked[1]))?,
+                    &member(view.named(Name::PeerA)?.view(Form::Device))?,
+                    &member(view.named(Name::PeerB)?.view(Form::Device))?,
                 )?;
-                match_trust(checked[2], checked[3])
+                match_trust(view)
             }
-            Form::BackupAnchor | Form::DeviceCredentials => match_trust(checked[0], checked[1]),
-            Form::ManifestRow => check_manifest_row(checked[0], checked[1], checked[2]),
-            Form::RecordHeader => match_migration_source(checked[0], checked[1]),
+            Form::BackupAnchor | Form::DeviceCredentials => match_trust(view),
+            Form::ManifestRow => check_manifest_row(view),
+            Form::RecordHeader => match_migration_source(view),
             _ => Ok(()),
         }
     }
@@ -137,6 +134,7 @@ impl<'a> Codec<'a> {
         input: &mut Decoder<'_>,
     ) -> Result<(), Error> {
         match field {
+            Field::Named(_, inner) => self.field(form, index, *inner, input)?,
             Field::Uint(min, max) => {
                 if !(min..=max).contains(&input.uint()?) {
                     return Err(Error::Schema);
@@ -152,8 +150,7 @@ impl<'a> Codec<'a> {
             }
             Field::Bucket => {
                 let bucket = self.bounds.record_bucket();
-                let limit = self.maximum(form, index)?.min(bucket);
-                if input.bytes(limit)?.len() != bucket {
+                if input.bytes(bucket)?.len() != bucket {
                     return Err(Error::Schema);
                 }
             }
@@ -199,13 +196,15 @@ impl<'a> Codec<'a> {
                 let count = input.array(self.maximum(form, index)?)?;
                 let mut previous = None;
                 for _ in 0..count {
-                    let mut row = *input;
+                    let start = input.remaining();
                     self.form(child, input)?;
-                    row.array(child.fields().len())?;
-                    if order == ListOrder::Nested {
-                        row.array(3)?;
-                    }
-                    let id = row.fixed::<16>()?;
+                    let row = View::new(child, &start[..start.len() - input.remaining().len()]);
+                    let row = if order == ListOrder::Nested {
+                        row.named(Name::Source)?.view(Form::InventoryRow)
+                    } else {
+                        row
+                    };
+                    let id = row.named(Name::Id)?.bytes()?;
                     if let Some(prev) = previous
                         && prev >= id
                     {
@@ -240,27 +239,17 @@ pub fn encode<'a>(
 }
 
 struct Member<'a> {
-    id: &'a [u8; 16],
-    role: u64,
+    id: &'a [u8],
     keys: [&'a [u8]; 3],
 }
 
-fn member<'a>(form: Form, reader: &mut Decoder<'a>) -> Result<Member<'a>, Error> {
-    // Within a descriptor the only equal-width slots are signing and service.
-    let device = form == Form::Device;
-    let count = if device { 5 } else { 4 };
-    if reader.array(count)? != count {
-        return Err(Error::Schema);
-    }
-    let id = reader.fixed()?;
-    let role = if device { reader.uint()? } else { 3 };
+fn member(view: View<'_>) -> Result<Member<'_>, Error> {
     Ok(Member {
-        id,
-        role,
+        id: view.named(Name::Id)?.bytes()?,
         keys: [
-            reader.fixed::<65>()?,
-            reader.fixed::<65>()?,
-            reader.fixed::<32>()?,
+            view.named(Name::Signing)?.bytes()?,
+            view.named(Name::Service)?.bytes()?,
+            view.named(Name::WrapKey)?.bytes()?,
         ],
     })
 }
@@ -279,26 +268,23 @@ fn distinguish(a: &Member<'_>, b: &Member<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn roster(devices: &[u8], recovery: &[u8]) -> Result<(), Error> {
-    let mut rows = Decoder::new(devices);
-    let count = rows.array(devices.len())?;
-    let first = rows;
-    let recovery = if recovery == [0xf6] {
+fn roster(devices: Value<'_>, recovery: Value<'_>) -> Result<(), Error> {
+    let recovery = if recovery.is_null() {
         None
     } else {
-        Some(member(Form::Recovery, &mut Decoder::new(recovery))?)
+        Some(member(recovery.view(Form::Recovery))?)
     };
     // Revisit validated rows to check cross-slot collisions without a key table.
     let mut authority_count = 0;
-    for index in 0..count {
-        let current = member(Form::Device, &mut rows)?;
-        authority_count += usize::from(current.role == 1);
+    for (index, row) in devices.items()?.enumerate() {
+        let row = row?.view(Form::Device);
+        let current = member(row)?;
+        authority_count += usize::from(row.named(Name::Role)?.uint()? == 1);
         if let Some(recovery) = &recovery {
             distinguish(&current, recovery)?;
         }
-        let mut earlier = first;
-        for _ in 0..index {
-            distinguish(&current, &member(Form::Device, &mut earlier)?)?;
+        for earlier in devices.items()?.take(index) {
+            distinguish(&current, &member(earlier?.view(Form::Device))?)?;
         }
     }
     if authority_count != 1 {
@@ -307,16 +293,14 @@ fn roster(devices: &[u8], recovery: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn match_trust(encoded_origin: &[u8], trust: &[u8]) -> Result<(), Error> {
-    let origin = Decoder::new(encoded_origin).text(encoded_origin.len())?;
-    let mut reader = Decoder::new(trust);
-    reader.array(3)?;
-    let tag = reader.uint()?;
-    let value = reader.text(trust.len())?;
-    let matched = if Some(tag) == Form::CaTrust.tag() {
-        origin::host(origin) == Some(value) && value.parse::<core::net::Ipv4Addr>().is_err()
+fn match_trust(view: View<'_>) -> Result<(), Error> {
+    let origin = view.named(Name::Origin)?.text()?;
+    let trust = view.named(Name::Trust)?;
+    let matched = if Some(trust.tag()?) == Form::CaTrust.tag() {
+        let value = trust.view(Form::CaTrust).named(Name::Host)?.text()?;
+        origin::host(origin) == Some(value)
     } else {
-        origin == value
+        origin == trust.view(Form::PinTrust).named(Name::Origin)?.text()?
     };
     if !matched {
         return Err(Error::Schema);
@@ -324,33 +308,29 @@ fn match_trust(encoded_origin: &[u8], trust: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_manifest_row(source: &[u8], replacement: &[u8], drop: &[u8]) -> Result<(), Error> {
-    if (replacement == [0xf6]) == (drop == [0xf6]) {
+fn check_manifest_row(view: View<'_>) -> Result<(), Error> {
+    let replacement = view.named(Name::Replacement)?;
+    let drop = view.named(Name::Drop)?;
+    if replacement.is_null() == drop.is_null() {
         return Err(Error::Schema);
     }
-    if drop != [0xf6] {
-        let mut inventory = Decoder::new(source);
-        inventory.array(3)?;
-        let mut drop_fields = Decoder::new(drop);
-        drop_fields.array(5)?;
-        drop_fields.uint()?;
-        // Both objects encode the same source tuple with deterministic CBOR.
-        if !drop_fields.remaining().starts_with(inventory.remaining()) {
-            return Err(Error::Schema);
+    if !drop.is_null() {
+        let source = view.named(Name::Source)?.view(Form::InventoryRow);
+        let drop = drop.view(Form::Drop);
+        for field in [Name::Id, Name::Revision, Name::Digest] {
+            if source.named(field)?.encoded() != drop.named(field)?.encoded() {
+                return Err(Error::Schema);
+            }
         }
     }
     Ok(())
 }
 
-fn match_migration_source(predecessor: &[u8], binding: &[u8]) -> Result<(), Error> {
-    let mut binding = Decoder::new(binding);
-    binding.array(6)?;
-    if Some(binding.uint()?) == Form::MigrationBinding.tag() {
-        binding.uint()?;
-        binding.fixed::<32>()?;
-        binding.uint()?;
-        binding.fixed::<32>()?;
-        if binding.remaining() != predecessor {
+fn match_migration_source(view: View<'_>) -> Result<(), Error> {
+    let binding = view.named(Name::Binding)?;
+    if Some(binding.tag()?) == Form::MigrationBinding.tag() {
+        let source = binding.view(Form::MigrationBinding).named(Name::Digest)?;
+        if source.encoded() != view.named(Name::Predecessor)?.encoded() {
             return Err(Error::Schema);
         }
     }

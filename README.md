@@ -20,19 +20,22 @@ cryptographic primitives. It uses caller-owned buffers and builds without
 
 ## Verification
 
-Use Rust 1.93.1 and set `CARGO_HOME="$PWD/.cargo-home"` before acquiring
+Run the host suite with `--all-features` to include the wire and crypto tests.
+
+Use the pinned Rust 1.93.1 toolchain with the `riscv32imc-unknown-none-elf`
+standard library installed. Set `CARGO_HOME="$PWD/.cargo-home"` before acquiring
 the locked dependencies. The default crate and all tests
 can be built offline once the approved archives are local.
 
 ```sh
 cargo test --locked --offline --all-features
-cargo build --locked --offline --release --features client-crypto \
+cargo +1.93.1 build --locked --offline --release --features client-crypto \
   --target riscv32imc-unknown-none-elf
 ```
 
 The checked-in wire vectors use CPython 3.14.4, cbor2 6.3.0 and synthetic
-P-256 public points from OpenSSL. Run `tools/wire_vectors.py` with that
-interpreter environment to regenerate them. Primitive known answers use
+P-256 public points from OpenSSL. Build the OpenSSL vector tool below and set `OPENSSL_VECTORS` to its path
+when running `tools/wire_vectors.py` in that interpreter environment. Primitive known answers use
 RFC 4231, RFC 5869, RFC 6979, RFC 7748, RFC 8452 and RFC 9180.
 
 The optional Wycheproof test reads a local projection of the five

@@ -3,6 +3,7 @@ import hashlib
 import hmac
 from pathlib import Path
 import subprocess
+import os
 
 import cbor2
 
@@ -33,14 +34,24 @@ def run():
     origin = "https://example.com"
     ca, pin = [26, "example.com"], [27, origin, b(9)]
     a = [b(1, 16), 1, point(1), point(2), b(11)]
-    z = [b(2, 16), 2, point(3), point(4), b(21)]
+    # RFC 9180 Appendix A.1.1 recipient, used only as a synthetic fixture.
+    private = bytes.fromhex("4612c550263fc8ad58375df3f557aac531d26850903e55a9f23f21d8534e8ac8")
+    public = bytes.fromhex("3948cfe0ad1ddb695d780e59077195da6c56506b027329794ab02bca80815c4d")
+    z = [b(2, 16), 2, point(3), point(4), public]
     recovery = [b(3, 16), point(5), point(6), b(31)]
     genesis = [1, 1, 1, a]
     collection = digest(genesis)
     core = [2, 1, 1, collection, collection, 1, 1, 0, [a, z], None]
     header = [5, digest(core), 1, 0, collection, 1, z[0], 2, z[4]]
     info = [6, *header[1:]]
-    wrap = [7, header, b(7), b(8, 85)]
+    payload = [8, b(1), b(2)]
+    tool = os.environ["OPENSSL_VECTORS"]
+    enc, sealed = map(bytes.fromhex, subprocess.check_output(
+        [tool, "wrap-fixture", private.hex(), b(12).hex(), encode(info).hex(),
+         encode(header).hex(), encode(payload).hex()], text=True,
+    ).split())
+    wrap = [7, header, enc, sealed]
+    recovery_header = [5, digest(core), 1, 0, collection, 1, recovery[0], 3, recovery[3]]
     commitment = [z[0], 1, digest(wrap)]
     checkpoint = [29, collection, collection, 0, 0]
     body = [3, core, [commitment], None]
@@ -77,7 +88,7 @@ def run():
     fixtures = [
         ("Genesis", genesis), ("Core", core), ("SignedBody", body),
         ("SignedSuccessor", successor), ("WrapHeader", header), ("WrapInfo", info),
-        ("Wrap", wrap), ("WrapPayload", [8, b(1), b(2)]), ("PairStart", start),
+        ("Wrap", wrap), ("WrapPayload", payload), ("WrapHeader", recovery_header), ("PairStart", start),
         ("PairCommitment", pair_commitment), ("SasInfo", sas),
         *[("ConfirmationInfo", i) for i in mac_info],
         *[("ConfirmationInput", i) for i in mac_input],
@@ -112,6 +123,22 @@ def run():
     dest = Path(__file__).resolve().parents[1] / "crates/hub-protocol/tests/fixtures"
     (dest / "wire.txt").write_text("".join(
         f"{form} {encode(value).hex()} {digest(value).hex()}\n" for form, value in fixtures
+    ))
+    invalid = [
+        ("manifest-both", "ManifestRow", [row, b(23), drop]),
+        ("manifest-neither", "ManifestRow", [row, None, None]),
+        ("drop-source-id", "ManifestRow", [row, None, [25, b(24, 16), row[1], row[2], drop[-1]]]),
+        ("drop-source-digest", "ManifestRow", [row, None, [25, row[0], row[1], b(24), drop[-1]]]),
+        ("envelope-short-bucket", "Envelope", [*envelope[:2], envelope[2][:-1], envelope[3]]),
+        ("drop-source-revision", "ManifestRow", [row, None, [25, row[0], row[1] + 1, row[2], drop[-1]]]),
+        ("migration-source", "RecordHeader", [*migrated_header[:-1], [*migration[:-1], b(24)]]),
+        ("genesis-role", "Genesis", [1, 1, 1, z]),
+        ("core-no-authority", "Core", [*core[:8], [[a[0], 2, *a[2:]], z], None]),
+        ("core-two-authorities", "Core", [*core[:8], [a, [z[0], 1, *z[2:]]], None]),
+        ("ca-host", "BackupAnchor", [28, collection, origin, [26, "example"]]),
+    ]
+    (dest / "wire-invalid.txt").write_text("".join(
+        f"{label} {form} {encode(value).hex()}\n" for label, form, value in invalid
     ))
     (dest / "derivations.txt").write_text("".join(
         f"{name} {value.hex()}\n" for name, value in [

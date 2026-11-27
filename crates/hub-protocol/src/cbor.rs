@@ -156,6 +156,31 @@ impl<'a> Decoder<'a> {
         str::from_utf8(self.take(count)?).map_err(|_| Error::Utf8)
     }
 
+    // Only used to project fields from an already schema-validated object.
+    pub(crate) fn item(&mut self) -> Result<&'a [u8], Error> {
+        let start = self.input;
+        match self.next()? >> 5 {
+            0 => {
+                self.uint()?;
+            }
+            2 => {
+                self.bytes(start.len())?;
+            }
+            3 => {
+                self.text(start.len())?;
+            }
+            4 => {
+                let count = self.array(start.len())?;
+                for _ in 0..count {
+                    self.item()?;
+                }
+            }
+            7 => self.null()?,
+            _ => return Err(Error::Type),
+        }
+        Ok(&start[..start.len() - self.input.len()])
+    }
+
     pub fn null(&mut self) -> Result<(), Error> {
         if self.read(7)? == 22 {
             Ok(())
