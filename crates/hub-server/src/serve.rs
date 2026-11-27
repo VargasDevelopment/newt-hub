@@ -27,7 +27,7 @@ use hyper_util::{
 use newt_hub_protocol::hub::{self, Hub, MAX_BODY, Operation, valid_origin};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     runtime::Runtime,
     sync::{Semaphore, mpsc, oneshot},
     time::{Sleep, sleep, timeout},
@@ -42,7 +42,7 @@ use tokio_rustls::{
 };
 
 use crate::{
-    Config, SystemEntropy,
+    Config, Deadlines, SystemEntropy,
     sqlite::{OpenError, SqliteStorage},
 };
 
@@ -50,13 +50,6 @@ const CBOR: HeaderValue = HeaderValue::from_static("application/cbor");
 const MAX_CONNECTIONS: usize = 64;
 // Requests waiting for the single SQLite worker; more get 503 at once.
 const MAX_QUEUED: usize = 32;
-// Each phase of a connection has its own deadline, so a slow but steady
-// download of a large roster is never cut off. The header deadline also
-// bounds an idle keep-alive connection.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-const BODY_TIMEOUT: Duration = Duration::from_secs(10);
-const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
@@ -79,6 +72,12 @@ impl fmt::Display for StartError {
 }
 
 impl std::error::Error for StartError {}
+
+#[derive(Clone)]
+struct Routes {
+    queue: mpsc::Sender<Job>,
+    body: Duration,
+}
 
 struct Job {
     operation: Operation,
@@ -117,11 +116,11 @@ impl Instance {
         let hub =
             Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?;
         let (queue, worker) = worker(hub).map_err(StartError::Io)?;
-        let app = Router::new()
-            .route("/v1/{*suffix}", post(route))
-            .layer(DefaultBodyLimit::max(MAX_BODY))
-            .with_state(queue);
-        let accept = runtime.spawn(accept(listener, acceptor, app));
+        let routes = Routes {
+            queue,
+            body: config.deadlines.body,
+        };
+        let accept = runtime.spawn(accept(listener, acceptor, app(routes), config.deadlines));
         Ok(Self {
             address,
             runtime: Some(runtime),
@@ -188,7 +187,14 @@ fn worker(
     Ok((queue, worker))
 }
 
-async fn accept(listener: TcpListener, acceptor: TlsAcceptor, app: Router) {
+fn app(routes: Routes) -> Router {
+    Router::new()
+        .route("/v1/{*suffix}", post(route))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(routes)
+}
+
+async fn accept(listener: TcpListener, acceptor: TlsAcceptor, app: Router, deadlines: Deadlines) {
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let stream = match listener.accept().await {
@@ -203,33 +209,41 @@ async fn accept(listener: TcpListener, acceptor: TlsAcceptor, app: Router) {
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             continue;
         };
-        let acceptor = acceptor.clone();
-        let service = TowerToHyperService::new(app.clone());
+        let (acceptor, app) = (acceptor.clone(), app.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            let Ok(Ok(tls)) = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else {
-                return;
-            };
-            let _ = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_TIMEOUT)
-                .serve_connection(TokioIo::new(WriteIdle::new(tls)), service)
-                .await;
+            connection(stream, acceptor, app, deadlines).await;
         });
     }
 }
 
-/// Fails a write that makes no progress for `WRITE_IDLE_TIMEOUT`, so a client
-/// that stops reading cannot hold a connection while a slow one can finish.
+async fn connection(stream: TcpStream, acceptor: TlsAcceptor, app: Router, deadlines: Deadlines) {
+    // Write progress is measured at the socket, below TLS: a TLS flush can
+    // stay pending for a whole buffer while its ciphertext still drains.
+    let socket = WriteIdle::new(stream, deadlines.write_idle);
+    let Ok(Ok(tls)) = timeout(deadlines.handshake, acceptor.accept(socket)).await else {
+        return;
+    };
+    let _ = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(deadlines.header)
+        .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
+        .await;
+}
+
+/// Fails a write that makes no progress for `idle`, so a client that stops
+/// reading cannot hold a connection while a slow one can finish.
 struct WriteIdle<T> {
     inner: T,
+    idle: Duration,
     stalled: Option<Pin<Box<Sleep>>>,
 }
 
 impl<T> WriteIdle<T> {
-    fn new(inner: T) -> Self {
+    fn new(inner: T, idle: Duration) -> Self {
         Self {
             inner,
+            idle,
             stalled: None,
         }
     }
@@ -243,9 +257,8 @@ impl<T> WriteIdle<T> {
             self.stalled = None;
             return poll;
         }
-        let stalled = self
-            .stalled
-            .get_or_insert_with(|| Box::pin(sleep(WRITE_IDLE_TIMEOUT)));
+        let idle = self.idle;
+        let stalled = self.stalled.get_or_insert_with(|| Box::pin(sleep(idle)));
         ready!(stalled.as_mut().poll(cx));
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
@@ -299,7 +312,7 @@ fn cbor(headers: &HeaderMap) -> bool {
 /// Map each core outcome to one status code. Refused stays 403 for every
 /// unknown, forbidden, expired or replayed request.
 async fn route(
-    State(queue): State<mpsc::Sender<Job>>,
+    State(Routes { queue, body }): State<Routes>,
     Suffix(suffix): Suffix<String>,
     headers: HeaderMap,
     request: Request,
@@ -311,7 +324,7 @@ async fn route(
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
     // The body limit layer still applies: an oversized body gets 413.
-    let body = match timeout(BODY_TIMEOUT, Bytes::from_request(request, &())).await {
+    let body = match timeout(body, Bytes::from_request(request, &())).await {
         Ok(Ok(body)) => body,
         Ok(Err(rejection)) => return rejection.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
@@ -334,3 +347,6 @@ async fn route(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

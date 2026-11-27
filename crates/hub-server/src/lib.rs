@@ -6,7 +6,7 @@ mod config;
 mod serve;
 pub mod sqlite;
 
-pub use config::{Config, USAGE};
+pub use config::{Config, Deadlines, USAGE};
 pub use serve::{Instance, StartError};
 
 use newt_hub_protocol::hub::{self, Entropy};

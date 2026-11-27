@@ -2,7 +2,7 @@
 //! one `BEGIN IMMEDIATE` transaction, so a crash leaves the old or the new
 //! state, never a mix.
 
-use std::{fmt, path::Path, time::Duration};
+use std::{fmt, fs, io, path::Path, time::Duration};
 
 use newt_hub_protocol::hub::{
     Error, Hash, Id, Result,
@@ -64,6 +64,8 @@ pub struct SqliteStorage {
 
 #[derive(Debug)]
 pub enum OpenError {
+    /// The path could not be resolved or, for `create`, reserved.
+    Io(io::Error),
     Sqlite(rusqlite::Error),
     /// Neither empty nor a Hub database of this schema; left unchanged.
     Foreign,
@@ -77,6 +79,7 @@ pub enum OpenError {
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Io(error) => write!(f, "{error}"),
             Self::Sqlite(error) => write!(f, "{error}"),
             Self::Foreign => f.write_str("not an empty or Newt Hub database; left unchanged"),
             Self::Origin(bound) => write!(f, "the database belongs to {bound}"),
@@ -94,7 +97,6 @@ impl From<rusqlite::Error> for OpenError {
 }
 
 /// What the file is, read without changing it.
-#[derive(PartialEq)]
 enum Kind {
     Empty,
     Hub,
@@ -112,18 +114,38 @@ fn kind(connection: &Connection) -> rusqlite::Result<Kind> {
     })
 }
 
+/// Refuse any file but an empty one or this origin's Hub database, without
+/// changing it. True when the file is empty and needs its schema.
+fn check(connection: &Connection, origin: &str) -> std::result::Result<bool, OpenError> {
+    match kind(connection)? {
+        Kind::Empty => Ok(true),
+        Kind::Foreign => Err(OpenError::Foreign),
+        Kind::Hub => {
+            let bound: String =
+                connection.query_row("SELECT origin FROM hub", [], |row| row.get(0))?;
+            if bound == origin {
+                Ok(false)
+            } else {
+                Err(OpenError::Origin(bound))
+            }
+        }
+    }
+}
+
 impl SqliteStorage {
     /// Open the Hub database for `origin`, or initialize an empty file. Any
-    /// other file is refused before its journal mode or contents change. WAL
-    /// with `synchronous=FULL` makes every acknowledged commit survive power
-    /// loss; both are read back. A second connection, such as local
-    /// provisioning, waits for the writer.
+    /// other file, including another origin's Hub database, is refused
+    /// before its journal mode or contents change. WAL with
+    /// `synchronous=FULL` makes every acknowledged commit survive power loss;
+    /// both are read back. A second connection, such as local provisioning,
+    /// waits for the writer.
     pub fn open(path: &Path, origin: &str) -> std::result::Result<Self, OpenError> {
+        // The bundled SQLite reads any name starting with `file:` as a URI
+        // that can name another file. An absolute path never does.
+        let path = std::path::absolute(path).map_err(OpenError::Io)?;
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        if kind(&connection)? == Kind::Foreign {
-            return Err(OpenError::Foreign);
-        }
+        check(&connection, origin)?;
         let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         let synchronous: i64 =
@@ -135,24 +157,22 @@ impl SqliteStorage {
         // Check again under the write lock: another process may have
         // initialized the file since.
         let setup = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match kind(&setup)? {
-            Kind::Empty => {
-                setup.execute_batch(SCHEMA)?;
-                setup.execute("INSERT INTO hub (origin) VALUES (?1)", [origin])?;
-                setup.pragma_update(None, "application_id", APPLICATION_ID)?;
-                setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            Kind::Hub => {
-                let bound: String =
-                    setup.query_row("SELECT origin FROM hub", [], |row| row.get(0))?;
-                if bound != origin {
-                    return Err(OpenError::Origin(bound));
-                }
-            }
-            Kind::Foreign => return Err(OpenError::Foreign),
+        if check(&setup, origin)? {
+            setup.execute_batch(SCHEMA)?;
+            setup.execute("INSERT INTO hub (origin) VALUES (?1)", [origin])?;
+            setup.pragma_update(None, "application_id", APPLICATION_ID)?;
+            setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         setup.commit()?;
         Ok(Self { connection })
+    }
+
+    /// Initialize a new Hub database at `path`, refusing any file that
+    /// already exists. The name is reserved atomically before SQLite opens
+    /// it; if a later step fails, the reserved file stays.
+    pub fn create(path: &Path, origin: &str) -> std::result::Result<Self, OpenError> {
+        fs::File::create_new(path).map_err(OpenError::Io)?;
+        Self::open(path, origin)
     }
 }
 

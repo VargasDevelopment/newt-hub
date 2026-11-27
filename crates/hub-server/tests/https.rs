@@ -18,7 +18,7 @@ use newt_hub_protocol::{
         client::{self, Client, Outcome},
     },
 };
-use newt_hub_server::{Config, Instance, StartError};
+use newt_hub_server::{Config, Deadlines, Instance, StartError};
 use support::{
     Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, provision, seal, state,
 };
@@ -47,6 +47,7 @@ fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
         certificate: dir.join(format!("{host}.pem")),
         private_key: dir.join(format!("{host}.key")),
         database: dir.join(format!("{host}.sqlite")),
+        deadlines: Deadlines::default(),
     }
 }
 

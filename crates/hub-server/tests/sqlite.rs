@@ -214,8 +214,11 @@ fn open_refuses_foreign_or_rebound_databases_unchanged() {
         assert!(!file(&format!("{name}-wal")).exists(), "{name}");
     }
 
+    // A rollback-journal Hub file shows whether the refusal switched it to WAL.
     let hub = file("hub.sqlite");
     drop(SqliteStorage::open(&hub, ORIGIN).unwrap());
+    setup("hub.sqlite", "PRAGMA journal_mode = DELETE;");
+    let before = fs::read(&hub).unwrap();
     let other = SqliteStorage::open(&hub, "https://hub.example.com:8443")
         .err()
         .unwrap();
@@ -223,7 +226,39 @@ fn open_refuses_foreign_or_rebound_databases_unchanged() {
         matches!(&other, OpenError::Origin(bound) if bound == ORIGIN),
         "{other}"
     );
+    assert_eq!(fs::read(&hub).unwrap(), before);
+    let mode: String = rusqlite::Connection::open(&hub)
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
     assert!(SqliteStorage::open(&hub, ORIGIN).is_ok());
+}
+
+// A name starting with `file:` is a path, never a URI that reaches another
+// file, and `create` refuses a file that already exists. The existing file
+// is empty, so opening it by mistake would initialize it.
+#[test]
+fn names_are_paths_and_create_refuses_existing_files() {
+    let dir = Scratch::new();
+    let existing = dir.0.join("existing.sqlite");
+    fs::write(&existing, b"").unwrap();
+    let uri = format!("file:{}", existing.display());
+    let uri = Path::new(&uri);
+    let refused = SqliteStorage::open(uri, ORIGIN).err().unwrap();
+    assert!(matches!(refused, OpenError::Sqlite(_)), "{refused}");
+    let refused = SqliteStorage::create(uri, ORIGIN).err().unwrap();
+    assert!(matches!(refused, OpenError::Io(_)), "{refused}");
+    let refused = SqliteStorage::create(&existing, ORIGIN).err().unwrap();
+    assert!(
+        matches!(&refused, OpenError::Io(error) if error.kind() == io::ErrorKind::AlreadyExists),
+        "{refused}"
+    );
+    assert_eq!(fs::metadata(&existing).unwrap().len(), 0);
+
+    let fresh = dir.0.join("fresh.sqlite");
+    drop(SqliteStorage::create(&fresh, ORIGIN).unwrap());
+    assert!(SqliteStorage::open(&fresh, ORIGIN).is_ok());
 }
 
 /// One script of writes and reads, logged so two stores can be compared.

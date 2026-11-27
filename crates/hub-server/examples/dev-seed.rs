@@ -55,15 +55,8 @@ fn main() -> ExitCode {
     };
     // Seed only a file that does not exist yet, so real data is never mixed
     // with the synthetic collection.
-    if database.exists() {
-        eprintln!(
-            "dev-seed: {} exists; seed only a new database",
-            database.display()
-        );
-        return ExitCode::FAILURE;
-    }
-    let seeded = SqliteStorage::open(&database, &origin)
-        .map_err(|error| error.to_string())
+    let seeded = SqliteStorage::create(&database, &origin)
+        .map_err(|error| format!("{}: {error}", database.display()))
         .and_then(|storage| {
             let mut hub = Hub::new(&origin, storage, SystemEntropy)
                 .map_err(|_| "the origin is invalid".to_owned())?;

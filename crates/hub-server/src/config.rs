@@ -1,6 +1,7 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
+    time::Duration,
 };
 
 /// Everything an instance needs. The origin names the public HTTPS endpoint
@@ -12,6 +13,31 @@ pub struct Config {
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     pub database: PathBuf,
+    pub deadlines: Deadlines,
+}
+
+/// Each phase of a connection has its own deadline, so a slow but steady
+/// download is never cut off while a stalled peer cannot hold a connection.
+#[derive(Debug, Clone, Copy)]
+pub struct Deadlines {
+    pub handshake: Duration,
+    /// Also bounds an idle keep-alive connection.
+    pub header: Duration,
+    pub body: Duration,
+    /// The longest a socket write may wait without sending a byte.
+    pub write_idle: Duration,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        let ten = Duration::from_secs(10);
+        Self {
+            handshake: ten,
+            header: ten,
+            body: ten,
+            write_idle: ten,
+        }
+    }
 }
 
 pub const USAGE: &str = "usage: newt-hub --origin https://HOST[:PORT] --cert CHAIN.pem \
@@ -47,6 +73,7 @@ impl Config {
             certificate: certificate.ok_or_else(|| missing("--cert"))?,
             private_key: private_key.ok_or_else(|| missing("--key"))?,
             database: database.ok_or_else(|| missing("--db"))?,
+            deadlines: Deadlines::default(),
         })
     }
 }
