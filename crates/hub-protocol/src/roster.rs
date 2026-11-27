@@ -249,6 +249,13 @@ impl VerifiedRoster {
         Ok(next)
     }
 
+    pub(crate) fn device_service(&self, device: &Id) -> Option<([u8; 65], bool)> {
+        self.devices()
+            .iter()
+            .find(|member| &member.id == device)
+            .map(|member| (member.service, member.role == 1))
+    }
+
     fn devices(&self) -> &[Member] {
         &self.devices[..self.device_count]
     }

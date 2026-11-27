@@ -357,6 +357,8 @@ def run():
         ("epoch-x-remove", x_remove), ("epoch-x-join", x_join),
         ("epoch-y-add", y_add), ("epoch-y-join", y_join), ("epoch-y-wrap", y_wrap),
         ("sibling-y-join", y_other),
+        # A second collection, so scope tests hold two independent grants.
+        ("other-genesis", [1, 1, 1, [b(70, 16), 1, point(71), point(72), b(73)]]),
     ]
     (dest / "roster.txt").write_text("".join(
         f"{name} {encode(value).hex()}\n" for name, value in roster

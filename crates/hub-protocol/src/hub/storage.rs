@@ -1,0 +1,204 @@
+use std::{collections::BTreeMap, vec::Vec};
+
+use super::{Error, Hash, Id, Result};
+
+#[derive(Clone)]
+pub struct Collection {
+    pub genesis: Vec<u8>,
+    pub successors: Vec<Vec<u8>>,
+    pub fenced: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Grant {
+    pub collection: Hash,
+    pub service_key: [u8; 65],
+    pub scope: Scope,
+}
+
+/// A device grant stays active while the head roster lists the device with
+/// the grant's service key. A pairing grant serves only its relay attempt and
+/// keeps that relay's expiry, so a later relay that reuses the attempt ID
+/// cannot revive it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Device(Id),
+    Pairing { attempt: Id, expires: u64 },
+}
+
+/// The one active pairing relay of a collection. Step n is messages[n - 1].
+#[derive(Clone)]
+pub struct Relay {
+    pub attempt: Id,
+    pub expires: u64,
+    pub messages: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Challenge {
+    pub nonce: Hash,
+    pub expires: u64,
+}
+
+#[derive(Clone)]
+pub struct Record {
+    pub revision: u32,
+    pub digest: Hash,
+    pub envelope: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReceiptKey {
+    pub grant: Id,
+    pub operation: u64,
+    pub request: Hash,
+}
+
+#[derive(Clone, Copy)]
+pub struct Receipt {
+    pub collection: Hash,
+    pub epoch: u64,
+    pub outcome: u64,
+    pub identity: Option<Hash>,
+    pub expires: u64,
+}
+
+/// The adapter MUST commit all effects of a successful callback together and
+/// roll back on error. Concurrent callers must see serializable transactions.
+pub trait Storage {
+    type Tx<'a>: Transaction
+    where
+        Self: 'a;
+
+    fn transaction<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self::Tx<'_>) -> Result<T>,
+    ) -> Result<T>;
+}
+
+pub trait Transaction {
+    fn collection(&mut self, id: &Hash) -> Result<Option<Collection>>;
+    fn save_collection(&mut self, id: Hash, value: Collection) -> Result<()>;
+    fn grant(&mut self, id: &Id) -> Result<Option<Grant>>;
+    /// Refuse an ID that was ever issued.
+    fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()>;
+    fn challenge(&mut self, grant: &Id) -> Result<Option<Challenge>>;
+    fn save_challenge(&mut self, grant: Id, challenge: Option<Challenge>) -> Result<()>;
+    fn relay(&mut self, collection: &Hash) -> Result<Option<Relay>>;
+    fn save_relay(&mut self, collection: Hash, relay: Relay) -> Result<()>;
+    fn record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>>;
+    fn record_count(&mut self, collection: &Hash) -> Result<usize>;
+    fn save_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()>;
+    fn receipt(&mut self, key: &ReceiptKey) -> Result<Option<Receipt>>;
+    /// Discard expired entries and retain at most 256 receipts per collection.
+    /// Only committed outcomes are saved.
+    fn save_receipt(&mut self, key: ReceiptKey, receipt: Receipt, now: u64) -> Result<()>;
+}
+
+/// Reference store for direct-call tests and host simulations.
+#[derive(Clone, Default)]
+pub struct MemoryStorage {
+    collections: BTreeMap<Hash, Collection>,
+    grants: BTreeMap<Id, Grant>,
+    challenges: BTreeMap<Id, Challenge>,
+    relays: BTreeMap<Hash, Relay>,
+    records: BTreeMap<(Hash, Id), Record>,
+    receipts: BTreeMap<ReceiptKey, Receipt>,
+}
+
+impl Storage for MemoryStorage {
+    type Tx<'a> = Self;
+
+    fn transaction<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let mut next = self.clone();
+        let result = operation(&mut next)?;
+        *self = next;
+        Ok(result)
+    }
+}
+
+impl Transaction for MemoryStorage {
+    fn collection(&mut self, id: &Hash) -> Result<Option<Collection>> {
+        Ok(self.collections.get(id).cloned())
+    }
+
+    fn save_collection(&mut self, id: Hash, value: Collection) -> Result<()> {
+        self.collections.insert(id, value);
+        Ok(())
+    }
+
+    fn grant(&mut self, id: &Id) -> Result<Option<Grant>> {
+        Ok(self.grants.get(id).copied())
+    }
+
+    fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()> {
+        if self.grants.contains_key(&id) {
+            return Err(Error::Entropy);
+        }
+        self.grants.insert(id, grant);
+        Ok(())
+    }
+
+    fn challenge(&mut self, grant: &Id) -> Result<Option<Challenge>> {
+        Ok(self.challenges.get(grant).copied())
+    }
+
+    fn save_challenge(&mut self, grant: Id, challenge: Option<Challenge>) -> Result<()> {
+        if let Some(challenge) = challenge {
+            self.challenges.insert(grant, challenge);
+        } else {
+            self.challenges.remove(&grant);
+        }
+        Ok(())
+    }
+
+    fn relay(&mut self, collection: &Hash) -> Result<Option<Relay>> {
+        Ok(self.relays.get(collection).cloned())
+    }
+
+    fn save_relay(&mut self, collection: Hash, relay: Relay) -> Result<()> {
+        self.relays.insert(collection, relay);
+        Ok(())
+    }
+
+    fn record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>> {
+        Ok(self.records.get(&(*collection, *book)).cloned())
+    }
+
+    fn record_count(&mut self, collection: &Hash) -> Result<usize> {
+        Ok(self
+            .records
+            .range((*collection, [0; 16])..=(*collection, [255; 16]))
+            .count())
+    }
+
+    fn save_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()> {
+        self.records.insert((collection, book), record);
+        Ok(())
+    }
+
+    fn receipt(&mut self, key: &ReceiptKey) -> Result<Option<Receipt>> {
+        Ok(self.receipts.get(key).copied())
+    }
+
+    fn save_receipt(&mut self, key: ReceiptKey, receipt: Receipt, now: u64) -> Result<()> {
+        self.receipts.retain(|_, existing| existing.expires > now);
+        if !self.receipts.contains_key(&key) {
+            let mut scoped = self
+                .receipts
+                .iter()
+                .filter(|(_, row)| row.collection == receipt.collection);
+            if scoped.clone().count() >= 256 {
+                let oldest = scoped
+                    .by_ref()
+                    .min_by_key(|(_, row)| row.expires)
+                    .map(|(key, _)| *key);
+                if let Some(oldest) = oldest {
+                    self.receipts.remove(&oldest);
+                }
+            }
+        }
+        self.receipts.insert(key, receipt);
+        Ok(())
+    }
+}
