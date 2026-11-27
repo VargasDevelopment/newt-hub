@@ -2,14 +2,14 @@ use std::{collections::BTreeMap, vec::Vec};
 
 use super::{Error, Hash, Id, Result};
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collection {
     pub genesis: Vec<u8>,
     pub successors: Vec<Vec<u8>>,
     pub fenced: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grant {
     pub collection: Hash,
     pub service_key: [u8; 65],
@@ -20,41 +20,41 @@ pub struct Grant {
 /// the grant's service key. A pairing grant serves only its relay attempt and
 /// keeps that relay's expiry, so a later relay that reuses the attempt ID
 /// cannot revive it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Device(Id),
     Pairing { attempt: Id, expires: u64 },
 }
 
 /// The one active pairing relay of a collection. Step n is messages[n - 1].
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relay {
     pub attempt: Id,
     pub expires: u64,
     pub messages: Vec<Vec<u8>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Challenge {
     pub nonce: Hash,
     pub expires: u64,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub revision: u32,
     pub digest: Hash,
     pub envelope: Vec<u8>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReceiptKey {
     pub grant: Id,
     pub operation: u64,
     pub request: Hash,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Receipt {
     pub collection: Hash,
     pub epoch: u64,

@@ -68,19 +68,30 @@ pub enum Operation {
     RosterList = 17,
 }
 
+const ROUTES: [(Operation, &str); 8] = [
+    (Operation::Challenge, "challenge"),
+    (Operation::Relay, "pairing/relay"),
+    (Operation::RosterRead, "roster/read"),
+    (Operation::RosterCommit, "roster/commit"),
+    (Operation::RecordRead, "record/read"),
+    (Operation::RecordCas, "record/cas"),
+    (Operation::MutationStatus, "mutation/status"),
+    (Operation::RosterList, "roster/list"),
+];
+
 impl Operation {
+    /// The route under `/v1/`.
+    pub fn suffix(self) -> &'static str {
+        ROUTES
+            .iter()
+            .find_map(|&(operation, suffix)| (operation == self).then_some(suffix))
+            .unwrap_or_default()
+    }
+
     pub fn from_suffix(suffix: &str) -> Option<Self> {
-        Some(match suffix {
-            "challenge" => Self::Challenge,
-            "pairing/relay" => Self::Relay,
-            "roster/read" => Self::RosterRead,
-            "roster/commit" => Self::RosterCommit,
-            "record/read" => Self::RecordRead,
-            "record/cas" => Self::RecordCas,
-            "mutation/status" => Self::MutationStatus,
-            "roster/list" => Self::RosterList,
-            _ => return None,
-        })
+        ROUTES
+            .iter()
+            .find_map(|&(operation, route)| (route == suffix).then_some(operation))
     }
 }
 
