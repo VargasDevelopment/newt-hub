@@ -1,5 +1,8 @@
+mod add;
 #[cfg(all(feature = "host-verify", not(target_os = "none")))]
 pub mod durable;
+
+pub use add::{Add, signed_successor};
 
 use crate::{
     crypto::sha256,
@@ -171,6 +174,11 @@ impl VerifiedRoster {
 
     pub fn checkpoint(&self) -> Checkpoint {
         self.checkpoint
+    }
+
+    /// SHA-256 of the canonical core that produced this state; None at genesis.
+    pub fn core_hash(&self) -> Option<Hash> {
+        self.core_hash
     }
 
     /// Verify a signed successor of this state. The result does not borrow
