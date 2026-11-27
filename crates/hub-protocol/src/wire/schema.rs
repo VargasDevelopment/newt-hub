@@ -1,0 +1,243 @@
+use super::origin;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Form {
+    Genesis = 1,
+    Core = 2,
+    SignedBody = 3,
+    SignedSuccessor = 4,
+    WrapHeader = 5,
+    WrapInfo = 6,
+    Wrap = 7,
+    WrapPayload = 8,
+    PairStart = 9,
+    PairCommitment = 10,
+    SasInfo = 11,
+    ConfirmationInfo = 12,
+    ConfirmationInput = 13,
+    SigningPossession = 14,
+    ServicePossession = 15,
+    EnrollmentAttestation = 16,
+    ContentDerivationInfo = 17,
+    IdDerivationInfo = 18,
+    BookId = 19,
+    RecordHeader = 20,
+    OrdinaryBinding = 21,
+    MigrationBinding = 22,
+    Locator = 23,
+    RotationManifest = 24,
+    Drop = 25,
+    CaTrust = 26,
+    PinTrust = 27,
+    BackupAnchor = 28,
+    RosterCheckpoint = 29,
+    CutoverIntent = 30,
+    ServiceProof = 31,
+    Receipt = 32,
+    LocalSealingInfo = 33,
+    LocalSealingHeader = 34,
+    LocalSealedRecord = 35,
+    DeviceCredentials = 36,
+    CutoverKey = 37,
+    PairingHello = 38,
+    EnrollApproval = 39,
+    SuppressionEntry = 40,
+    Device,
+    Recovery,
+    Commitment,
+    Transcript,
+    Envelope,
+    InventoryRow,
+    Inventory,
+    ManifestRow,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Field {
+    Uint(u64, u64),
+    Fixed(usize),
+    Bytes,
+    Bucket,
+    Text(TextKind),
+    P256,
+    X25519,
+    Nested(Form),
+    Nullable(&'static Field),
+    Choice(Form, Form),
+    List(Form, ListOrder),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListOrder {
+    Direct,
+    Nested,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TextKind {
+    Exact,
+    Hostname,
+    Origin,
+}
+
+impl TextKind {
+    pub(super) fn accepts(self, value: &str) -> bool {
+        match self {
+            Self::Exact => true,
+            Self::Hostname => origin::hostname(value),
+            Self::Origin => origin::host(value).is_some(),
+        }
+    }
+}
+
+use Field::*;
+use Form::*;
+use ListOrder::Direct;
+use TextKind::*;
+
+const ONE: Field = Uint(1, 1);
+const TWO: Field = Uint(2, 2);
+const COUNT: Field = Uint(0, u64::MAX);
+const ROLE: Field = Uint(1, 2);
+const REVISION: Field = Uint(1, u32::MAX as u64);
+const BEFORE_OVERFLOW: Field = Uint(1, (u32::MAX - 1) as u64);
+const ID: Field = Fixed(16);
+const HASH: Field = Fixed(32);
+const SIG: Field = Fixed(64);
+const NONCE: Field = Fixed(12);
+const TAG: Field = Fixed(16);
+const MAYBE_HASH: Field = Nullable(&HASH);
+const TRUST: Field = Choice(CaTrust, PinTrust);
+const ORIGIN: Field = Text(Origin);
+const TEXT: Field = Text(Exact);
+const OPERATION: Field = Uint(1, 18);
+
+impl Form {
+    pub fn tag(self) -> Option<u64> {
+        let value = self as u8;
+        (value <= SuppressionEntry as u8).then_some(u64::from(value))
+    }
+
+    pub(super) fn fields(self) -> &'static [Field] {
+        match self {
+            Genesis => &[ONE, ONE, Nested(Device)],
+            Core => &[
+                ONE,
+                ONE,
+                HASH,
+                HASH,
+                Uint(1, 7),
+                COUNT,
+                COUNT,
+                List(Device, Direct),
+                Nullable(&Nested(Recovery)),
+            ],
+            SignedBody => &[
+                Nested(Core),
+                List(Commitment, Direct),
+                Nullable(&Nested(RotationManifest)),
+            ],
+            SignedSuccessor => &[Nested(SignedBody), SIG],
+            WrapHeader | WrapInfo => &[HASH, COUNT, COUNT, HASH, ONE, ID, Uint(1, 3), X25519],
+            Wrap => &[Nested(WrapHeader), X25519, Bytes],
+            WrapPayload => &[HASH, HASH],
+            PairStart => &[
+                ONE,
+                ONE,
+                HASH,
+                HASH,
+                ONE,
+                TWO,
+                ORIGIN,
+                TRUST,
+                HASH,
+                HASH,
+                COUNT,
+                COUNT,
+                Nested(Device),
+                Nested(Device),
+            ],
+            PairCommitment => &[Nested(PairStart), X25519],
+            SasInfo => &[HASH],
+            ConfirmationInfo => &[ROLE, HASH],
+            ConfirmationInput => &[ROLE, Nested(Transcript), ONE],
+            SigningPossession | ServicePossession => &[ROLE, Nested(Transcript)],
+            EnrollmentAttestation => &[Nested(Transcript), HASH, HASH, SIG, SIG, SIG, SIG],
+            ContentDerivationInfo | IdDerivationInfo => &[ONE, ONE],
+            BookId => &[ONE, HASH, HASH],
+            RecordHeader => &[
+                ONE,
+                ONE,
+                HASH,
+                ID,
+                REVISION,
+                COUNT,
+                MAYBE_HASH,
+                Choice(OrdinaryBinding, MigrationBinding),
+            ],
+            OrdinaryBinding => &[COUNT, HASH],
+            MigrationBinding => &[COUNT, HASH, COUNT, HASH, HASH],
+            Locator => &[ONE, COUNT, COUNT, TEXT, COUNT, COUNT, TEXT],
+            RotationManifest => &[List(ManifestRow, ListOrder::Nested)],
+            Drop => &[ID, BEFORE_OVERFLOW, HASH, TEXT],
+            CaTrust => &[Text(Hostname)],
+            PinTrust => &[ORIGIN, HASH],
+            BackupAnchor => &[HASH, ORIGIN, TRUST],
+            RosterCheckpoint => &[HASH, HASH, COUNT, COUNT],
+            CutoverIntent => &[ONE, ONE, HASH, HASH, HASH],
+            ServiceProof => &[ONE, ONE, ORIGIN, ID, MAYBE_HASH, OPERATION, HASH, HASH],
+            Receipt => &[
+                ONE,
+                ONE,
+                ORIGIN,
+                ID,
+                HASH,
+                OPERATION,
+                HASH,
+                Uint(1, 4),
+                MAYBE_HASH,
+            ],
+            LocalSealingInfo => &[ONE, ONE, ROLE],
+            LocalSealingHeader => &[ONE, ONE, HASH, ROLE],
+            LocalSealedRecord => &[Nested(LocalSealingHeader), NONCE, Bytes, TAG],
+            DeviceCredentials => &[
+                ONE,
+                ORIGIN,
+                TRUST,
+                ID,
+                ID,
+                HASH,
+                HASH,
+                HASH,
+                HASH,
+                HASH,
+                Nested(RosterCheckpoint),
+            ],
+            CutoverKey => &[ONE, HASH, HASH, HASH],
+            PairingHello => &[ROLE, HASH, Nested(Device)],
+            EnrollApproval => &[Nested(EnrollmentAttestation), HASH],
+            SuppressionEntry => &[COUNT, MAYBE_HASH, HASH, Uint(1, 4), Nullable(&ID)],
+            Device => &[ID, ROLE, P256, P256, X25519],
+            Recovery => &[ID, P256, P256, X25519],
+            Commitment => &[ID, COUNT, HASH],
+            Transcript => &[Nested(PairStart), HASH, X25519, X25519],
+            Envelope => &[Nested(RecordHeader), NONCE, Bucket, TAG],
+            InventoryRow => &[ID, REVISION, HASH],
+            Inventory => &[],
+            ManifestRow => &[Nested(InventoryRow), MAYBE_HASH, Nullable(&Nested(Drop))],
+        }
+    }
+
+    pub(super) fn checked_fields(self) -> &'static [usize] {
+        match self {
+            Genesis => &[2],
+            Core => &[7, 8],
+            PairStart => &[12, 13, 6, 7],
+            ManifestRow => &[0, 1, 2],
+            RecordHeader => &[6, 7],
+            BackupAnchor | DeviceCredentials => &[1, 2],
+            _ => &[],
+        }
+    }
+}

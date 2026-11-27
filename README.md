@@ -1,0 +1,62 @@
+# Newt Hub protocol
+
+`crates/hub-protocol` provides the version 1 deterministic CBOR codec and
+cryptographic primitives. It uses caller-owned buffers and builds without
+`std` or an allocator. The default build has no external dependencies.
+
+- `client-crypto` enables AES-256-GCM-SIV, X25519, HPKE Base, SHA-256,
+  HMAC and HKDF. Callers open an entropy session only after establishing
+  fresh entropy in the current network boot. Retry by sending the saved
+  sealed bytes. The record profile allows up to 2^32 fresh seals per
+  content key with 512-byte plaintext, including failed and staged seals.
+- `host-verify` enables host P-256 point and prehash signature verification.
+  A firmware caller supplies its SDK point check to the codec.
+- Supply limits for each variable field through `wire::Bounds`. Field
+  numbers count from zero after the purpose tag. Byte and text limits
+  measure payload bytes. List limits count rows. The schemas bound nesting
+  depth, and the decoder validates the entire object before lending its
+  bytes to the caller. Durable state, signature authorization and replay
+  checks belong to protocol state machines.
+
+## Verification
+
+Use Rust 1.93.1 and set `CARGO_HOME="$PWD/.cargo-home"` before acquiring
+the locked dependencies. The default crate and all tests
+can be built offline once the approved archives are local.
+
+```sh
+cargo test --locked --offline --all-features
+cargo build --locked --offline --release --features client-crypto \
+  --target riscv32imc-unknown-none-elf
+```
+
+The checked-in wire vectors use CPython 3.14.4, cbor2 6.3.0 and synthetic
+P-256 public points from OpenSSL. Run `tools/wire_vectors.py` with that
+interpreter environment to regenerate them. Primitive known answers use
+RFC 4231, RFC 5869, RFC 6979, RFC 7748, RFC 8452 and RFC 9180.
+
+The optional Wycheproof test reads a local projection of the five
+Apache-2.0 vector files from C2SP Wycheproof revision
+`65ca494727a52944c204441c860b039e6786b99b`. Keep the original files
+and their license in `.tools/hub-vectors/wycheproof`. The projector
+checks their pinned Git blob hashes and selects the protocol suites and
+stricter wire rules.
+
+```sh
+python3 tools/wycheproof_vectors.py .tools/hub-vectors/wycheproof \
+  > .tools/hub-vectors/wycheproof.txt
+WYCHEPROOF_VECTORS="$PWD/.tools/hub-vectors/wycheproof.txt" \
+  cargo test --locked --offline --all-features --test crypto \
+  wycheproof_protocol_profiles -- --ignored
+```
+
+For draft differential checks, build the local test executable against
+OpenSSL 3.5.5. The test exercises fixed synthetic records and wraps.
+
+```sh
+cc -Wall -Wextra -Werror tools/openssl_vectors.c \
+  -o .tools/hub-vectors/openssl-vectors $(pkg-config --cflags --libs libcrypto)
+OPENSSL_VECTORS="$PWD/.tools/hub-vectors/openssl-vectors" \
+  cargo test --locked --offline --all-features --test crypto \
+  openssl_seals_and_opens_protocol_contexts -- --ignored
+```

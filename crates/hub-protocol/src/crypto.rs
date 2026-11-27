@@ -1,0 +1,182 @@
+mod hpke_base;
+
+use aes_gcm_siv::{
+    Aes256GcmSiv, Nonce, Tag,
+    aead::{AeadInOut, KeyInit},
+};
+use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::canonical_x25519;
+
+pub use hpke::rand_core::{TryCryptoRng, TryRng};
+pub use hpke_base::{WrapSeal, open_wrap, seal_wrap};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Entropy,
+    ClonedState,
+    Key,
+    Bounds,
+    Seal,
+    Authentication,
+}
+
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn mac(key: &[u8], bytes: &[u8]) -> Hmac<Sha256> {
+    let mut state =
+        <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key).expect("HMAC accepts all key lengths");
+    state.update(bytes);
+    state
+}
+
+pub fn hmac_sha256(key: &[u8], bytes: &[u8]) -> [u8; 32] {
+    mac(key, bytes).finalize().into_bytes().into()
+}
+
+pub fn verify_hmac_sha256(key: &[u8], bytes: &[u8], expected: &[u8; 32]) -> bool {
+    mac(key, bytes).verify_slice(expected).is_ok()
+}
+
+pub fn hkdf_sha256(
+    salt: Option<&[u8]>,
+    input: &[u8],
+    info: &[u8],
+    output: &mut [u8],
+) -> Result<(), Error> {
+    hkdf::Hkdf::<Sha256>::new(salt, input)
+        .expand(info, output)
+        .map_err(|_| Error::Bounds)
+}
+
+/// Owns entropy availability for one network boot. The firmware must open it
+/// only after validating live RF entropy or a freshly seeded CSPRNG.
+pub struct NetworkEntropy<R> {
+    source: R,
+    suspended: Option<Error>,
+}
+
+impl<R: TryCryptoRng> NetworkEntropy<R> {
+    pub fn from_ready_source(source: R) -> Self {
+        Self {
+            source,
+            suspended: None,
+        }
+    }
+
+    pub fn suspend_for_clone(&mut self) {
+        self.suspended = Some(Error::ClonedState);
+    }
+
+    pub fn suspend_for_entropy_failure(&mut self) {
+        self.suspended.get_or_insert(Error::Entropy);
+    }
+
+    fn fill(&mut self, output: &mut [u8]) -> Result<(), Error> {
+        let result = match self.suspended {
+            Some(error) => Err(error),
+            None => self
+                .source
+                .try_fill_bytes(output)
+                .map_err(|_| Error::Entropy),
+        };
+        if let Err(error) = result {
+            self.suspended = Some(error);
+            output.zeroize();
+        }
+        result
+    }
+
+    pub fn key(&mut self) -> Result<Zeroizing<[u8; 32]>, Error> {
+        let mut key = Zeroizing::new([0; 32]);
+        self.fill(&mut *key)?;
+        Ok(key)
+    }
+}
+
+pub struct PairingSecret(StaticSecret);
+
+impl PairingSecret {
+    pub fn generate(entropy: &mut NetworkEntropy<impl TryCryptoRng>) -> Result<Self, Error> {
+        Ok(Self(StaticSecret::from(*entropy.key()?)))
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        PublicKey::from(&self.0).to_bytes()
+    }
+
+    /// Consume the ephemeral secret so one attempt can derive only one DH value.
+    pub fn agree(self, public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, Error> {
+        if !canonical_x25519(public) {
+            return Err(Error::Key);
+        }
+        let shared = self.0.diffie_hellman(&PublicKey::from(*public));
+        if bool::from(shared.as_bytes().ct_eq(&[0; 32])) {
+            return Err(Error::Key);
+        }
+        Ok(Zeroizing::new(*shared.as_bytes()))
+    }
+}
+
+pub struct RecordSeal {
+    pub nonce: [u8; 12],
+    pub tag: [u8; 16],
+}
+
+const MAX_RECORD_AAD: usize = 1024;
+
+/// Use this for fresh seals. A retry sends the saved nonce, ciphertext and
+/// tag verbatim. The key lifecycle limits fresh seals to 2^32 per content key.
+pub fn seal_record(
+    entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+    key: &[u8; 32],
+    aad: &[u8],
+    buffer: &mut [u8],
+) -> Result<RecordSeal, Error> {
+    if aad.len() > MAX_RECORD_AAD {
+        return Err(Error::Bounds);
+    }
+    let mut nonce = [0; 12];
+    entropy.fill(&mut nonce)?;
+    let result = Aes256GcmSiv::new(key.into()).encrypt_inout_detached(
+        &Nonce::from(nonce),
+        aad,
+        buffer.into(),
+    );
+    match result {
+        Ok(tag) => Ok(RecordSeal {
+            nonce,
+            tag: tag.into(),
+        }),
+        Err(_) => {
+            buffer.zeroize();
+            Err(Error::Seal)
+        }
+    }
+}
+
+pub fn open_record(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    tag: &[u8; 16],
+    buffer: &mut [u8],
+) -> Result<(), Error> {
+    if aad.len() > MAX_RECORD_AAD {
+        return Err(Error::Bounds);
+    }
+    if Aes256GcmSiv::new(key.into())
+        .decrypt_inout_detached(&Nonce::from(*nonce), aad, buffer.into(), &Tag::from(*tag))
+        .is_err()
+    {
+        buffer.zeroize();
+        return Err(Error::Authentication);
+    }
+    Ok(())
+}
