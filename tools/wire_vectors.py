@@ -127,7 +127,10 @@ def run():
     invalid = [
         ("manifest-both", "ManifestRow", [row, b(23), drop]),
         ("manifest-neither", "ManifestRow", [row, None, None]),
-        ("drop-source", "ManifestRow", [row, None, [25, row[0], row[1] + 1, row[2], drop[-1]]]),
+        ("drop-source-id", "ManifestRow", [row, None, [25, b(24, 16), row[1], row[2], drop[-1]]]),
+        ("drop-source-digest", "ManifestRow", [row, None, [25, row[0], row[1], b(24), drop[-1]]]),
+        ("envelope-short-bucket", "Envelope", [*envelope[:2], envelope[2][:-1], envelope[3]]),
+        ("drop-source-revision", "ManifestRow", [row, None, [25, row[0], row[1] + 1, row[2], drop[-1]]]),
         ("migration-source", "RecordHeader", [*migrated_header[:-1], [*migration[:-1], b(24)]]),
         ("genesis-role", "Genesis", [1, 1, 1, z]),
         ("core-no-authority", "Core", [*core[:8], [[a[0], 2, *a[2:]], z], None]),

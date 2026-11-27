@@ -6,10 +6,12 @@ use core::{
 pub(super) fn hostname(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 253
-        && value
-            .rsplit('.')
-            .next()
-            .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
+        && value.rsplit('.').next().is_some_and(|last| {
+            !last.bytes().all(|b| b.is_ascii_digit())
+                && !last
+                    .strip_prefix("0x")
+                    .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
         && value.split('.').all(|label| {
             let label = label.as_bytes();
             label.len() <= 63

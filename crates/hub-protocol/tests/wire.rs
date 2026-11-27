@@ -624,3 +624,28 @@ fn dns_label_and_name_size_boundaries() {
         );
     }
 }
+
+#[test]
+fn origins_reject_numeric_and_hexadecimal_final_labels() {
+    let codec = Codec::new(&Limits, p256_point);
+    let mut bytes = [0; 128];
+    for (label, accepted) in [
+        ("123", false),
+        ("0x1f", false),
+        ("0x", false),
+        ("0xg", true),
+    ] {
+        let origin = format!("https://example.{label}");
+        assert_eq!(
+            encode(&codec, PinTrust, &mut bytes, |out| {
+                out.array(3)?;
+                out.uint(PinTrust.tag().unwrap())?;
+                out.text(&origin)?;
+                out.bytes(&[3; 32])
+            })
+            .is_ok(),
+            accepted,
+            "{label}"
+        );
+    }
+}

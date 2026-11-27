@@ -20,6 +20,8 @@ cryptographic primitives. It uses caller-owned buffers and builds without
 
 ## Verification
 
+Run the host suite with `--all-features` to include the wire and crypto tests.
+
 Use the pinned Rust 1.93.1 toolchain with the `riscv32imc-unknown-none-elf`
 standard library installed. Set `CARGO_HOME="$PWD/.cargo-home"` before acquiring
 the locked dependencies. The default crate and all tests
