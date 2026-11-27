@@ -258,6 +258,54 @@ def run():
             body[1][field[0]] = value
         return [4, body, signature(body, signer)]
 
+    def member(index, role=2):
+        return [b(index, 16), role, point(2 * index + 1), point(2 * index + 2), b(index + 30)]
+
+    def transfer(previous, version, devices, signer):
+        return step(previous, 3, version, 0, devices,
+                    None, [commit(d[0], version) for d in devices], signer)
+
+    def header_wrap(index, value):
+        mutated = header.copy()
+        mutated[index] = value
+        wrap = [7, mutated, enc, sealed]
+        return wrap, changed(successor, 1, 2, [[z[0], 1, digest(wrap)]])
+
+    # Successors at the chain bound alternate authority between a and z.
+    limit = [successor]
+    for version in range(2, 66):
+        flip = version % 2 == 0
+        limit.append(transfer(limit[-1], version, [aa, zz] if flip else [a, z], 1 if flip else 3))
+    x, y = member(6), member(8)
+    # A wrap issued at the same version by a sibling branch in another epoch.
+    x_remove = step(successor, 2, 2, 1, [a], None, [commit(a[0], 2)], 1)
+    y_add = step(successor, 1, 2, 0, [a, z, x], None, [commitment, commit(x[0], 2)], 1)
+    y_core = [2, 1, 1, collection, digest(y_add[1]), 1, 3, 0, [a, z, x, y], None]
+    y_header = [5, digest(y_core), 3, 0, collection, 1, y[0], 2, y[4]]
+    y_wrap = [7, y_header, enc, sealed]
+    y_join = step(y_add, 1, 3, 0, [a, z, x, y], None,
+                  [commitment, commit(x[0], 2), [y[0], 3, digest(y_wrap)]], 1)
+    assert y_join[1][1] == y_core
+    x_join = step(x_remove, 1, 3, 1, [a, y], None,
+                  [commit(a[0], 2), [y[0], 3, digest(y_wrap)]], 1)
+    reused = [*n[:4], z[4]]
+    order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+    high_s = successor[2][:32] + (order - int.from_bytes(successor[2][32:], "big")).to_bytes(32, "big")
+    p1 = provision
+    by_kind = {
+        1: (p1, 4, 0, [aa, zz, x], recovery, [*p1[1][2][:2], commit(recovery[0], 3), commit(x[0], 4)]),
+        2: (p1, 4, 1, [zz], recovery, [commit(z[0], 4), commit(recovery[0], 4)]),
+        3: (p1, 4, 0, [a, z], recovery, [commit(a[0], 4), commit(z[0], 4), commit(recovery[0], 3)]),
+        6: (p1, 4, 1, [aa, zz], None, [commit(a[0], 4), commit(z[0], 4)]),
+    }
+    signers = []
+    for kind, (parent, version, epoch, devices, rec, commits) in by_kind.items():
+        legal = step(parent, kind, version, epoch, devices, rec, commits, 3)
+        signers += [(f"signer-{kind}-authority", legal),
+                    (f"signer-{kind}-recovery", [4, legal[1], signature(legal[1], 5)])]
+    signers += [("signer-4-recovery", [4, provision[1], signature(provision[1], 5)]),
+                ("signer-5-recovery", [4, replace[1], signature(replace[1], 5)])]
+
     roster = [
         ("genesis", genesis), ("first-add", successor), ("first-alternative", alternative), ("first-wrap", wrap),
         ("carry-provision", carry_provision), ("carry-changed", carry_changed),
@@ -273,10 +321,41 @@ def run():
         ("missing-manifest", changed(remove, 3, 3, None)),
         ("stale-epoch-on-turn-off", changed(off, 9, (7,), 3)),
         ("wrong-recovery-signer", [4, recover[1], signature(recover[1], 3)]),
+        ("high-s", [4, successor[1], high_s]),
+        ("add-with-manifest", changed(successor, 1, 3, [24, []])),
+        # Each illegal neighbor has legal counters and signer for its kind.
+        ("illegal-1-two-joiners", step(successor, 1, 2, 0, [a, z, x, y], None,
+                                       [commitment, commit(x[0], 2), commit(y[0], 2)], 1)),
+        ("illegal-2-nobody-leaves", step(replace, 2, 5, 2, [aa, zz], r2,
+                                         [commit(id, 5) for id in (a[0], z[0], r2[0])], 3)),
+        ("illegal-3-new-wrap-key", step(successor, 3, 2, 0, [aa, [*zz[:4], b(39)]], None,
+                                        [commit(a[0], 2), commit(z[0], 2)], 1)),
+        ("illegal-4-over-recovery", step(provision, 4, 4, 0, [aa, zz], r2,
+                                         [*provision[1][2][:2], commit(r2[0], 4)], 3)),
+        ("illegal-5-reused-id", step(provision, 5, 4, 1, [aa, zz], [recovery[0], *r2[1:]],
+                                     [commit(id, 4) for id in (a[0], z[0], recovery[0])], 3)),
+        ("illegal-6-no-recovery", step(rotation, 6, 3, 1, [aa, zz], None,
+                                       [commit(a[0], 3), commit(z[0], 3)], 3)),
+        ("illegal-7-reused-key", step(remove, 7, 6, 3, [reused], r2,
+                                      [commit(r2[0], 6), commit(n[0], 6)], 7)),
+        ("illegal-7-no-recovery", step(successor, 7, 2, 1, [n], None, [commit(n[0], 2)], 1)),
+        *signers,
+        *[(f"header-{name}-{part}", item)
+          for name, index, value in [
+              ("core", 1, b(60)), ("version", 2, 2), ("epoch", 3, 1), ("collection", 4, b(61)),
+              ("recipient", 6, b(62, 16)), ("role", 7, 1), ("wrap-key", 8, b(40)),
+          ]
+          for part, item in zip(("wrap", "head"), header_wrap(index, value))],
+        ("epoch-x-remove", x_remove), ("epoch-x-join", x_join),
+        ("epoch-y-add", y_add), ("epoch-y-join", y_join), ("epoch-y-wrap", y_wrap),
     ]
     (dest / "roster.txt").write_text("".join(
         f"{name} {encode(value).hex()}\n" for name, value in roster
     ))
+    (dest / "roster-limit.txt").write_text("".join(
+        f"{encode(value).hex()}\n" for value in limit
+    ))
+    bounds(dest, b, collection, recovery, enc, sealed, header, envelope, local[0])
     (dest / "signatures.txt").write_text("".join(
         f"{form} {encode(item).hex()} {point(key).hex()} {signature(item, key).hex()}\n"
         for form, item, key in auth
@@ -292,6 +371,79 @@ def run():
             ("backup-entry", backup_entry(b(24), anchor)),
         ]
     ))
+
+
+def bounds(dest, b, collection, recovery, enc, sealed, header, envelope, local):
+    """Write each frozen bound at its limit and one past it, plus the maximal successor."""
+    label = "a" * 63
+    host = ".".join([label, label, label, "a" * 49, "example", "com"])
+    origin = f"https://{host}:65535"
+    assert len(host) == 253 and len(origin) == 267
+    ca = [26, host]
+    devices = [[b(1, 16), 1, point(101), point(102), b(101)]] + [
+        [b(i, 16), 2, point(100 + 2 * i), point(101 + 2 * i), b(100 + i)] for i in range(2, 10)
+    ]
+    rec = [b(20, 16), point(130), point(131), b(120)]
+
+    def core(count):
+        return [2, 1, 1, collection, b(40), 5, 64, 62, devices[:count], rec]
+
+    def commits(count):
+        return [[b(i, 16), 64, b(50 + i)] for i in range(1, count + 1)]
+
+    def manifest_rows(count):
+        rows = []
+        for i in range(count):
+            source = [i.to_bytes(16, "big"), 0xFFFFFFFE, b(i % 256)]
+            rows.append([source, None, [25, *source, 2]])
+        return rows
+
+    def proof(text):
+        return [31, 1, 1, text, b(19, 16), collection, 8, b(20), b(21)]
+
+    def receipt(text):
+        return [32, 1, 1, text, b(19, 16), collection, 8, b(21), 1, b(22)]
+
+    def anchor(text):
+        return [28, collection, text, ca]
+
+    def credentials(text):
+        return [36, 1, text, ca, b(1, 16), b(4, 16), *[b(i) for i in range(5, 10)],
+                [29, collection, collection, 64, 62]]
+
+    def start(text):
+        return [9, 1, 1, b(12), b(13), 1, 2, text, ca, collection, collection, 64, 62,
+                devices[0], devices[1]]
+
+    def locator(href, quote):
+        return [23, 1, 1, 0, href, 3, 100, quote]
+
+    def sealed_record(size):
+        return [*local[:3], b(7, size), local[4]]
+
+    longer = origin + "0"
+    rows = [
+        ("Core.7", core(8), core(9)),
+        ("SignedBody.1", [3, core(8), commits(9), None], [3, core(8), commits(10), None]),
+        ("RotationManifest.0", [24, manifest_rows(200)], [24, manifest_rows(201)]),
+        ("Inventory.0", [r[0] for r in manifest_rows(200)], [r[0] for r in manifest_rows(201)]),
+        ("LocalSealedRecord.2", sealed_record(874), sealed_record(875)),
+        ("Locator.3", locator("h" * 384, "q"), locator("h" * 385, "q")),
+        ("Locator.6", locator("h", "q" * 82), locator("h", "q" * 83)),
+        ("CaTrust.0", ca, [26, host + "a"]),
+        ("PairStart.6", start(origin), start(longer)),
+        ("BackupAnchor.1", anchor(origin), anchor(longer)),
+        ("DeviceCredentials.1", credentials(origin), credentials(longer)),
+        ("PinTrust.0", [27, origin, b(9)], [27, longer, b(9)]),
+        ("ServiceProof.2", proof(origin), proof(longer)),
+        ("Receipt.2", receipt(origin), receipt(longer)),
+        ("Wrap.2", [7, header, enc, sealed], [7, header, enc, sealed + b"\0"]),
+        ("Envelope.2", envelope, [*envelope[:2], envelope[2] + b"\0", envelope[3]]),
+    ]
+    maximal = [4, [3, core(8), commits(9), [24, manifest_rows(200)]], b(70, 64)]
+    (dest / "bounds.txt").write_text("".join(
+        f"{name} {encode(at).hex()} {encode(over).hex()}\n" for name, at, over in rows
+    ) + f"maximal-successor {encode(maximal).hex()} -\n")
 
 
 if __name__ == "__main__":

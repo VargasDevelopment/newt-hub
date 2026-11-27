@@ -3,18 +3,55 @@
 use newt_hub_protocol::{
     crypto::sha256,
     roster::{Error, P256, VerifiedRoster},
+    verify::p256_point,
 };
 
-fn fixture(name: &str) -> Vec<u8> {
-    let line = include_str!("fixtures/roster.txt")
-        .lines()
-        .find_map(|line| line.split_once(' ').filter(|(label, _)| *label == name))
-        .unwrap()
-        .1;
+fn hex(line: &str) -> Vec<u8> {
     line.as_bytes()
         .chunks_exact(2)
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    hex(include_str!("fixtures/roster.txt")
+        .lines()
+        .find_map(|line| line.split_once(' ').filter(|(label, _)| *label == name))
+        .unwrap()
+        .1)
+}
+
+/// The legal chain, one successor per kind: 1, 3, 4, 5, 2, 7, 6.
+const MAIN: [&str; 8] = [
+    "genesis",
+    "first-add",
+    "transfer",
+    "provision",
+    "replace",
+    "remove",
+    "recover",
+    "off",
+];
+
+fn main_chain() -> Vec<Vec<u8>> {
+    MAIN.into_iter().map(fixture).collect()
+}
+
+/// Verify the given successors in order from genesis.
+fn verify<'a>(
+    genesis: &'a [u8],
+    chain: impl IntoIterator<Item = &'a Vec<u8>>,
+) -> VerifiedRoster<'a> {
+    let anchor = VerifiedRoster::genesis(P256::HOST, &sha256(genesis), genesis).unwrap();
+    chain
+        .into_iter()
+        .fold(anchor, |state, bytes| state.advance(bytes).unwrap())
+}
+
+/// The verified main-chain state at `label`.
+fn state<'a>(chain: &'a [Vec<u8>], label: &str) -> VerifiedRoster<'a> {
+    let end = MAIN.iter().position(|name| *name == label).unwrap();
+    verify(&chain[0], &chain[1..=end])
 }
 
 #[test]
@@ -40,6 +77,7 @@ fn anchored_first_add_authenticates_the_wrap_and_rejects_another_child() {
         ("wrong-signer", Error::Signature),
         ("missing-add-wrap", Error::Commitment),
         ("unexpected-genesis-wrap", Error::Commitment),
+        ("add-with-manifest", Error::Manifest),
     ] {
         assert_eq!(
             genesis.advance(&fixture(label)).err(),
@@ -87,7 +125,6 @@ fn verifies_each_transition_with_its_parent_signer_epoch_and_commitments() {
             (1, "stale-transfer-wrap", Error::Commitment),
             (3, "retired-recovery-wrap", Error::Commitment),
             (4, "missing-manifest", Error::Manifest),
-            (5, "wrong-recovery-signer", Error::Signature),
             (6, "stale-epoch-on-turn-off", Error::Counter),
         ] {
             if parent == index {
@@ -98,6 +135,169 @@ fn verifies_each_transition_with_its_parent_signer_epoch_and_commitments() {
         assert_eq!(state.checkpoint().version, index as u64 + 1);
         assert_eq!(state.checkpoint().epoch, epoch);
     }
+}
+
+// Each neighbor has legal counters and a valid signature from the parent's
+// signer for its kind, so only the roster delta rule can reject it. MAIN holds
+// the legal successor of every kind.
+#[test]
+fn every_transition_kind_rejects_an_illegal_neighbor() {
+    let chain = main_chain();
+    for (parent, label) in [
+        ("first-add", "illegal-1-two-joiners"),
+        ("replace", "illegal-2-nobody-leaves"),
+        ("first-add", "illegal-3-new-wrap-key"),
+        ("provision", "illegal-4-over-recovery"),
+        ("provision", "illegal-5-reused-id"),
+        ("transfer", "illegal-6-no-recovery"),
+        ("remove", "illegal-7-reused-key"),
+        ("first-add", "illegal-7-no-recovery"),
+    ] {
+        assert_eq!(
+            state(&chain, parent).advance(&fixture(label)).err(),
+            Some(Error::Transition),
+            "{label}"
+        );
+    }
+}
+
+// Each forged successor has a legal twin signed by the right key.
+#[test]
+fn authority_signs_kinds_one_to_six_and_recovery_signs_only_kind_seven() {
+    let chain = main_chain();
+    let provision = state(&chain, "provision");
+    for kind in [1, 2, 3, 6] {
+        let legal = fixture(&format!("signer-{kind}-authority"));
+        assert!(provision.advance(&legal).is_ok(), "{kind}");
+        assert_eq!(
+            provision
+                .advance(&fixture(&format!("signer-{kind}-recovery")))
+                .err(),
+            Some(Error::Signature),
+            "{kind}"
+        );
+    }
+    // Kind 4 is signed by the recovery key it provisions. Kind 7 is signed by
+    // the parent authority.
+    for (parent, legal, forged) in [
+        ("transfer", "provision", "signer-4-recovery"),
+        ("provision", "replace", "signer-5-recovery"),
+        ("remove", "recover", "wrong-recovery-signer"),
+    ] {
+        let parent = state(&chain, parent);
+        assert!(parent.advance(&fixture(legal)).is_ok(), "{legal}");
+        assert_eq!(
+            parent.advance(&fixture(forged)).err(),
+            Some(Error::Signature),
+            "{forged}"
+        );
+    }
+}
+
+#[test]
+fn the_chain_accepts_its_sixty_fourth_successor_and_refuses_the_next() {
+    let genesis = fixture("genesis");
+    let limit: Vec<_> = include_str!("fixtures/roster-limit.txt")
+        .lines()
+        .map(hex)
+        .collect();
+    assert_eq!(limit.len(), 65);
+    let last = verify(&genesis, &limit[..64]);
+    assert_eq!(last.checkpoint().version, 64);
+    assert_eq!(last.advance(&limit[64]).err(), Some(Error::Counter));
+}
+
+fn accept_any(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {
+    true
+}
+
+fn reject_any(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {
+    false
+}
+
+fn reject_point(_: &[u8; 65]) -> bool {
+    false
+}
+
+// The device supplies its own P-256 port. The roster must consult it for both
+// checks and still refuse high-s when the port accepts either s.
+#[test]
+fn injected_p256_port_decides_signatures_but_cannot_admit_high_s() {
+    let genesis = fixture("genesis");
+    let collection = sha256(&genesis);
+    let high_s = fixture("high-s");
+    let anchor = |prehash| {
+        VerifiedRoster::genesis(
+            P256 {
+                point: p256_point,
+                prehash,
+            },
+            &collection,
+            &genesis,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        VerifiedRoster::genesis(P256::HOST, &collection, &genesis)
+            .unwrap()
+            .advance(&high_s)
+            .err(),
+        Some(Error::Signature)
+    );
+    let lenient = anchor(accept_any);
+    assert!(lenient.advance(&fixture("wrong-signer")).is_ok());
+    assert_eq!(lenient.advance(&high_s).err(), Some(Error::Signature));
+    assert_eq!(
+        anchor(reject_any).advance(&fixture("first-add")).err(),
+        Some(Error::Signature)
+    );
+    let no_points = P256 {
+        point: reject_point,
+        prehash: accept_any,
+    };
+    assert_eq!(
+        VerifiedRoster::genesis(no_points, &collection, &genesis).err(),
+        Some(Error::Wire(newt_hub_protocol::Error::Key))
+    );
+}
+
+// Each head commits to its mutated wrap, so only the named header field differs
+// from the issuing state. The first test accepts the unmutated pair.
+#[test]
+fn a_wrap_header_must_match_every_issuing_field() {
+    let genesis = fixture("genesis");
+    let anchor = VerifiedRoster::genesis(P256::HOST, &sha256(&genesis), &genesis).unwrap();
+    for field in [
+        "core",
+        "version",
+        "epoch",
+        "collection",
+        "recipient",
+        "role",
+        "wrap-key",
+    ] {
+        let head = fixture(&format!("header-{field}-head"));
+        let head = anchor.advance(&head).unwrap();
+        assert_eq!(
+            head.verify_wrap(&head, &[2; 16], &fixture(&format!("header-{field}-wrap"))),
+            Err(Error::Wrap),
+            "{field}"
+        );
+    }
+}
+
+// Two branches join the same member at version 3 with identical commitment
+// rows, in epochs 1 and 0. Only the issuing epoch distinguishes them.
+#[test]
+fn a_wrap_from_a_same_version_state_in_another_epoch_is_rejected() {
+    let genesis = fixture("genesis");
+    let x = ["first-add", "epoch-x-remove", "epoch-x-join"].map(fixture);
+    let y = ["first-add", "epoch-y-add", "epoch-y-join"].map(fixture);
+    let (x, y) = (verify(&genesis, &x), verify(&genesis, &y));
+    assert_eq!((x.checkpoint().epoch, y.checkpoint().epoch), (1, 0));
+    let wrap = fixture("epoch-y-wrap");
+    assert!(y.verify_wrap(&y, &[8; 16], &wrap).is_ok());
+    assert_eq!(x.verify_wrap(&y, &[8; 16], &wrap), Err(Error::Wrap));
 }
 
 use newt_hub_protocol::roster::durable::{DurableRoster, Observation, StoreError};

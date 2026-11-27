@@ -701,6 +701,77 @@ fn every_variable_bound_is_applied_by_the_codec() {
     }
 }
 
+// Each row pins a published v1 limit. The independent fixtures carry the field
+// at that exact size and one unit past it, with every other field valid.
+#[test]
+fn every_frozen_v1_bound_accepts_its_limit_and_refuses_one_more() {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let fixtures = include_str!("fixtures/bounds.txt");
+    let fixture = |label: &str| {
+        let mut parts = fixtures
+            .lines()
+            .find_map(|line| line.strip_prefix(label)?.strip_prefix(' '))
+            .unwrap()
+            .split(' ');
+        (hex(parts.next().unwrap()), parts.next().unwrap())
+    };
+    let origin = 267;
+    // Fixed widths have no caller bound.
+    for (form, index, limit, variable) in [
+        (Core, 7, 8, true),
+        (SignedBody, 1, 9, true),
+        (RotationManifest, 0, 200, true),
+        (Inventory, 0, 200, true),
+        (LocalSealedRecord, 2, 874, true),
+        (Locator, 3, 384, true),
+        (Locator, 6, 82, true),
+        (CaTrust, 0, 253, true),
+        (PairStart, 6, origin, true),
+        (BackupAnchor, 1, origin, true),
+        (DeviceCredentials, 1, origin, true),
+        (PinTrust, 0, origin, true),
+        (ServiceProof, 2, origin, true),
+        (Receipt, 2, origin, true),
+        (Wrap, 2, 86, false),
+        (Envelope, 2, 512, false),
+    ] {
+        let label = format!("{form:?}.{index}");
+        let (at, over) = fixture(&label);
+        let field = codec.decode(form, &at).unwrap().field(index).unwrap();
+        let length = match form {
+            Core | SignedBody | RotationManifest | Inventory => field.items().unwrap().count(),
+            Locator | CaTrust | PairStart | BackupAnchor | DeviceCredentials | PinTrust
+            | ServiceProof | Receipt => field.text().unwrap().len(),
+            _ => field.bytes().unwrap().len(),
+        };
+        assert_eq!(length, limit, "{label}");
+        assert_eq!(
+            V1Bounds.maximum(form, index),
+            variable.then_some(limit),
+            "{label}"
+        );
+        assert_eq!(
+            codec.validate(form, &hex(over)),
+            Err(Error::Bound),
+            "{label}"
+        );
+    }
+}
+
+// The largest successor v1 accepts: eight devices, recovery, nine commitments
+// and 200 drop rows at maximum integer widths. The device must buffer one.
+#[test]
+fn maximal_signed_successor_size_is_pinned() {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let maximal = include_str!("fixtures/bounds.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix("maximal-successor "))
+        .map(|rest| hex(rest.split(' ').next().unwrap()))
+        .unwrap();
+    assert!(codec.validate(SignedSuccessor, &maximal).is_ok());
+    assert_eq!(maximal.len(), 26_122);
+}
+
 #[test]
 fn dns_label_and_name_size_boundaries() {
     struct DnsLimits;
