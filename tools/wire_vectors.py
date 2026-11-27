@@ -390,11 +390,15 @@ def run():
         added = commit(devices[count - 1][0], version)
         chain.append(signed(digest(chain[-1][1]), 1, version, 24, devices[:count], rec,
                             [*rows[:-1], added, rows[-1]]))
-    for version in (33, 34):
+    # The second rotation migrates the first one's replacements, so both
+    # manifests describe one reachable record history.
+    sources = [bytes([i % 256]) * 32 for i in range(200)]
+    for version, revision in ((33, 0xFFFFFFFD), (34, 0xFFFFFFFE)):
         rec = other(chain[-1])
+        rows = manifest_rows(200, revision, sources, version)
+        sources = [row[1] for row in rows]
         chain.append(signed(digest(chain[-1][1]), 5, version, version - 8, devices, rec,
-                            [commit(m[0], version) for m in [*devices, rec]],
-                            [24, manifest_rows(200)]))
+                            [commit(m[0], version) for m in [*devices, rec]], [24, rows]))
     (dest / "roster-maximal.txt").write_text("".join(
         f"{encode(value).hex()}\n" for value in chain
     ))
@@ -415,10 +419,12 @@ def run():
     ))
 
 
-def manifest_rows(count):
-    """Replacement rows at maximum integer widths, the largest row shape."""
+def manifest_rows(count, revision=0xFFFFFFFE, sources=None, label=None):
+    """Replacement rows at five-byte revisions, the largest row shape. A label
+    gives each book a distinct replacement digest."""
     return [
-        [[i.to_bytes(16, "big"), 0xFFFFFFFE, bytes([i % 256]) * 32], bytes([7]) * 32, None]
+        [[i.to_bytes(16, "big"), revision, sources[i] if sources else bytes([i % 256]) * 32],
+         digest([label, i]) if label else bytes([7]) * 32, None]
         for i in range(count)
     ]
 

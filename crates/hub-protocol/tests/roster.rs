@@ -287,20 +287,27 @@ fn halve(scalar: [u8; 32]) -> [u8; 32] {
     out
 }
 
-// The port accepts anything, so only the shared scalar checks decide. The
-// signature is outside the signed body, so the head stays the same.
+fn never_called(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {
+    panic!("an out-of-profile scalar reached the port");
+}
+
+// In-profile boundaries go to a port that accepts anything, so only the shared
+// scalar checks decide. Out-of-profile scalars go to a port that panics if
+// called. The signature is outside the signed body, so the head stays the same.
 #[test]
 fn scalars_outside_the_profile_never_reach_the_port() {
     let genesis = fixture("genesis");
-    let anchor = VerifiedRoster::genesis(
-        P256 {
-            point: p256_point,
-            prehash: accept_any,
-        },
-        &sha256(&genesis),
-        &genesis,
-    )
-    .unwrap();
+    let anchor = |prehash| {
+        VerifiedRoster::genesis(
+            P256 {
+                point: p256_point,
+                prehash,
+            },
+            &sha256(&genesis),
+            &genesis,
+        )
+        .unwrap()
+    };
     let mut successor = fixture("first-add");
     let signature = successor.len() - 64;
     let zero = [0; 32];
@@ -315,8 +322,9 @@ fn scalars_outside_the_profile_never_reach_the_port() {
     ] {
         successor[signature..signature + 32].copy_from_slice(&r);
         successor[signature + 32..].copy_from_slice(&s);
+        let port = if accepted { accept_any } else { never_called };
         assert_eq!(
-            anchor.advance(&successor).err(),
+            anchor(port).advance(&successor).err(),
             (!accepted).then_some(Error::Signature),
             "r={r:02x?} s={s:02x?}"
         );
