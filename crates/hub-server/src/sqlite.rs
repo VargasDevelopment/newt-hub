@@ -13,6 +13,8 @@ use newt_hub_protocol::hub::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+// Version 2 adds the wraps table. A version 1 database is refused, not
+// migrated: no Hub ran on one.
 const SCHEMA_VERSION: i64 = 2;
 // "NHUB": marks the file as a Hub database before anything changes it.
 const APPLICATION_ID: i64 = 0x4e48_5542;

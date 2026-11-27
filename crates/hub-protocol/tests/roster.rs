@@ -548,3 +548,31 @@ fn unknown_and_forged_heads_stay_pending_but_a_proven_fork_survives_reboot() {
     ));
     assert_eq!(roster.observe(&first).unwrap(), Observation::Frozen);
 }
+
+// An oversized chain is refused on its sizes and count before anything is
+// copied, locked or saved.
+#[test]
+fn install_refuses_an_oversized_chain_before_saving() {
+    let genesis = fixture("genesis");
+    let collection = sha256(&genesis);
+    let first = fixture("first-add");
+    let large = vec![0; 64 * 1024 + 1];
+    let too_many = vec![first.as_slice(); 65];
+    for (genesis, successors) in [
+        (genesis.as_slice(), too_many.as_slice()),
+        (large.as_slice(), &[][..]),
+        (
+            genesis.as_slice(),
+            &[first.as_slice(), large.as_slice()][..],
+        ),
+    ] {
+        let dir = Scratch::new();
+        assert!(matches!(
+            DurableRoster::install(&dir.0, &collection, genesis, successors),
+            Err(StoreError::Protocol(Error::Wire(
+                newt_hub_protocol::Error::Bound
+            )))
+        ));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+}

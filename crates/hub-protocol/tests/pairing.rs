@@ -3,14 +3,18 @@
 #[allow(dead_code)]
 mod support;
 
-use std::path::Path;
+use std::{
+    cell::RefCell,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use newt_hub_protocol::{
     crypto::sha256,
     hub::{
         Hash, Id, Operation, RELAY_TTL,
         client::{self, Client, Outcome, Signer},
-        pairing::{Endpoint, Error, Identity, Inviter, Joiner, approve, sas_digits},
+        pairing::{Endpoint, Error, Identity, Inviter, Joiner, approve, resume, sas_digits},
     },
     roster::{
         Checkpoint,
@@ -75,6 +79,8 @@ struct Cast {
     b: Vec<u8>,
     b_wrap: [u8; 32],
     trust: Vec<u8>,
+    /// Each joiner's durable directory, kept until the test ends.
+    b_dirs: RefCell<Vec<Scratch>>,
 }
 
 impl Cast {
@@ -93,6 +99,7 @@ impl Cast {
             b,
             b_wrap: secret(B_WRAP),
             trust: ca(),
+            b_dirs: RefCell::default(),
         };
         (cast, roster)
     }
@@ -121,6 +128,7 @@ impl Cast {
             START,
         )
         .unwrap();
+        let dir = Scratch::new();
         let b = Joiner::open(
             &mut fresh(seed + 1),
             Identity {
@@ -130,10 +138,17 @@ impl Cast {
             },
             &self.b_wrap,
             &self.endpoint(),
+            &dir.0,
             START,
         )
         .unwrap();
+        self.b_dirs.borrow_mut().push(dir);
         (a, hello, b)
+    }
+
+    /// The directory of the latest joiner from `readers`.
+    fn b_dir(&self) -> PathBuf {
+        self.b_dirs.borrow().last().unwrap().0.clone()
     }
 }
 
@@ -264,9 +279,10 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
     let mut net = Net::new(ORIGIN);
     let collection = net.hub.install_collection(&cast.genesis).unwrap();
     let client_a = net.device(collection, A, 2);
-    let dir_b = Scratch::new();
+    let dir_b;
     {
         let (mut a, hello, mut b) = cast.readers(&roster, 1);
+        dir_b = cast.b_dir();
         put(&mut net, &client_a, 1, &hello);
         let grant = net
             .hub
@@ -300,11 +316,8 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
         let reply = client_a
             .call(&mut net, Operation::RosterRead, &client::roster_read(None))
             .unwrap();
-        assert_eq!(
-            b.activate(&dir_b.0, &reply, &[]).err(),
-            Some(Error::Pending)
-        );
-        assert!(!persisted(&dir_b.0));
+        assert_eq!(b.activate(&reply, &[]).err(), Some(Error::Pending));
+        assert!(!persisted(&dir_b));
 
         let evidence = get(&mut net, &client_a, 11);
         approve(
@@ -321,12 +334,12 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
 
         // The Hub now lists B, so B can hold a device grant and read its wrap.
         let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
-        let active = b.activate(&dir_b.0, &reply, &wrap).unwrap();
+        let active = b.activate(&reply, &wrap).unwrap();
         assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
         assert_eq!(active.roster.verified().unwrap().checkpoint(), head);
     }
     // The saved chain survives a restart.
-    let reopened = DurableRoster::open(&dir_b.0, &collection).unwrap();
+    let reopened = DurableRoster::open(&dir_b, &collection).unwrap();
     assert_eq!(
         reopened.verified().unwrap().checkpoint(),
         roster.verified().unwrap().checkpoint()
@@ -380,16 +393,17 @@ fn a_nonauthority_peer_relays_evidence_for_separate_authority_approval() {
         },
         &c_wrap,
         &endpoint,
+        &dir_c.0,
         START,
     )
     .unwrap();
     let run = exchange(&mut b, &mut c, hello, 10, false, |_, message| message).unwrap();
     let evidence = &run.next.unwrap();
-    // Without the relayed evidence C has no approved core to look for.
+    // C saved its pending enrollment before step 10, but the add is not on
+    // the Hub yet.
     assert_eq!(
-        c.activate(&dir_c.0, &chain(&genesis, &[&first_add]), &[])
-            .err(),
-        Some(Error::Order)
+        c.activate(&chain(&genesis, &[&first_add]), &[]).err(),
+        Some(Error::Pending)
     );
     assert_eq!(c.receive(11, evidence, START), Ok(None));
     let approve_with = |roster: &mut DurableRoster, evidence: &[u8], key: &Key| {
@@ -405,8 +419,7 @@ fn a_nonauthority_peer_relays_evidence_for_separate_authority_approval() {
     };
 
     assert_eq!(
-        c.activate(&dir_c.0, &chain(&genesis, &[&first_add]), &[])
-            .err(),
+        c.activate(&chain(&genesis, &[&first_add]), &[]).err(),
         Some(Error::Pending)
     );
     // B is no authority, so its signature cannot make the add.
@@ -451,12 +464,11 @@ fn a_nonauthority_peer_relays_evidence_for_separate_authority_approval() {
     let (reply, wrap) = fetch(&mut net, collection, C, 8, &head.head);
     let alternative = fixture("first-alternative");
     assert_eq!(
-        c.activate(&dir_c.0, &chain(&genesis, &[&alternative]), &wrap)
-            .err(),
+        c.activate(&chain(&genesis, &[&alternative]), &wrap).err(),
         Some(Error::Mismatch)
     );
     assert!(!persisted(&dir_c.0));
-    let active = c.activate(&dir_c.0, &reply, &wrap).unwrap();
+    let active = c.activate(&reply, &wrap).unwrap();
     assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
     assert_eq!(
         active.roster.verified().unwrap().checkpoint(),
@@ -512,6 +524,7 @@ fn a_peer_that_pinned_another_history_cannot_enroll_the_joiner_on_this_one() {
         },
         &c_wrap,
         &endpoint,
+        &dir_c.0,
         START,
     )
     .unwrap();
@@ -556,10 +569,7 @@ fn a_peer_that_pinned_another_history_cannot_enroll_the_joiner_on_this_one() {
     real.stage(|_| Ok(Package { successor, wraps })).unwrap();
     let head = publish(&mut net, &client_a, &mut real);
     let (reply, wrap) = fetch(&mut net, collection, C, 8, &head.head);
-    assert_eq!(
-        c.activate(&dir_c.0, &reply, &wrap).err(),
-        Some(Error::Mismatch)
-    );
+    assert_eq!(c.activate(&reply, &wrap).err(), Some(Error::Mismatch));
     assert!(!persisted(&dir_c.0));
 }
 
@@ -587,67 +597,111 @@ fn an_unopenable_wrap_leaves_the_joiner_inactive() {
     let client_a = net.device(collection, A, 2);
     let head = publish(&mut net, &client_a, &mut roster);
     let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
-    let dir_b = Scratch::new();
-    assert_eq!(
-        b.activate(&dir_b.0, &reply, &wrap).err(),
-        Some(Error::Crypto)
-    );
-    assert!(!persisted(&dir_b.0));
+    assert_eq!(b.activate(&reply, &wrap).err(), Some(Error::Crypto));
+    assert!(!persisted(&cast.b_dir()));
 }
 
-// TEST-S5-01. The joiner saves the whole verified chain in one write. After a
-// cut before that write lands, after a cut that left only genesis, or after
-// a lost result, a retry finishes. A saved history that differs is refused.
+// TEST-S5-01. B saves its pending enrollment before step 10, which lets the
+// authority commit. After a cold restart, with the joiner and every volatile
+// value gone, B activates from durable state alone, whether or not A's
+// approval arrived first. The chain is saved in one write: a cut before it
+// lands, after it lands, or one that left only genesis still finishes, and
+// a different saved history is refused.
 #[test]
-fn a_cut_during_activation_resumes_to_the_approved_enrollment() {
-    let (cast, mut roster) = Cast::new();
-    let (mut a, hello, mut b) = cast.readers(&roster, 1);
-    let run = exchange(&mut a, &mut b, hello, 11, false, |_, message| message).unwrap();
-    approve(
-        &mut roster,
-        &cast.endpoint(),
-        &run.sent[10],
-        &mut fresh(9),
-        &ID_KEY,
-        &CONTENT_KEY,
-        &cast.keys[0],
-    )
-    .unwrap();
-    let mut net = Net::new(ORIGIN);
-    let collection = net.hub.install_collection(&cast.genesis).unwrap();
-    let client_a = net.device(collection, A, 2);
-    let head = publish(&mut net, &client_a, &mut roster);
-    let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
-    let activate = |dir: &Scratch| {
-        b.activate(&dir.0, &reply, &wrap)
-            .map(|active| active.roster.verified().unwrap().checkpoint())
-    };
+fn a_cold_restart_activates_from_the_durable_pending_enrollment() {
+    for last in [10, 11] {
+        let (cast, mut roster) = Cast::new();
+        let evidence = {
+            let (mut a, hello, mut b) = cast.readers(&roster, 1);
+            let run = exchange(&mut a, &mut b, hello, last, false, |_, message| message).unwrap();
+            run.next.unwrap_or_else(|| run.sent[10].clone())
+        };
+        approve(
+            &mut roster,
+            &cast.endpoint(),
+            &evidence,
+            &mut fresh(9),
+            &ID_KEY,
+            &CONTENT_KEY,
+            &cast.keys[0],
+        )
+        .unwrap();
+        let mut net = Net::new(ORIGIN);
+        let collection = net.hub.install_collection(&cast.genesis).unwrap();
+        let client_a = net.device(collection, A, 2);
+        let head = publish(&mut net, &client_a, &mut roster);
+        let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
+        let resume_in = |dir: &Path| {
+            resume(dir, &cast.b, &cast.b_wrap, &reply, &wrap)
+                .map(|active| active.roster.verified().unwrap().checkpoint())
+        };
+        let dir = cast.b_dir();
+        let pending = fs::read(dir.join("enroll.pending")).unwrap();
 
-    // The write never lands: nothing is saved, and the retry finishes.
-    let dir = Scratch::new();
-    std::fs::create_dir(dir.0.join("roster.next")).unwrap();
-    assert_eq!(activate(&dir), Err(Error::Store));
-    assert!(!persisted(&dir.0));
-    std::fs::remove_dir(dir.0.join("roster.next")).unwrap();
-    assert_eq!(activate(&dir), Ok(head));
-    // The result was lost after the write.
-    assert_eq!(activate(&dir), Ok(head));
+        // A new attempt cannot replace the pending one.
+        let again = Joiner::open(
+            &mut fresh(50),
+            Identity {
+                descriptor: &cast.b,
+                signing: &cast.keys[2],
+                service: &cast.keys[3],
+            },
+            &cast.b_wrap,
+            &cast.endpoint(),
+            &dir,
+            START,
+        );
+        assert_eq!(again.err(), Some(Error::Pending));
 
-    // Only genesis was saved.
-    let dir = Scratch::new();
-    drop(DurableRoster::initialize(&dir.0, &collection, &cast.genesis).unwrap());
-    assert_eq!(activate(&dir), Ok(head));
+        // The chain write never lands: nothing is saved and the record stays.
+        fs::create_dir(dir.join("roster.next")).unwrap();
+        assert_eq!(resume_in(&dir), Err(Error::Store));
+        assert!(!persisted(&dir));
+        fs::remove_dir(dir.join("roster.next")).unwrap();
+        assert_eq!(resume_in(&dir), Ok(head));
+        assert!(!dir.join("enroll.pending").exists());
+        if last == 10 {
+            continue;
+        }
 
-    // Another history is saved here.
-    let dir = Scratch::new();
-    let mut other = DurableRoster::initialize(&dir.0, &collection, &cast.genesis).unwrap();
-    let alternative = fixture("first-alternative");
-    assert_eq!(other.observe(&alternative).unwrap(), Observation::Adopted);
-    let saved = other.verified().unwrap().checkpoint();
-    drop(other);
-    assert_eq!(activate(&dir), Err(Error::Mismatch));
-    let reopened = DurableRoster::open(&dir.0, &collection).unwrap();
-    assert_eq!(reopened.verified().unwrap().checkpoint(), saved);
+        // The chain was saved, then power was lost before the record was cleared.
+        fs::write(dir.join("enroll.pending"), &pending).unwrap();
+        assert_eq!(resume_in(&dir), Ok(head));
+
+        // Only genesis was saved.
+        let other = Scratch::new();
+        fs::write(other.0.join("enroll.pending"), &pending).unwrap();
+        drop(DurableRoster::initialize(&other.0, &collection, &cast.genesis).unwrap());
+        assert_eq!(resume_in(&other.0), Ok(head));
+
+        // A saved approval for another core is refused, even beside the exact add.
+        let other = Scratch::new();
+        let mut forged = pending[..pending.len() - 32].to_vec();
+        let at = forged.len() - 1;
+        forged[at] ^= 1;
+        let digest = sha256(&forged);
+        forged.extend_from_slice(&digest);
+        fs::write(other.0.join("enroll.pending"), &forged).unwrap();
+        assert_eq!(resume_in(&other.0), Err(Error::Mismatch));
+        assert!(!persisted(&other.0));
+
+        // Another history is saved here.
+        let other = Scratch::new();
+        fs::write(other.0.join("enroll.pending"), &pending).unwrap();
+        let mut saved = DurableRoster::initialize(&other.0, &collection, &cast.genesis).unwrap();
+        let alternative = fixture("first-alternative");
+        assert_eq!(saved.observe(&alternative).unwrap(), Observation::Adopted);
+        let at = saved.verified().unwrap().checkpoint();
+        drop(saved);
+        assert_eq!(resume_in(&other.0), Err(Error::Mismatch));
+        let reopened = DurableRoster::open(&other.0, &collection).unwrap();
+        assert_eq!(reopened.verified().unwrap().checkpoint(), at);
+
+        // Without the durable record there is nothing to resume.
+        let empty = Scratch::new();
+        assert_eq!(resume_in(&empty.0), Err(Error::Order));
+        assert!(!persisted(&empty.0));
+    }
 }
 
 // TEST-S5-01. A start whose roster_version leaves no room for an add, up to
@@ -846,6 +900,7 @@ fn a_contender_cannot_join_an_attempt_bound_to_another_joiner() {
     let c_wrap = secret(C_WRAP);
     for contender_first in [false, true] {
         let (_a, hello, mut b) = cast.readers(&roster, if contender_first { 20 } else { 10 });
+        let dir_c = Scratch::new();
         let mut c = Joiner::open(
             &mut fresh(99),
             Identity {
@@ -855,6 +910,7 @@ fn a_contender_cannot_join_an_attempt_bound_to_another_joiner() {
             },
             &c_wrap,
             &cast.endpoint(),
+            &dir_c.0,
             START,
         )
         .unwrap();

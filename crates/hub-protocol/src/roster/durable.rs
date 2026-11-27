@@ -90,6 +90,13 @@ impl DurableRoster {
         genesis: &[u8],
         successors: &[&[u8]],
     ) -> Result<Self> {
+        let oversized = |item: &[u8]| item.len() > MAX_OBJECT;
+        if successors.len() > MAX_SUCCESSORS as usize
+            || oversized(genesis)
+            || successors.iter().any(|signed| oversized(signed))
+        {
+            return Err(Error::Wire(crate::Error::Bound).into());
+        }
         let lock = lock(directory)?;
         if directory.join(STATE).try_exists()? {
             return Err(StoreError::AlreadyExists);
@@ -212,23 +219,30 @@ impl DurableRoster {
     fn persist(&mut self) -> Result<()> {
         self.uncertain = true;
         let bytes = self.snapshot.encode()?;
-        let next = self.directory.join(NEXT);
-        let state = self.directory.join(STATE);
-        let mut file = File::create(&next)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(next, &state)?;
-        File::open(&self.directory)?.sync_all()?;
-        let mut installed = Vec::new();
-        File::open(state)?
-            .take((bytes.len() + 1) as u64)
-            .read_to_end(&mut installed)?;
-        if bytes != installed {
-            return Err(StoreError::Corrupt);
-        }
+        replace(&self.directory, STATE, NEXT, &bytes)?;
         self.uncertain = false;
         Ok(())
     }
+}
+
+/// Replace `name` with `bytes` through `next`: write and sync, rename, sync
+/// the directory, then read the installed file back.
+pub(crate) fn replace(directory: &Path, name: &str, next: &str, bytes: &[u8]) -> Result<()> {
+    let next = directory.join(next);
+    let path = directory.join(name);
+    let mut file = File::create(&next)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(next, &path)?;
+    File::open(directory)?.sync_all()?;
+    let mut installed = Vec::new();
+    File::open(path)?
+        .take((bytes.len() + 1) as u64)
+        .read_to_end(&mut installed)?;
+    if bytes != installed {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(())
 }
 
 impl Snapshot {

@@ -7,7 +7,13 @@
 //! and writes back what the attempt returns. Any failure closes the attempt
 //! for good; a restart is a new attempt with fresh challenges and shares.
 
-use std::{io, path::Path, string::String, vec, vec::Vec};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    string::String,
+    vec,
+    vec::Vec,
+};
 
 use zeroize::Zeroizing;
 
@@ -24,7 +30,7 @@ use crate::{
     },
     roster::{
         Add, Checkpoint, P256, VerifiedRoster,
-        durable::{DurableRoster, Observation, Package, StoreError},
+        durable::{self, DurableRoster, Observation, Package, StoreError},
         signed_successor,
     },
     verify::p256_prehash,
@@ -55,7 +61,8 @@ pub enum Error {
     Possession,
     /// The enrolling state is no longer the authority's verified head.
     Stale,
-    /// The approved enrollment is not yet on the Hub.
+    /// The approved enrollment is not yet on the Hub, or an earlier
+    /// enrollment is still pending in this directory.
     Pending,
     Invalid,
     Crypto,
@@ -525,7 +532,7 @@ pub struct Joiner<'a, S> {
     attempt: Attempt,
     identity: Identity<'a, S>,
     wrap_secret: &'a [u8; 32],
-    candidate: Option<Hash>,
+    directory: PathBuf,
 }
 
 /// A collection key, wiped when dropped.
@@ -540,25 +547,31 @@ pub struct Active {
 }
 
 impl<'a, S: Signer> Joiner<'a, S> {
+    /// `directory` holds this collection's durable state. An enrollment
+    /// still pending there must be resumed, not replaced by a new attempt.
     pub fn open(
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
         identity: Identity<'a, S>,
         wrap_secret: &'a [u8; 32],
         endpoint: &Endpoint<'_>,
+        directory: &Path,
         now: u64,
     ) -> Result<Self> {
+        if PendingEnrollment::load(directory)?.is_some() {
+            return Err(Error::Pending);
+        }
         Ok(Self {
             attempt: Attempt::new(ROLE_B, entropy, identity.descriptor, endpoint, now)?,
             identity,
             wrap_secret,
-            candidate: None,
+            directory: directory.into(),
         })
     }
 
     /// Feed an odd step read from the relay. Returns the next step to write.
     pub fn receive(&mut self, step: usize, message: &[u8], now: u64) -> Result<Option<Vec<u8>>> {
         let identity = &self.identity;
-        let candidate = &mut self.candidate;
+        let directory = &self.directory;
         self.attempt
             .receive(step, message, now, |attempt, message| match step {
                 1 => {
@@ -587,7 +600,15 @@ impl<'a, S: Signer> Joiner<'a, S> {
                 }
                 9 => {
                     attempt.check_possession(ROLE_A, message)?;
-                    attempt.possession(identity).map(Some)
+                    let possession = attempt.possession(identity)?;
+                    // Step 10 lets the authority commit the add, so save what
+                    // a cold restart needs to activate before sending it.
+                    PendingEnrollment {
+                        start: attempt.start.clone(),
+                        candidate: None,
+                    }
+                    .save(directory)?;
+                    Ok(Some(possession))
                 }
                 11 => {
                     let (approval, signature) = read_evidence(message)?;
@@ -598,7 +619,11 @@ impl<'a, S: Signer> Joiner<'a, S> {
                     if !p256_prehash(&signing, &sha256(approval.encoded()), &signature) {
                         return Err(Error::Possession);
                     }
-                    *candidate = Some(fixed(approval.field(1)?)?);
+                    PendingEnrollment {
+                        start: attempt.start.clone(),
+                        candidate: Some(fixed(approval.field(1)?)?),
+                    }
+                    .save(directory)?;
                     Ok(None)
                 }
                 _ => Err(Error::Order),
@@ -629,91 +654,124 @@ impl<'a, S: Signer> Joiner<'a, S> {
         self.attempt.digits
     }
 
-    /// Verify a full roster/read reply from genesis through the compared
-    /// checkpoint and the approved enrollment, open the committed wrap, and
-    /// only then save the chain to `directory` in one write. A retry after a
-    /// cut resumes from the chain an earlier activation saved.
-    pub fn activate(&self, directory: &Path, chain: &[u8], wrap: &[u8]) -> Result<Active> {
-        let candidate = self
-            .candidate
-            .filter(|_| !self.attempt.closed)
-            .ok_or(Error::Order)?;
-        let start = self.attempt.start()?;
-        let pinned = Checkpoint {
-            collection: fixed(start.field(8)?)?,
-            head: fixed(start.field(9)?)?,
-            version: start.field(10)?.uint()?,
-            epoch: start.field(11)?.uint()?,
-        };
-        let chain = client::chain(chain)?;
-        let genesis = chain.genesis.ok_or(Error::Invalid)?;
-        let mut states = vec![
-            VerifiedRoster::genesis(P256::HOST, &pinned.collection, genesis)
-                .map_err(|_| Error::Mismatch)?,
-        ];
-        for successor in &chain.successors {
-            let next = states[states.len() - 1].advance(successor)?;
-            states.push(next);
+    /// Activate from the pending enrollment saved in this attempt's
+    /// directory, as `resume` does after a cold restart.
+    pub fn activate(&self, chain: &[u8], wrap: &[u8]) -> Result<Active> {
+        if self.attempt.closed {
+            return Err(Error::Closed);
         }
-        let index = usize::try_from(pinned.version).map_err(|_| Error::Invalid)?;
-        let (at_pin, enrolled) = match (states.get(index), states.get(index + 1)) {
-            (Some(at_pin), Some(enrolled)) => (at_pin, enrolled),
-            (Some(at_pin), None) if at_pin.checkpoint() == pinned => return Err(Error::Pending),
-            _ => return Err(Error::Mismatch),
-        };
-        let descriptor = self.identity.descriptor;
-        let head = &states[states.len() - 1];
-        if at_pin.checkpoint() != pinned || !head.lists(descriptor)? {
-            return Err(Error::Mismatch);
-        }
-        let peer_a = start.named(Name::PeerA)?.encoded();
-        check_enrollment(at_pin, enrolled, peer_a, descriptor, &candidate)?;
-
-        let id: [u8; 16] = fixed(codec().decode(Form::Device, descriptor)?.named(Name::Id)?)?;
-        let parsed = codec().decode(Form::Wrap, wrap)?;
-        let header = parsed.field(0)?.view(Form::WrapHeader);
-        let issuing = usize::try_from(header.field(1)?.uint()?).map_err(|_| Error::Invalid)?;
-        head.verify_wrap(states.get(issuing).ok_or(Error::Mismatch)?, &id, wrap)?;
-        let (id_key, content_key) = open_committed(self.wrap_secret, parsed)?;
-
-        let roster = match DurableRoster::open(directory, &pinned.collection) {
-            // An earlier activation saved its chain and then lost power or its
-            // result. Resume only from a saved prefix of this verified history.
-            Ok(mut saved) => {
-                let at = saved.verified()?.checkpoint();
-                let index = usize::try_from(at.version).map_err(|_| Error::Mismatch)?;
-                if states.get(index).map(VerifiedRoster::checkpoint) != Some(at) {
-                    return Err(Error::Mismatch);
-                }
-                for successor in &chain.successors[index..] {
-                    if saved.observe(successor)? != Observation::Adopted {
-                        return Err(Error::Store);
-                    }
-                }
-                saved
-            }
-            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                DurableRoster::install(directory, &pinned.collection, genesis, &chain.successors)?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        Ok(Active {
-            roster,
-            id_key,
-            content_key,
-        })
+        resume(
+            &self.directory,
+            self.identity.descriptor,
+            self.wrap_secret,
+            chain,
+            wrap,
+        )
     }
+}
+
+/// Activate a joiner from durable state alone: its pending enrollment, its
+/// own descriptor and wrap secret. Verify a full roster/read reply from
+/// genesis through the compared checkpoint and the exact add, open the
+/// committed wrap, and only then save the chain in one write and clear the
+/// pending record. A retry after a cut resumes from a chain an earlier
+/// activation saved.
+pub fn resume(
+    directory: &Path,
+    descriptor: &[u8],
+    wrap_secret: &[u8; 32],
+    chain: &[u8],
+    wrap: &[u8],
+) -> Result<Active> {
+    let pending = PendingEnrollment::load(directory)?.ok_or(Error::Order)?;
+    let start = codec().decode(Form::PairStart, &pending.start)?;
+    if start.named(Name::PeerB)?.encoded() != descriptor {
+        return Err(Error::Mismatch);
+    }
+    let pinned = Checkpoint {
+        collection: fixed(start.field(8)?)?,
+        head: fixed(start.field(9)?)?,
+        version: start.field(10)?.uint()?,
+        epoch: start.field(11)?.uint()?,
+    };
+    if pinned.version >= MAX_SUCCESSORS {
+        return Err(Error::Invalid);
+    }
+    let chain = client::chain(chain)?;
+    let genesis = chain.genesis.ok_or(Error::Invalid)?;
+    let mut states = vec![
+        VerifiedRoster::genesis(P256::HOST, &pinned.collection, genesis)
+            .map_err(|_| Error::Mismatch)?,
+    ];
+    for successor in &chain.successors {
+        let next = states[states.len() - 1].advance(successor)?;
+        states.push(next);
+    }
+    let index = pinned.version as usize;
+    let (at_pin, enrolled) = match (states.get(index), states.get(index + 1)) {
+        (Some(at_pin), Some(enrolled)) => (at_pin, enrolled),
+        (Some(at_pin), None) if at_pin.checkpoint() == pinned => return Err(Error::Pending),
+        _ => return Err(Error::Mismatch),
+    };
+    let head = &states[states.len() - 1];
+    if at_pin.checkpoint() != pinned || !head.lists(descriptor)? {
+        return Err(Error::Mismatch);
+    }
+    let peer_a = start.named(Name::PeerA)?.encoded();
+    check_enrollment(
+        at_pin,
+        enrolled,
+        peer_a,
+        descriptor,
+        pending.candidate.as_ref(),
+    )?;
+
+    let id: [u8; 16] = fixed(codec().decode(Form::Device, descriptor)?.named(Name::Id)?)?;
+    let parsed = codec().decode(Form::Wrap, wrap)?;
+    let header = parsed.field(0)?.view(Form::WrapHeader);
+    let issuing = usize::try_from(header.field(1)?.uint()?).map_err(|_| Error::Invalid)?;
+    head.verify_wrap(states.get(issuing).ok_or(Error::Mismatch)?, &id, wrap)?;
+    let (id_key, content_key) = open_committed(wrap_secret, parsed)?;
+
+    let roster = match DurableRoster::open(directory, &pinned.collection) {
+        // An earlier activation saved its chain and then lost power or its
+        // result. Resume only from a saved prefix of this verified history.
+        Ok(mut saved) => {
+            let at = saved.verified()?.checkpoint();
+            let index = usize::try_from(at.version).map_err(|_| Error::Mismatch)?;
+            if states.get(index).map(VerifiedRoster::checkpoint) != Some(at) {
+                return Err(Error::Mismatch);
+            }
+            for successor in &chain.successors[index..] {
+                if saved.observe(successor)? != Observation::Adopted {
+                    return Err(Error::Store);
+                }
+            }
+            saved
+        }
+        Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            DurableRoster::install(directory, &pinned.collection, genesis, &chain.successors)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    PendingEnrollment::clear(directory)?;
+    Ok(Active {
+        roster,
+        id_key,
+        content_key,
+    })
 }
 
 /// The digits covered the pinned checkpoint and A's descriptor, not A's
 /// candidate core. So A must be a member at the pin, and the child must be
-/// exactly the approved kind 1 add of the joiner to that state.
+/// exactly the kind 1 add of the joiner to that state. A's approved core,
+/// when B received it before a cut, must be that same core.
 fn check_enrollment(
     at_pin: &VerifiedRoster,
     enrolled: &VerifiedRoster,
     peer_a: &[u8],
     joiner: &[u8],
-    candidate: &Hash,
+    candidate: Option<&Hash>,
 ) -> Result<()> {
     if !at_pin.lists(peer_a)? {
         return Err(Error::Mismatch);
@@ -723,7 +781,9 @@ fn check_enrollment(
         .add_core(joiner, &mut core)
         .map_err(|_| Error::Mismatch)?;
     let expected = sha256(add);
-    if &expected != candidate || enrolled.core_hash() != Some(expected) {
+    if candidate.is_some_and(|candidate| candidate != &expected)
+        || enrolled.core_hash() != Some(expected)
+    {
         return Err(Error::Mismatch);
     }
     Ok(())
@@ -829,6 +889,82 @@ pub fn approve<S: Signer>(
         })
     })?;
     Ok(())
+}
+
+const PENDING: &str = "enroll.pending";
+const PENDING_NEXT: &str = "enroll.next";
+const PENDING_MAGIC: &[u8] = b"NHE1";
+const MAX_PENDING: usize = 4096;
+
+/// B's durable record of an enrollment the authority may commit: the start
+/// it compared, and A's approved core once received. Host form only.
+struct PendingEnrollment {
+    start: Vec<u8>,
+    candidate: Option<Hash>,
+}
+
+impl PendingEnrollment {
+    /// MAGIC, a two-byte start length, the start, a candidate flag and the
+    /// candidate, then a SHA-256 of everything before it.
+    fn save(&self, directory: &Path) -> Result<()> {
+        let mut out = PENDING_MAGIC.to_vec();
+        let length = u16::try_from(self.start.len()).map_err(|_| Error::Invalid)?;
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(&self.start);
+        match &self.candidate {
+            Some(candidate) => {
+                out.push(1);
+                out.extend_from_slice(candidate);
+            }
+            None => out.push(0),
+        }
+        let digest = sha256(&out);
+        out.extend_from_slice(&digest);
+        durable::replace(directory, PENDING, PENDING_NEXT, &out)?;
+        Ok(())
+    }
+
+    fn load(directory: &Path) -> Result<Option<Self>> {
+        let bytes = match fs::read(directory.join(PENDING)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Error::Store),
+        };
+        if bytes.len() > MAX_PENDING || bytes.len() < 32 {
+            return Err(Error::Store);
+        }
+        let (body, digest) = bytes.split_at(bytes.len() - 32);
+        let rest = body.strip_prefix(PENDING_MAGIC).ok_or(Error::Store)?;
+        if sha256(body) != digest {
+            return Err(Error::Store);
+        }
+        let (length, rest) = rest.split_first_chunk::<2>().ok_or(Error::Store)?;
+        let (start, rest) = rest
+            .split_at_checked(u16::from_be_bytes(*length).into())
+            .ok_or(Error::Store)?;
+        let candidate = match rest {
+            [0] => None,
+            [1, candidate @ ..] => Some(candidate.try_into().map_err(|_| Error::Store)?),
+            _ => return Err(Error::Store),
+        };
+        codec().validate(Form::PairStart, start)?;
+        Ok(Some(Self {
+            start: start.into(),
+            candidate,
+        }))
+    }
+
+    /// Remove the record once the verified chain is installed.
+    fn clear(directory: &Path) -> Result<()> {
+        match fs::remove_file(directory.join(PENDING)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Error::Store),
+        }
+        fs::File::open(directory)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| Error::Store)
+    }
 }
 
 fn open_committed(secret: &[u8; 32], wrap: View<'_>) -> Result<(Secret, Secret)> {
@@ -1007,7 +1143,7 @@ mod tests {
         let [a, b] = <[_; 2]>::try_from(devices("first-add")).unwrap();
         let candidate = chain[2].core_hash().unwrap();
         assert_eq!(
-            check_enrollment(&chain[1], &chain[2], &a, &b, &candidate),
+            check_enrollment(&chain[1], &chain[2], &a, &b, Some(&candidate)),
             Err(Error::Mismatch)
         );
     }
@@ -1021,17 +1157,19 @@ mod tests {
         let [a_ordinary, _] = <[_; 2]>::try_from(devices("transfer")).unwrap();
         let candidate = chain[1].core_hash().unwrap();
         assert_eq!(
-            check_enrollment(&chain[0], &chain[1], &a, &b, &candidate),
+            check_enrollment(&chain[0], &chain[1], &a, &b, Some(&candidate)),
             Ok(())
         );
         assert_eq!(
-            check_enrollment(&chain[0], &chain[1], &a_ordinary, &b, &candidate),
+            check_enrollment(&chain[0], &chain[1], &a_ordinary, &b, Some(&candidate)),
             Err(Error::Mismatch)
         );
         assert_eq!(
-            check_enrollment(&chain[0], &chain[1], &a, &b, &[0; 32]),
+            check_enrollment(&chain[0], &chain[1], &a, &b, Some(&[0; 32])),
             Err(Error::Mismatch)
         );
+        // B lost power before A's approval arrived: the exact add still holds.
+        assert_eq!(check_enrollment(&chain[0], &chain[1], &a, &b, None), Ok(()));
     }
 
     // A child that never adds the joiner is no enrollment, even when A
@@ -1042,7 +1180,7 @@ mod tests {
         let [a, b] = <[_; 2]>::try_from(devices("first-add")).unwrap();
         let candidate = chain[1].core_hash().unwrap();
         assert_eq!(
-            check_enrollment(&chain[0], &chain[1], &a, &b, &candidate),
+            check_enrollment(&chain[0], &chain[1], &a, &b, Some(&candidate)),
             Err(Error::Mismatch)
         );
     }
