@@ -66,17 +66,16 @@ impl Backup {
         out
     }
 
+    /// Group separators are optional, at most one per group boundary.
     pub fn decode(entry: &[u8]) -> Result<Self, Error> {
-        if entry.len() != ENTRY_LEN {
-            return Err(Error::Format);
-        }
+        let index_at = |cursor: usize| entry.get(cursor).copied().and_then(symbol_index);
         let mut out = Zeroizing::new([0; PACKED_LEN]);
         let mut symbol = 0;
         let mut cursor = 0;
         for group in 1..=GROUPS {
             let mut check = group;
             for position in 1..=group_len(group) {
-                let index = symbol_index(entry[cursor]).ok_or(Error::Format)?;
+                let index = index_at(cursor).ok_or(Error::Format)?;
                 cursor += 1;
                 check += (2 * position - 1) * index;
 
@@ -90,16 +89,16 @@ impl Backup {
                 }
                 symbol += 1;
             }
-            if symbol_index(entry[cursor]) != Some(check % 32) {
+            if index_at(cursor) != Some(check % 32) {
                 return Err(Error::Check);
             }
             cursor += 1;
-            if group != GROUPS {
-                if !matches!(entry[cursor], b'-' | b' ') {
-                    return Err(Error::Format);
-                }
+            if group != GROUPS && matches!(entry.get(cursor), Some(b'-' | b' ')) {
                 cursor += 1;
             }
+        }
+        if cursor != entry.len() {
+            return Err(Error::Format);
         }
         if out[0] != VERSION {
             return Err(Error::Version);

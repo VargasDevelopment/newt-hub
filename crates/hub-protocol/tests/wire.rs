@@ -288,6 +288,27 @@ fn recovery_backup_matches_the_independent_entry_and_authenticates_the_anchor() 
         Backup::decode(&entered).unwrap().anchor_digest(),
         decoded.anchor_digest()
     );
+    // Separators are optional per boundary, but never doubled or at the ends.
+    let compact: Vec<_> = entered.iter().copied().filter(|&b| b != b' ').collect();
+    let mixed: Vec<_> = expected
+        .iter()
+        .enumerate()
+        .filter(|&(index, &byte)| byte != b'-' || index % 4 == 0)
+        .map(|(_, &byte)| byte)
+        .collect();
+    assert!(mixed.len() > compact.len() && mixed.len() < expected.len());
+    for accepted in [&compact, &mixed] {
+        assert_eq!(
+            Backup::decode(accepted).unwrap().anchor_digest(),
+            decoded.anchor_digest()
+        );
+    }
+    let doubled = [&expected[..6], b"-", &expected[6..]].concat();
+    let leading = [b"-", &expected[..]].concat();
+    let trailing = [&expected[..], b" "].concat();
+    for rejected in [&doubled, &leading, &trailing] {
+        assert_eq!(Backup::decode(rejected).err(), Some(Error::Format));
+    }
     entered[5] = if entered[5] == b'a' { b'b' } else { b'a' };
     assert_eq!(Backup::decode(&entered).err(), Some(Error::Check));
     let mut spare = expected;
