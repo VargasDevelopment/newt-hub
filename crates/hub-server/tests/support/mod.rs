@@ -1,0 +1,284 @@
+#![allow(dead_code)]
+
+use std::{
+    fs, io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use axum::body::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, StatusCode, client::conn::http1, header};
+use hyper_util::rt::TokioIo;
+use newt_hub_protocol::{
+    Encoder,
+    crypto::{NetworkEntropy, TryCryptoRng, TryRng, sha256},
+    hub::{
+        Hash, Hub, Operation,
+        client::{self, Failure, Position, Signer, Transport},
+    },
+    roster::{Checkpoint, P256, VerifiedRoster},
+};
+use newt_hub_server::{SystemEntropy, sqlite::SqliteStorage};
+use p256::ecdsa::{Signature, SigningKey, signature::hazmat::PrehashSigner};
+use tokio::{net::TcpStream, runtime::Runtime};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{
+        ClientConfig, RootCertStore,
+        crypto::ring,
+        pki_types::{CertificateDer, ServerName, pem::PemObject},
+    },
+};
+
+fn hex(text: &str) -> Vec<u8> {
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+/// A synthetic roster object from the protocol crate's generated fixtures.
+pub fn fixture(name: &str) -> Vec<u8> {
+    hex(
+        include_str!("../../../hub-protocol/tests/fixtures/roster.txt")
+            .lines()
+            .find_map(|line| line.split_once(' ').filter(|(label, _)| *label == name))
+            .unwrap()
+            .1,
+    )
+}
+
+/// The first independent wire vector of a form.
+fn vector(form: &str) -> Vec<u8> {
+    hex(
+        include_str!("../../../hub-protocol/tests/fixtures/wire.txt")
+            .lines()
+            .find_map(|line| line.split_once(' ').filter(|(name, _)| *name == form))
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .unwrap()
+            .0,
+    )
+}
+
+/// The verified checkpoint after the named successors.
+pub fn state(genesis: &[u8], successors: &[&str]) -> Checkpoint {
+    successors
+        .iter()
+        .fold(
+            VerifiedRoster::genesis(P256::HOST, &sha256(genesis), genesis).unwrap(),
+            |state, name| state.advance(&fixture(name)).unwrap(),
+        )
+        .checkpoint()
+}
+
+/// A fixture device key. Fixture scalars are small integers.
+pub struct Key(SigningKey);
+
+impl Key {
+    pub fn new(scalar: u8) -> Self {
+        let mut bytes = [0; 32];
+        bytes[31] = scalar;
+        Self(SigningKey::from_slice(&bytes).unwrap())
+    }
+}
+
+impl Signer for Key {
+    fn sign_prehash(&self, digest: &Hash) -> [u8; 64] {
+        let signature: Signature = self.0.sign_prehash(digest).unwrap();
+        signature
+            .normalize_s()
+            .to_bytes()
+            .as_slice()
+            .try_into()
+            .unwrap()
+    }
+}
+
+/// Fixed nonce bytes, so sealing is repeatable.
+struct Fixed;
+
+impl TryRng for Fixed {
+    type Error = io::Error;
+
+    fn try_next_u32(&mut self) -> Result<u32, io::Error> {
+        unreachable!("sealing draws bytes")
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, io::Error> {
+        unreachable!("sealing draws bytes")
+    }
+
+    fn try_fill_bytes(&mut self, output: &mut [u8]) -> Result<(), io::Error> {
+        output.fill(0x5a);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for Fixed {}
+
+/// A first-revision envelope around the vector locator.
+pub fn seal(writer: Checkpoint, book: [u8; 16]) -> Vec<u8> {
+    client::seal_position(
+        &mut NetworkEntropy::from_ready_source(Fixed),
+        &[2; 32],
+        &Position {
+            book,
+            revision: 1,
+            predecessor: None,
+            writer,
+            locator: &vector("Locator"),
+        },
+    )
+    .unwrap()
+}
+
+/// A CA trust descriptor naming `host`.
+pub fn ca_trust(host: &str) -> Vec<u8> {
+    let mut bytes = vec![0; 300];
+    let mut out = Encoder::new(&mut bytes);
+    out.array(2).unwrap();
+    out.uint(26).unwrap();
+    out.text(host).unwrap();
+    let len = out.finish().len();
+    bytes.truncate(len);
+    bytes
+}
+
+pub struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "newt-hub-server-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A fresh synthetic CA in `dir` with one server certificate per host.
+pub fn certificates(dir: &Path, hosts: &[&str]) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/dev-tls.sh");
+    let status = Command::new("sh")
+        .arg(script)
+        .arg(dir)
+        .args(hosts)
+        .status()
+        .unwrap();
+    assert!(status.success(), "tools/dev-tls.sh needs the openssl CLI");
+}
+
+/// Local provisioning through a second connection to the Hub's database.
+pub fn provision<T>(
+    database: &Path,
+    origin: &str,
+    run: impl FnOnce(&mut Hub<SqliteStorage, SystemEntropy>) -> T,
+) -> T {
+    let storage = SqliteStorage::open(database).unwrap();
+    run(&mut Hub::new(origin, storage, SystemEntropy).unwrap())
+}
+
+/// The device side of HTTPS: a fresh TLS connection per request that trusts
+/// only `ca` and checks the certificate names `host`. Status codes map back
+/// to the client's failure kinds; a rejected certificate fails closed.
+pub struct Https {
+    runtime: Runtime,
+    address: SocketAddr,
+    host: ServerName<'static>,
+    connector: TlsConnector,
+    pub pauses: Vec<u64>,
+    pub sent: Vec<Vec<u8>>,
+}
+
+impl Https {
+    pub fn new(address: SocketAddr, host: &str, ca: &Path) -> Self {
+        let mut roots = RootCertStore::empty();
+        for certificate in CertificateDer::pem_file_iter(ca).unwrap() {
+            roots.add(certificate.unwrap()).unwrap();
+        }
+        let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Self {
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            address,
+            host: ServerName::try_from(host.to_owned()).unwrap(),
+            connector: TlsConnector::from(Arc::new(config)),
+            pauses: Vec::new(),
+            sent: Vec::new(),
+        }
+    }
+
+    pub fn send(
+        &mut self,
+        suffix: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> io::Result<(StatusCode, Vec<u8>)> {
+        let request = Request::post(format!("/v1/{suffix}"))
+            .header(header::HOST, self.host.to_str().as_ref())
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Full::new(Bytes::from(body)))
+            .map_err(io::Error::other)?;
+        self.runtime.block_on(async {
+            let tcp = TcpStream::connect(self.address).await?;
+            let tls = self.connector.connect(self.host.clone(), tcp).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(tls))
+                .await
+                .map_err(io::Error::other)?;
+            tokio::spawn(connection);
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(io::Error::other)?;
+            let status = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(io::Error::other)?;
+            Ok((status, body.to_bytes().to_vec()))
+        })
+    }
+}
+
+impl Transport for Https {
+    fn post(&mut self, operation: Operation, body: &[u8]) -> Result<Vec<u8>, Failure> {
+        if operation != Operation::Challenge {
+            self.sent.push(body.to_vec());
+        }
+        match self.send(operation.suffix(), "application/cbor", body.to_vec()) {
+            Ok((StatusCode::OK, reply)) => Ok(reply),
+            Ok((StatusCode::FORBIDDEN, _)) => Err(Failure::Refused),
+            Ok((status, _)) if status.is_server_error() => Err(Failure::Retryable),
+            Ok(_) => Err(Failure::Invalid),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Err(Failure::Invalid),
+            Err(_) => Err(Failure::Retryable),
+        }
+    }
+
+    fn pause(&mut self, seconds: u64) {
+        self.pauses.push(seconds);
+    }
+}
