@@ -959,7 +959,8 @@ fn activation_after_a_rotation_opens_both_wraps_and_returns_the_head_keys() {
 
 // TEST-S5-01. A legal transfer of authority to B after the add changes only
 // B's role at the head. B still activates from its enrollment wrap and its
-// head wrap, which binds the new role.
+// head wrap, which binds the new role. A transfer keeps the epoch, so a head
+// wrap with another content key is refused with nothing saved.
 #[test]
 fn activation_after_authority_moves_to_the_joiner() {
     let (cast, mut roster) = Cast::new();
@@ -968,33 +969,34 @@ fn activation_after_authority_moves_to_the_joiner() {
     let a = member(A, 2, &cast.keys[0], &cast.keys[1], &"0b".repeat(32));
     let b = member(B, 1, &cast.keys[2], &cast.keys[3], B_WRAP_PUBLIC);
     let transfer_core = core(&enrolled.checkpoint(), 3, &[&a, &b], None);
-    let wrap = issue_wrap(
-        &transfer_core,
-        &B,
-        1,
-        &secret(B_WRAP_PUBLIC),
-        &secret(B_WRAP_PUBLIC),
-        (&ID_KEY, &CONTENT_KEY),
-    );
     let version = enrolled.checkpoint().version + 1;
-    let transfer = sign(
-        &transfer_core,
-        &[(A, version, [0x22; 32]), (B, version, sha256(&wrap))],
-        None,
-        &cast.keys[0],
-    );
-    let full = chain(&cast.genesis, &[&add, &transfer]);
-    let active = resume(
-        &cast.b_dir(),
-        &cast.b,
-        &cast.b_wrap,
-        &full,
-        Wraps {
+    let dir = cast.b_dir();
+    let resumed = |content_key: &[u8; 32]| {
+        let wrap = issue_wrap(
+            &transfer_core,
+            &B,
+            1,
+            &secret(B_WRAP_PUBLIC),
+            &secret(B_WRAP_PUBLIC),
+            (&ID_KEY, content_key),
+        );
+        let transfer = sign(
+            &transfer_core,
+            &[(A, version, [0x22; 32]), (B, version, sha256(&wrap))],
+            None,
+            &cast.keys[0],
+        );
+        let full = chain(&cast.genesis, &[&add, &transfer]);
+        let wraps = Wraps {
             enrollment: &enrollment,
             head: Some(&wrap),
-        },
-    )
-    .unwrap();
+        };
+        resume(&dir, &cast.b, &cast.b_wrap, &full, wraps)
+    };
+
+    assert_eq!(resumed(&[6; 32]).err(), Some(Error::Mismatch));
+    assert!(!persisted(&dir));
+    let active = resumed(&CONTENT_KEY).unwrap();
     assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
     assert_eq!(active.roster.verified().unwrap().checkpoint().version, 2);
 }

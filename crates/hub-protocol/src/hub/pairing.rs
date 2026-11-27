@@ -779,8 +779,10 @@ pub fn resume(
     let (id_key, content_key) = match current {
         Some(wrap) => {
             let (id_key, content_key) = open(wrap)?;
-            // The ID key stays stable through rotations.
-            if *id_key != *enrollment.0 {
+            // The ID key stays stable through rotations, and the content key
+            // changes only with the epoch.
+            let same_epoch = head.checkpoint().epoch == enrolled.checkpoint().epoch;
+            if *id_key != *enrollment.0 || (same_epoch && *content_key != *enrollment.1) {
                 return Err(Error::Mismatch);
             }
             (id_key, content_key)
