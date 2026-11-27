@@ -8,12 +8,13 @@ use std::path::Path;
 use newt_hub_protocol::{
     crypto::sha256,
     hub::{
-        Id, Operation, RELAY_TTL,
+        Hash, Id, Operation, RELAY_TTL,
         client::{self, Client, Outcome, Signer},
         pairing::{Endpoint, Error, Identity, Inviter, Joiner, approve, sas_digits},
     },
     roster::{
-        durable::{DurableRoster, Observation},
+        Checkpoint,
+        durable::{DurableRoster, Observation, Package},
         signed_successor,
     },
 };
@@ -200,6 +201,47 @@ fn get(net: &mut Net, client: &Client<Key>, step: usize) -> Vec<u8> {
     client::relay_message(&reply).unwrap().unwrap().to_vec()
 }
 
+/// Publish the authority's staged package with roster/commit, then adopt it.
+/// Returns the new head.
+fn publish(net: &mut Net, authority: &Client<Key>, roster: &mut DurableRoster) -> Checkpoint {
+    let package = roster.retry().unwrap().unwrap().clone();
+    let head = roster
+        .verified()
+        .unwrap()
+        .advance(&package.successor)
+        .unwrap()
+        .checkpoint();
+    let request = client::roster_commit(&package.successor, &package.wraps).unwrap();
+    assert_eq!(
+        authority.mutate(net, Operation::RosterCommit, &request),
+        Ok(Outcome::Committed(head.head))
+    );
+    assert_eq!(
+        roster.observe(&package.successor).unwrap(),
+        Observation::Adopted
+    );
+    head
+}
+
+/// What a newly listed joiner reads with its device grant: the whole chain,
+/// then its own wrap at `head`.
+fn fetch(
+    net: &mut Net,
+    collection: Hash,
+    joiner: Id,
+    scalar: u8,
+    head: &Hash,
+) -> (Vec<u8>, Vec<u8>) {
+    let device = net.device(collection, joiner, scalar);
+    let chain = device
+        .call(net, Operation::RosterRead, &client::roster_read(None))
+        .unwrap();
+    let reply = device
+        .call(net, Operation::WrapRead, &client::wrap_read(head, &joiner))
+        .unwrap();
+    (chain, client::wrap(&reply).unwrap().unwrap().to_vec())
+}
+
 #[test]
 fn digits_match_the_independent_sas_vector() {
     let sas = include_str!("fixtures/derivations.txt")
@@ -264,7 +306,7 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
         assert!(!persisted(&dir_b.0));
 
         let evidence = get(&mut net, &client_a, 11);
-        let package = approve(
+        approve(
             &mut roster,
             &cast.endpoint(),
             &evidence,
@@ -274,28 +316,11 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
             &cast.keys[0],
         )
         .unwrap();
-        let commit = client::roster_commit(&package.successor);
-        let head = roster
-            .verified()
-            .unwrap()
-            .advance(&package.successor)
-            .unwrap()
-            .checkpoint();
-        assert_eq!(
-            client_a.mutate(&mut net, Operation::RosterCommit, &commit),
-            Ok(Outcome::Committed(head.head))
-        );
-        assert_eq!(
-            roster.observe(&package.successor).unwrap(),
-            Observation::Adopted
-        );
+        let head = publish(&mut net, &client_a, &mut roster);
 
-        // The Hub now lists B, so B can hold a device grant.
-        let device_b = net.device(collection, B, 4);
-        let reply = device_b
-            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
-            .unwrap();
-        let active = b.activate(&dir_b.0, &reply, &package.wrap).unwrap();
+        // The Hub now lists B, so B can hold a device grant and read its wrap.
+        let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
+        let active = b.activate(&dir_b.0, &reply, &wrap).unwrap();
         assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
         assert_eq!(active.roster.verified().unwrap().checkpoint(), head);
     }
@@ -315,7 +340,9 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
 fn a_nonauthority_peer_relays_evidence_for_separate_authority_approval() {
     let genesis = fixture("genesis");
     let first_add = fixture("first-add");
-    let collection = sha256(&genesis);
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, vec![first_add.clone()], false);
+    let client_a = net.device(collection, A, 2);
     let (dir_a, dir_b, dir_c) = (Scratch::new(), Scratch::new(), Scratch::new());
     let mut roster_a = DurableRoster::initialize(&dir_a.0, &collection, &genesis).unwrap();
     let mut roster_b = DurableRoster::initialize(&dir_b.0, &collection, &genesis).unwrap();
@@ -410,33 +437,25 @@ fn a_nonauthority_peer_relays_evidence_for_separate_authority_approval() {
     );
     assert_eq!(roster_a.retry().unwrap(), None);
 
-    let package = approve_with(&mut roster_a, evidence, &k1).unwrap();
+    approve_with(&mut roster_a, evidence, &k1).unwrap();
     // The saved successor must be published before another child is signed.
     assert!(approve_with(&mut roster_a, evidence, &k1).is_err());
-    assert_eq!(
-        roster_a.observe(&package.successor).unwrap(),
-        Observation::Adopted
-    );
+    let head = publish(&mut net, &client_a, &mut roster_a);
     assert_eq!(
         approve_with(&mut roster_a, evidence, &k1).err(),
         Some(Error::Stale)
     );
 
     // A Hub history that differs at the compared checkpoint is refused.
+    let (reply, wrap) = fetch(&mut net, collection, C, 8, &head.head);
     let alternative = fixture("first-alternative");
     assert_eq!(
-        c.activate(&dir_c.0, &chain(&genesis, &[&alternative]), &package.wrap)
+        c.activate(&dir_c.0, &chain(&genesis, &[&alternative]), &wrap)
             .err(),
         Some(Error::Mismatch)
     );
     assert!(!persisted(&dir_c.0));
-    let active = c
-        .activate(
-            &dir_c.0,
-            &chain(&genesis, &[&first_add, &package.successor]),
-            &package.wrap,
-        )
-        .unwrap();
+    let active = c.activate(&dir_c.0, &reply, &wrap).unwrap();
     assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
     assert_eq!(
         active.roster.verified().unwrap().checkpoint(),
@@ -450,11 +469,13 @@ fn a_nonauthority_peer_relays_evidence_for_separate_authority_approval() {
 #[test]
 fn a_peer_that_pinned_another_history_cannot_enroll_the_joiner_on_this_one() {
     let genesis = fixture("genesis");
-    let collection = sha256(&genesis);
+    let first_add = fixture("first-add");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, vec![first_add.clone()], false);
+    let client_a = net.device(collection, A, 2);
     let (dir_fork, dir_real, dir_c) = (Scratch::new(), Scratch::new(), Scratch::new());
     let mut fork = DurableRoster::initialize(&dir_fork.0, &collection, &genesis).unwrap();
     let mut real = DurableRoster::initialize(&dir_real.0, &collection, &genesis).unwrap();
-    let first_add = fixture("first-add");
     assert_eq!(
         fork.observe(&fixture("first-alternative")).unwrap(),
         Observation::Adopted
@@ -528,15 +549,14 @@ fn a_peer_that_pinned_another_history_cannot_enroll_the_joiner_on_this_one() {
         &k1.sign_prehash(&sha256(add.body)),
         &mut successor,
     )
-    .unwrap();
-    assert_eq!(real.observe(successor).unwrap(), Observation::Adopted);
+    .unwrap()
+    .to_vec();
+    let wraps = vec![add.wrap.to_vec()];
+    real.stage(|_| Ok(Package { successor, wraps })).unwrap();
+    let head = publish(&mut net, &client_a, &mut real);
+    let (reply, wrap) = fetch(&mut net, collection, C, 8, &head.head);
     assert_eq!(
-        c.activate(
-            &dir_c.0,
-            &chain(&genesis, &[&first_add, successor]),
-            add.wrap
-        )
-        .err(),
+        c.activate(&dir_c.0, &reply, &wrap).err(),
         Some(Error::Mismatch)
     );
     assert!(!persisted(&dir_c.0));
@@ -551,7 +571,7 @@ fn an_unopenable_wrap_leaves_the_joiner_inactive() {
     cast.b_wrap = secret(C_WRAP);
     let (mut a, hello, mut b) = cast.readers(&roster, 1);
     let run = exchange(&mut a, &mut b, hello, 11, false, |_, message| message).unwrap();
-    let package = approve(
+    approve(
         &mut roster,
         &cast.endpoint(),
         &run.sent[10],
@@ -561,14 +581,14 @@ fn an_unopenable_wrap_leaves_the_joiner_inactive() {
         &cast.keys[0],
     )
     .unwrap();
+    let mut net = Net::new(ORIGIN);
+    let collection = net.hub.install_collection(&cast.genesis).unwrap();
+    let client_a = net.device(collection, A, 2);
+    let head = publish(&mut net, &client_a, &mut roster);
+    let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
     let dir_b = Scratch::new();
     assert_eq!(
-        b.activate(
-            &dir_b.0,
-            &chain(&cast.genesis, &[&package.successor]),
-            &package.wrap
-        )
-        .err(),
+        b.activate(&dir_b.0, &reply, &wrap).err(),
         Some(Error::Crypto)
     );
     assert!(!persisted(&dir_b.0));

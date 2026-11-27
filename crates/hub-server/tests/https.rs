@@ -73,7 +73,8 @@ fn start(dir: &Path, hub: (&str, &str)) -> Provisioned {
 }
 
 // TEST-S4-01. The same client and transport code serves two independent
-// Hubs: A adds B, writes a position B reads back, and a grant for another
+// Hubs: A adds B with B's wrap, which B reads back from SQLite, writes a
+// position B reads back, and a grant for another
 // collection sees an absent book and the same refusal as for an unknown head.
 #[test]
 fn one_client_reaches_two_independent_https_hubs() {
@@ -94,7 +95,7 @@ fn one_client_reaches_two_independent_https_hubs() {
             a.mutate(
                 &mut net,
                 Operation::RosterCommit,
-                &client::roster_commit(&fixture("first-add"))
+                &client::roster_commit(&fixture("first-add"), &[fixture("first-wrap")]).unwrap()
             ),
             Ok(Outcome::Committed(added.head)),
             "{origin}"
@@ -104,6 +105,14 @@ fn one_client_reaches_two_independent_https_hubs() {
             hub.issue_grant(served.collection, B).unwrap()
         });
         let b = client(b_grant, served.collection, 4);
+        assert_eq!(
+            b.call(
+                &mut net,
+                Operation::WrapRead,
+                &client::wrap_read(&added.head, &B)
+            ),
+            Ok(fixture("first-wrap"))
+        );
         let sealed = seal(added, [5; 16], 0x5a);
         assert_eq!(
             a.mutate(

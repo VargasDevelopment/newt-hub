@@ -84,6 +84,20 @@ pub trait Transaction {
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()>;
     fn challenge(&mut self, grant: &Id) -> Result<Option<Challenge>>;
     fn save_challenge(&mut self, grant: Id, challenge: Option<Challenge>) -> Result<()>;
+    /// The wrap that the successor with head `issuing` issued to `recipient`.
+    fn wrap(
+        &mut self,
+        collection: &Hash,
+        issuing: &Hash,
+        recipient: &Id,
+    ) -> Result<Option<Vec<u8>>>;
+    fn save_wrap(
+        &mut self,
+        collection: Hash,
+        issuing: Hash,
+        recipient: Id,
+        wrap: Vec<u8>,
+    ) -> Result<()>;
     fn relay(&mut self, collection: &Hash) -> Result<Option<Relay>>;
     fn save_relay(&mut self, collection: Hash, relay: Relay) -> Result<()>;
     fn record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>>;
@@ -101,6 +115,7 @@ pub struct MemoryStorage {
     collections: BTreeMap<Hash, Collection>,
     grants: BTreeMap<Id, Grant>,
     challenges: BTreeMap<Id, Challenge>,
+    wraps: BTreeMap<(Hash, Hash, Id), Vec<u8>>,
     relays: BTreeMap<Hash, Relay>,
     records: BTreeMap<(Hash, Id), Record>,
     receipts: BTreeMap<ReceiptKey, Receipt>,
@@ -149,6 +164,29 @@ impl Transaction for MemoryStorage {
         } else {
             self.challenges.remove(&grant);
         }
+        Ok(())
+    }
+
+    fn wrap(
+        &mut self,
+        collection: &Hash,
+        issuing: &Hash,
+        recipient: &Id,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .wraps
+            .get(&(*collection, *issuing, *recipient))
+            .cloned())
+    }
+
+    fn save_wrap(
+        &mut self,
+        collection: Hash,
+        issuing: Hash,
+        recipient: Id,
+        wrap: Vec<u8>,
+    ) -> Result<()> {
+        self.wraps.insert((collection, issuing, recipient), wrap);
         Ok(())
     }
 

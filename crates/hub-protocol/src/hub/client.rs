@@ -257,8 +257,42 @@ pub fn relay_message(reply: &[u8]) -> Result<Option<&[u8]>> {
     Ok(message)
 }
 
-pub fn roster_commit(signed: &[u8]) -> Vec<u8> {
-    [&[0x81][..], signed].concat()
+/// A roster/commit request: the signed successor and the wraps it issues,
+/// in recipient order.
+pub fn roster_commit(signed: &[u8], wraps: &[impl AsRef<[u8]>]) -> Result<Vec<u8>> {
+    commit(None, signed, wraps)
+}
+
+/// A cutover/commit request for the staged intent with this digest.
+pub fn cutover_commit(intent: &Hash, signed: &[u8], wraps: &[impl AsRef<[u8]>]) -> Result<Vec<u8>> {
+    commit(Some(intent), signed, wraps)
+}
+
+fn commit(intent: Option<&Hash>, signed: &[u8], wraps: &[impl AsRef<[u8]>]) -> Result<Vec<u8>> {
+    let size = wraps.iter().map(|wrap| wrap.as_ref().len()).sum::<usize>() + signed.len() + 48;
+    Ok(encode(size, |out| {
+        out.array(2 + usize::from(intent.is_some()))?;
+        if let Some(intent) = intent {
+            out.bytes(intent)?;
+        }
+        out.raw(signed)?;
+        out.array(wraps.len())?;
+        wraps.iter().try_for_each(|wrap| out.raw(wrap.as_ref()))
+    })?)
+}
+
+/// A wrap/read request for this device's wrap at its verified head.
+pub fn wrap_read(head: &Hash, recipient: &Id) -> Vec<u8> {
+    [&[0x82, 0x58, 0x20][..], head, &[0x50], recipient].concat()
+}
+
+/// A wrap/read reply: the committed wrap, or None when the head commits
+/// none to this device. Verify it against the head before opening it.
+pub fn wrap(reply: &[u8]) -> Result<Option<&[u8]>> {
+    if reply == [0xf6] {
+        return Ok(None);
+    }
+    Ok(Some(codec().decode(Form::Wrap, reply)?.encoded()))
 }
 
 /// A roster/read reply: genesis (null for a suffix) and signed successors.

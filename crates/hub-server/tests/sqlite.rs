@@ -196,11 +196,16 @@ fn open_refuses_foreign_or_rebound_databases_unchanged() {
         "tagged",
         "PRAGMA application_id = 7; PRAGMA user_version = 1;",
     );
-    setup(
-        "future",
-        "PRAGMA application_id = 1313363266; PRAGMA user_version = 2; CREATE TABLE hub (origin TEXT);",
-    );
-    for name in ["text", "tables", "tagged", "future"] {
+    for (name, version) in [("older", 1), ("future", 3)] {
+        setup(
+            name,
+            &format!(
+                "PRAGMA application_id = 1313363266; PRAGMA user_version = {version}; \
+                 CREATE TABLE hub (origin TEXT);"
+            ),
+        );
+    }
+    for name in ["text", "tables", "tagged", "older", "future"] {
         let before = fs::read(file(name)).unwrap();
         let refused = SqliteStorage::open(&file(name), ORIGIN).err().unwrap();
         assert!(

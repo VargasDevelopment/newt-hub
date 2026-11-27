@@ -1,6 +1,8 @@
+use std::vec::Vec;
+
 use crate::{
     Decoder,
-    wire::{Form, View},
+    wire::{Form, MAX_DEVICES, View},
 };
 
 use super::{Error, Hash, Id, MAX_RELAY_MESSAGE, Operation, RELAY_STEPS, Result, codec};
@@ -20,7 +22,9 @@ pub(super) enum Request<'a> {
         message: Option<&'a [u8]>,
     },
     RosterRead(Option<Hash>),
-    RosterCommit(&'a [u8]),
+    /// A signed successor and the wraps it issues.
+    RosterCommit(&'a [u8], Vec<&'a [u8]>),
+    WrapRead(Hash, Id),
     RosterList,
     RecordRead(Id),
     RecordCas(Option<u32>, View<'a>),
@@ -53,7 +57,7 @@ impl<'a> Request<'a> {
         use Operation::*;
         let count = match operation {
             RosterList => 0,
-            RecordCas | MutationStatus => 2,
+            RosterCommit | WrapRead | RecordCas | MutationStatus => 2,
             Relay => 3,
             Challenge => return Err(Error::Invalid),
             _ => 1,
@@ -71,8 +75,15 @@ impl<'a> Request<'a> {
             },
             RosterRead => Self::RosterRead(optional(input, |input| Ok(*input.fixed()?))?),
             RosterCommit => {
-                Self::RosterCommit(codec().take(Form::SignedSuccessor, input)?.encoded())
+                let successor = codec().take(Form::SignedSuccessor, input)?.encoded();
+                // At most one wrap per signed-body commitment.
+                let count = input.array(MAX_DEVICES + 1)?;
+                let wraps = (0..count)
+                    .map(|_| Ok(codec().take(Form::Wrap, input)?.encoded()))
+                    .collect::<Result<_>>()?;
+                Self::RosterCommit(successor, wraps)
             }
+            WrapRead => Self::WrapRead(*input.fixed()?, *input.fixed()?),
             RecordRead => Self::RecordRead(*input.fixed()?),
             RecordCas => Self::RecordCas(
                 optional(input, |input| match u32::try_from(input.uint()?) {

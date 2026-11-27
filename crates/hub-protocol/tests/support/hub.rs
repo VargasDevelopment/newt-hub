@@ -16,7 +16,7 @@ use newt_hub_protocol::{
     crypto::{NetworkEntropy, TryCryptoRng, TryRng, sha256},
     hub::{
         self, Entropy, Error, Hash, Hub, Id, Operation,
-        client::{Client, Failure, Signer, Transport},
+        client::{self, Client, Failure, Signer, Transport},
         storage::{Collection, MemoryStorage, Storage, Transaction},
     },
     roster::{Checkpoint, P256, VerifiedRoster},
@@ -79,7 +79,7 @@ pub fn pin(origin: &str) -> Vec<u8> {
 pub fn cbor(
     write: impl FnOnce(&mut Encoder<'_>) -> Result<(), newt_hub_protocol::Error>,
 ) -> Vec<u8> {
-    let mut bytes = vec![0; 4096];
+    let mut bytes = vec![0; 64 * 1024];
     let mut out = Encoder::new(&mut bytes);
     write(&mut out).unwrap();
     let len = out.finish().len();
@@ -291,6 +291,16 @@ impl Drop for Scratch {
 
 pub fn named(names: &[&str]) -> Vec<Vec<u8>> {
     names.iter().map(|name| fixture(name)).collect()
+}
+
+/// A roster/commit request for a named successor with the wraps it issues.
+pub fn commit_request(name: &str) -> Vec<u8> {
+    let wraps: &[&str] = match name {
+        "first-add" => &["first-wrap"],
+        "transfer" => &["transfer-wrap-a", "transfer-wrap-z"],
+        _ => &[],
+    };
+    client::roster_commit(&fixture(name), &named(wraps)).unwrap()
 }
 
 /// The verified checkpoint after the named successors.

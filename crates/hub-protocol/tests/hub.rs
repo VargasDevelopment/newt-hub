@@ -14,7 +14,7 @@ use newt_hub_protocol::{
     },
     roster::{
         Checkpoint, P256, VerifiedRoster,
-        durable::{DurableRoster, Observation},
+        durable::{DurableRoster, Observation, Package},
     },
     wire::Form,
 };
@@ -93,23 +93,33 @@ fn two_devices_exchange_one_reading_position_through_the_hub() {
     // A created the collection, so it holds the ID and content keys from setup.
     let mut roster_a = DurableRoster::initialize(&dir_a.0, &collection, &genesis).unwrap();
     let a = net.device(collection, A, 2);
-    roster_a.stage(|_| Ok(fixture("first-add"))).unwrap();
-    let add = roster_a.retry().unwrap().unwrap().to_vec();
+    roster_a
+        .stage(|_| {
+            Ok(Package {
+                successor: fixture("first-add"),
+                wraps: named(&["first-wrap"]),
+            })
+        })
+        .unwrap();
+    let add = roster_a.retry().unwrap().unwrap().clone();
     let head = roster_a
         .verified()
         .unwrap()
-        .advance(&add)
+        .advance(&add.successor)
         .unwrap()
         .checkpoint();
     assert_eq!(
         a.mutate(
             &mut net,
             Operation::RosterCommit,
-            &client::roster_commit(&add)
+            &client::roster_commit(&add.successor, &add.wraps).unwrap()
         ),
         Ok(Outcome::Committed(head.head))
     );
-    assert_eq!(roster_a.observe(&add).unwrap(), Observation::Adopted);
+    assert_eq!(
+        roster_a.observe(&add.successor).unwrap(),
+        Observation::Adopted
+    );
 
     // B pinned the genesis while pairing and adopts only verified successors.
     let b = net.device(collection, B, 4);
@@ -392,7 +402,7 @@ fn roster_read_returns_the_full_chain_or_the_suffix_after_a_known_head() {
         b.mutate(
             &mut net,
             Operation::RosterCommit,
-            &client::roster_commit(&limit[64])
+            &client::roster_commit(&limit[64], &Vec::<Vec<u8>>::new()).unwrap()
         ),
         Err(client::Error::Refused)
     );
@@ -707,13 +717,8 @@ fn roster_retries_reconcile_after_receipts_expire_and_a_transfer() {
     let mut net = Net::new(ORIGIN);
     let collection = net.preload(&genesis, Vec::new(), false);
     let a = net.device(collection, A, 2);
-    let commit = |net: &mut Net, name| {
-        a.mutate(
-            net,
-            Operation::RosterCommit,
-            &client::roster_commit(&fixture(name)),
-        )
-    };
+    let commit =
+        |net: &mut Net, name| a.mutate(net, Operation::RosterCommit, &commit_request(name));
     let added = state(&genesis, &["first-add"]).head;
     let transferred = state(&genesis, &["first-add", "transfer"]).head;
     assert_eq!(commit(&mut net, "first-add"), Ok(Outcome::Committed(added)));
@@ -742,11 +747,7 @@ fn roster_replays_by_others_or_from_older_epochs_are_refused() {
     let collection = net.preload(&genesis, named(&["first-add"]), false);
     let b = net.device(collection, B, 4);
     let replay = |net: &mut Net, client: &Client<Key>, name| {
-        client.mutate(
-            net,
-            Operation::RosterCommit,
-            &client::roster_commit(&fixture(name)),
-        )
+        client.mutate(net, Operation::RosterCommit, &commit_request(name))
     };
     assert_eq!(
         replay(&mut net, &b, "first-add"),
@@ -908,7 +909,7 @@ fn cas_accepts_a_same_epoch_ancestor_and_refuses_unauthorized_writers() {
         b.mutate(
             &mut net,
             Operation::RosterCommit,
-            &client::roster_commit(&fixture("epoch-y-join"))
+            &commit_request("epoch-y-join")
         ),
         Err(client::Error::Refused),
         "nonauthority"
@@ -1027,4 +1028,198 @@ fn cas_refuses_removed_grants_older_epochs_and_fenced_collections() {
         ),
         Err(client::Error::Refused)
     );
+}
+
+fn request(name: &str) -> Vec<u8> {
+    hex(include_str!("fixtures/requests.txt")
+        .lines()
+        .find_map(|line| line.split_once(' ').filter(|(label, _)| *label == name))
+        .unwrap()
+        .1)
+}
+
+fn flip_last(mut bytes: Vec<u8>) -> Vec<u8> {
+    *bytes.last_mut().unwrap() ^= 1;
+    bytes
+}
+
+// TEST-S1-01. The commit and wrap/read request shapes match the independent
+// encoder, and the largest cutover commit fits one POST with its wrapper.
+// Over-long or old-shape roster/commit requests are malformed.
+#[test]
+fn commit_and_wrap_read_requests_match_the_independent_vectors() {
+    let wrap = fixture("first-wrap");
+    assert_eq!(
+        client::roster_commit(&fixture("first-add"), &[&wrap]).unwrap(),
+        request("roster-commit")
+    );
+    let added = state(&fixture("genesis"), &["first-add"]);
+    assert_eq!(client::wrap_read(&added.head, &B), request("wrap-read"));
+
+    // [intent digest, maximal successor, nine wraps at two-byte counters]
+    let cutover = request("cutover-commit");
+    let maximal = hex(include_str!("fixtures/roster-maximal.txt")
+        .lines()
+        .last()
+        .unwrap());
+    let rest = cutover
+        .strip_prefix(&[0x83, 0x58, 0x20][..])
+        .and_then(|rest| rest.strip_prefix(&sha256(&vector("CutoverIntent", 0))[..]))
+        .and_then(|rest| rest.strip_prefix(maximal.as_slice()))
+        .and_then(|rest| rest.strip_prefix(&[0x89][..]))
+        .unwrap();
+    let wraps: Vec<_> = rest.chunks(251).collect();
+    assert_eq!(wraps.len(), 9);
+    assert_eq!(wraps[0], request("wide-wrap"));
+    for wrap in &wraps {
+        codec().decode(Form::Wrap, wrap).unwrap();
+    }
+    let intent = sha256(&vector("CutoverIntent", 0));
+    assert_eq!(
+        client::cutover_commit(&intent, &maximal, &wraps).unwrap(),
+        cutover
+    );
+    let body = cbor(|out| {
+        out.array(4)?;
+        out.bytes(&[0; 16])?;
+        out.bytes(&[0; 32])?;
+        out.raw(&cutover)?;
+        out.bytes(&[0; 64])
+    });
+    assert_eq!(
+        (maximal.len(), cutover.len(), body.len()),
+        (20_922, 23_217, 23_335)
+    );
+    assert!(body.len() <= MAX_BODY);
+
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&fixture("genesis"), Vec::new(), false);
+    let a = net.device(collection, A, 2);
+    for name in ["ten-wraps", "bare-successor"] {
+        assert_eq!(
+            a.mutate(&mut net, Operation::RosterCommit, &request(name)),
+            Err(client::Error::Invalid),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        a.mutate(&mut net, Operation::RosterCommit, &request("roster-commit")),
+        Ok(Outcome::Committed(added.head))
+    );
+}
+
+// TEST-S5-01. A roster commit carries exactly the wraps its successor issues,
+// in recipient order. The Hub stores them only with their head: a refused
+// commit stores nothing, even though its transaction still commits.
+#[test]
+fn a_commit_stores_exactly_the_issued_wraps_with_its_head() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, Vec::new(), false);
+    let a = net.device(collection, A, 2);
+    let add = fixture("first-add");
+    let wrap = fixture("first-wrap");
+    let added = state(&genesis, &["first-add"]).head;
+    let stored = |net: &Net, head: Hash, recipient: Id| {
+        net.store(|tx| tx.wrap(&collection, &head, &recipient))
+    };
+    let commit = |net: &mut Net, client: &Client<Key>, signed: &[u8], wraps: &[Vec<u8>]| {
+        let request = client::roster_commit(signed, wraps).unwrap();
+        client.mutate(net, Operation::RosterCommit, &request)
+    };
+    for wraps in [
+        vec![],
+        vec![wrap.clone(), wrap.clone()],
+        vec![flip_last(wrap.clone())],
+        // A's wrap, then B's: no commitment for A, so out of order too.
+        vec![fixture("transfer-wrap-a"), wrap.clone()],
+        vec![fixture("transfer-wrap-z")],
+    ] {
+        assert_eq!(
+            commit(&mut net, &a, &add, &wraps),
+            Err(client::Error::Refused)
+        );
+    }
+    assert_eq!(stored(&net, added, B), None);
+    assert_eq!(
+        commit(&mut net, &a, &add, std::slice::from_ref(&wrap)),
+        Ok(Outcome::Committed(added))
+    );
+    assert_eq!(stored(&net, added, B), Some(wrap.clone()));
+
+    // B is no authority: its replay of the transfer A signed, with the right
+    // wraps, is refused and leaves no wrap behind.
+    let b = net.device(collection, B, 4);
+    let transfer = state(&genesis, &["first-add", "transfer"]).head;
+    let transfer_wraps = named(&["transfer-wrap-a", "transfer-wrap-z"]);
+    assert_eq!(
+        commit(&mut net, &b, &fixture("transfer"), &transfer_wraps),
+        Err(client::Error::Refused)
+    );
+    assert_eq!(stored(&net, transfer, A), None);
+    assert_eq!(stored(&net, transfer, B), None);
+    assert_eq!(
+        commit(&mut net, &a, &fixture("transfer"), &transfer_wraps),
+        Ok(Outcome::Committed(transfer))
+    );
+    assert_eq!(stored(&net, transfer, A), Some(transfer_wraps[0].clone()));
+}
+
+// TEST-S5-01. A retry must resend the same wraps: once the receipt is gone,
+// a stored successor with changed or missing wraps is refused, not reported
+// as committed, and the stored wrap is unchanged.
+#[test]
+fn a_retried_commit_with_other_wraps_is_refused() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, Vec::new(), false);
+    let a = net.device(collection, A, 2);
+    let add = fixture("first-add");
+    let wrap = fixture("first-wrap");
+    let added = state(&genesis, &["first-add"]).head;
+    let commit = |net: &mut Net, wraps: &[Vec<u8>]| {
+        let request = client::roster_commit(&add, wraps).unwrap();
+        a.mutate(net, Operation::RosterCommit, &request)
+    };
+    assert_eq!(
+        commit(&mut net, std::slice::from_ref(&wrap)),
+        Ok(Outcome::Committed(added))
+    );
+    net.now += 24 * 60 * 60;
+    for wraps in [vec![flip_last(wrap.clone())], vec![]] {
+        assert_eq!(commit(&mut net, &wraps), Err(client::Error::Refused));
+    }
+    assert_eq!(
+        net.store(|tx| tx.wrap(&collection, &added, &B)),
+        Some(wrap.clone())
+    );
+    assert_eq!(
+        commit(&mut net, std::slice::from_ref(&wrap)),
+        Ok(Outcome::Committed(added))
+    );
+}
+
+// TEST-S5-01. A device reads only its own wrap, at the current head. A
+// carried wrap comes from the head that issued it, and a device without a
+// commitment gets null.
+#[test]
+fn wrap_read_serves_only_the_devices_own_wrap_at_the_current_head() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, named(&["first-add", "carry-provision"]), false);
+    let added = state(&genesis, &["first-add"]).head;
+    let head = state(&genesis, &["first-add", "carry-provision"]).head;
+    net.store(|tx| tx.save_wrap(collection, added, B, fixture("first-wrap")));
+    let (a, b) = (net.device(collection, A, 2), net.device(collection, B, 4));
+    let read = |net: &mut Net, client: &Client<Key>, head: &Hash, recipient: &Id| {
+        client.call(
+            net,
+            Operation::WrapRead,
+            &client::wrap_read(head, recipient),
+        )
+    };
+    assert_eq!(read(&mut net, &b, &head, &B), Ok(fixture("first-wrap")));
+    assert_eq!(read(&mut net, &a, &head, &A), Ok(vec![0xf6]));
+    assert_eq!(read(&mut net, &a, &head, &B), Err(client::Error::Refused));
+    assert_eq!(read(&mut net, &b, &added, &B), Err(client::Error::Refused));
 }

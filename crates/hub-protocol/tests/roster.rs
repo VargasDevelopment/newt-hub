@@ -406,7 +406,7 @@ fn a_wrap_for_a_sibling_member_with_other_keys_is_rejected() {
     assert_eq!(other.verify_wrap(&y, &[8; 16], &wrap), Err(Error::Wrap));
 }
 
-use newt_hub_protocol::roster::durable::{DurableRoster, Observation, StoreError};
+use newt_hub_protocol::roster::durable::{DurableRoster, Observation, Package, StoreError};
 use std::{
     fs,
     path::PathBuf,
@@ -474,24 +474,39 @@ fn a_lost_reply_retries_only_the_exact_durable_successor_after_reboot() {
     let genesis = fixture("genesis");
     let collection = sha256(&genesis);
     let first = fixture("first-add");
+    let package = Package {
+        successor: first.clone(),
+        wraps: vec![fixture("first-wrap")],
+    };
     let mut roster = DurableRoster::initialize(&dir.0, &collection, &genesis).unwrap();
     assert!(DurableRoster::open(&dir.0, &collection).is_err());
+    // The successor is staged only with exactly the wraps it issues.
+    for wraps in [vec![], vec![fixture("first-wrap"); 2]] {
+        assert!(matches!(
+            roster.stage(|_| Ok(Package {
+                successor: first.clone(),
+                wraps,
+            })),
+            Err(StoreError::Protocol(Error::Wrap))
+        ));
+    }
+    assert_eq!(roster.retry().unwrap(), None);
     roster
         .stage(|checkpoint| {
             assert_eq!(checkpoint.head, collection);
-            Ok(first.clone())
+            Ok(package.clone())
         })
         .unwrap();
     assert_eq!(roster.verified().unwrap().checkpoint().version, 0);
     drop(roster);
 
     let mut roster = DurableRoster::open(&dir.0, &collection).unwrap();
-    assert_eq!(roster.retry().unwrap(), Some(first.as_slice()));
+    assert_eq!(roster.retry().unwrap(), Some(&package));
     assert!(matches!(
         roster.stage(|_| panic!("signed a competing child while pending")),
         Err(StoreError::Uncertain)
     ));
-    assert_eq!(roster.retry().unwrap(), Some(first.as_slice()));
+    assert_eq!(roster.retry().unwrap(), Some(&package));
     assert_eq!(roster.observe(&first).unwrap(), Observation::Adopted);
     assert_eq!(roster.retry().unwrap(), None);
     drop(roster);

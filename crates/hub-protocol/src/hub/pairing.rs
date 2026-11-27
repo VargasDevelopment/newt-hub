@@ -23,8 +23,8 @@ use crate::{
         verify_hmac_sha256,
     },
     roster::{
-        Checkpoint, P256, VerifiedRoster,
-        durable::{DurableRoster, Observation, StoreError},
+        Add, Checkpoint, P256, VerifiedRoster,
+        durable::{DurableRoster, Observation, Package, StoreError},
         signed_successor,
     },
     verify::p256_prehash,
@@ -713,16 +713,11 @@ fn joiner_start(attempt: &Attempt, start: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// What the authority publishes for one approved enrollment.
-pub struct Package {
-    pub successor: Vec<u8>,
-    pub wrap: Vec<u8>,
-}
-
 /// The authority's separate approval of relayed evidence (step 11). It
 /// checks its own endpoint and current checkpoint, the enrolled peer's
 /// signature and both readers' possession proofs, then signs exactly the
-/// proposed core and saves the successor before anything is published.
+/// proposed core and stages it with the joiner's wrap. Publish the staged
+/// package from `roster.retry()` with roster/commit.
 /// The confirmation MACs need the pairing secret, so only the two readers
 /// can check them.
 #[allow(clippy::too_many_arguments)]
@@ -734,7 +729,7 @@ pub fn approve<S: Signer>(
     id_key: &[u8; 32],
     content_key: &[u8; 32],
     signing: &S,
-) -> Result<Package> {
+) -> Result<()> {
     let (approval, signature) = read_evidence(evidence)?;
     let attestation = approval.field(0)?.view(Form::EnrollmentAttestation);
     let transcript = attestation.field(0)?.view(Form::Transcript);
@@ -780,7 +775,7 @@ pub fn approve<S: Signer>(
     if sha256(core.encoded()) != fixed::<32>(approval.field(1)?)? {
         return Err(Error::Mismatch);
     }
-    let body = add.body;
+    let Add { body, wrap } = add;
     roster.stage(|_| {
         let signature = signing.sign_prehash(&sha256(body));
         let mut out = vec![0; body.len() + 80];
@@ -788,12 +783,12 @@ pub fn approve<S: Signer>(
             .map_err(|error| StoreError::Protocol(error.into()))?
             .len();
         out.truncate(len);
-        Ok(out)
+        Ok(Package {
+            successor: out,
+            wraps: vec![wrap.into()],
+        })
     })?;
-    Ok(Package {
-        successor: roster.retry()?.ok_or(Error::Store)?.into(),
-        wrap: add.wrap.into(),
-    })
+    Ok(())
 }
 
 fn open_committed(secret: &[u8; 32], wrap: View<'_>) -> Result<(Secret, Secret)> {

@@ -243,8 +243,20 @@ def run():
                            [commitment, commit(recovery[0], 2)], 1)
     carry_changed = step(successor, 4, 2, 0, [a, z], recovery,
                          [[*commitment[:2], b(51)], commit(recovery[0], 2)], 1)
+    def issue(core, member):
+        """A wrap whose header binds `core` and the recipient. Its sealed
+        bytes are reused, so it serves transport and header checks only."""
+        role = member[1] if len(member) == 5 else 3
+        return [7, [5, digest(core), core[6], core[7], collection, 1, member[0], role, member[-1]],
+                enc, sealed]
+
+    # The transfer carries real wraps for both role-changed members, so a
+    # Hub can verify and store them on commit.
+    rotation_core = [2, 1, 1, collection, digest(body), 3, 2, 0, [aa, zz], None]
+    rotation_wraps = [issue(rotation_core, member) for member in (aa, zz)]
     rotation = step(successor, 3, 2, 0, [aa, zz], None,
-                    [commit(a[0], 2), commit(z[0], 2)], 1)
+                    [[m[0], 2, digest(w)] for m, w in zip((aa, zz), rotation_wraps)], 1)
+    assert rotation[1][1] == rotation_core
     provision = step(rotation, 4, 3, 0, [aa, zz], recovery,
                      [*rotation[1][2], commit(recovery[0], 3)], 3)
     replace = step(provision, 5, 4, 1, [aa, zz], r2,
@@ -316,7 +328,8 @@ def run():
     roster = [
         ("genesis", genesis), ("first-add", successor), ("first-alternative", alternative), ("first-wrap", wrap),
         ("carry-provision", carry_provision), ("carry-changed", carry_changed),
-        ("transfer", rotation), ("provision", provision), ("replace", replace),
+        ("transfer", rotation), ("transfer-wrap-a", rotation_wraps[0]),
+        ("transfer-wrap-z", rotation_wraps[1]), ("provision", provision), ("replace", replace),
         ("remove", remove), ("recover", recover), ("off", off),
         ("wrong-parent", changed(successor, 1, (4,), b(50))),
         ("wrong-epoch", changed(successor, 1, (7,), 1)),
@@ -403,6 +416,24 @@ def run():
                             [commit(m[0], version) for m in [*devices, rec]], [24, rows]))
     (dest / "roster-maximal.txt").write_text("".join(
         f"{encode(value).hex()}\n" for value in chain
+    ))
+
+    # Commit requests: an add with its joiner's wrap, and the largest cutover
+    # commit, the maximal successor with nine wraps at two-byte counters.
+    # The last two are malformed roster/commit requests.
+    def wide_wrap(i):
+        return [7, [5, b(i), 64, 64, collection, 1, b(i, 16), 2, b(100 + i)], enc, sealed]
+
+    wide = [wide_wrap(i) for i in range(1, 10)]
+    (dest / "requests.txt").write_text("".join(
+        f"{name} {encode(value).hex()}\n" for name, value in [
+            ("roster-commit", [successor, [wrap]]),
+            ("cutover-commit", [digest(intent), chain[-1], wide]),
+            ("wide-wrap", wide[0]),
+            ("wrap-read", [digest(body), z[0]]),
+            ("ten-wraps", [successor, [*wide, wide_wrap(10)]]),
+            ("bare-successor", [successor]),
+        ]
     ))
     (dest / "signatures.txt").write_text("".join(
         f"{form} {encode(item).hex()} {point(key).hex()} {signature(item, key).hex()}\n"
