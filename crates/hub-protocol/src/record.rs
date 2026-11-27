@@ -101,12 +101,14 @@ impl Walk {
     }
 }
 
-/// A verified live record in the current epoch.
+/// A verified live record in the current epoch, or the signed drop that
+/// stands for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Live {
     pub revision: u32,
     pub digest: Hash,
     pub predecessor: Option<Hash>,
+    pub dropped: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,11 +124,13 @@ pub enum Verdict {
     Successor,
     /// The observed record carried into a later epoch. It needs no new choice.
     Migrated,
-    /// The observed record was dropped by a signed rotation.
+    /// A signed drop continues this reader's history, or is the first it
+    /// sees of the book: show the loss.
     Dropped,
     /// A higher revision without continuity. Offer only with explicit review.
     Gap,
-    /// Stop: the same revision with another digest.
+    /// Stop: the same revision with another digest, or a next revision over
+    /// another base.
     Conflict,
     /// Stop: a lower revision.
     Regression,
@@ -150,10 +154,20 @@ impl Verdict {
 /// revision and digest only; the caller has already verified the record in
 /// the current epoch.
 pub fn judge(walk: Option<&Walk>, live: Option<&Live>) -> Verdict {
+    match continuity(walk, live) {
+        Verdict::New | Verdict::Successor | Verdict::Migrated
+            if live.is_some_and(|live| live.dropped) =>
+        {
+            Verdict::Dropped
+        }
+        verdict => verdict,
+    }
+}
+
+fn continuity(walk: Option<&Walk>, live: Option<&Live>) -> Verdict {
     let (walk, live) = match (walk, live) {
         (None, None) => return Verdict::Nothing,
         (None, Some(_)) => return Verdict::New,
-        (Some(walk), None) if walk.dropped => return Verdict::Dropped,
         (Some(_), None) => return Verdict::Absent,
         (Some(walk), Some(live)) => (walk, live),
     };
@@ -168,12 +182,12 @@ pub fn judge(walk: Option<&Walk>, live: Option<&Live>) -> Verdict {
         Verdict::Conflict
     } else if live.revision < walk.revision {
         Verdict::Regression
-    } else if walk.revision.checked_add(1) == Some(live.revision)
-        && live.predecessor == Some(walk.digest)
-    {
+    } else if walk.revision.checked_add(1) != Some(live.revision) {
+        Verdict::Gap
+    } else if live.predecessor == Some(walk.digest) {
         Verdict::Successor
     } else {
-        Verdict::Gap
+        Verdict::Conflict
     }
 }
 
@@ -219,8 +233,9 @@ pub struct Evidence<'a> {
     pub base: Option<&'a Walk>,
     /// Whether any later rotation manifest lists the book.
     pub listed: bool,
-    /// Whether this reader holds a verified observation of the book.
-    pub observed: bool,
+    /// This reader's durable observation, carried along its signed
+    /// migration edges; None if it has observed nothing.
+    pub observed: Option<&'a Walk>,
 }
 
 /// SPEC-REPLAY-3 rules 1 to 4. A Hub reply alone never reaches here: the
@@ -231,6 +246,16 @@ pub fn settle(upload: &Upload, evidence: &Evidence<'_>) -> Settle {
         return Settle::Confirmed;
     }
     if evidence.epoch < upload.epoch {
+        return Settle::Unconfirmed;
+    }
+    // A record that stops automatic action against the observation, or
+    // its absence, authorizes no write.
+    if let Some(seen) = evidence.observed
+        && matches!(
+            judge(Some(seen), live),
+            Verdict::Conflict | Verdict::Regression | Verdict::Absent
+        )
+    {
         return Settle::Unconfirmed;
     }
     if evidence.epoch == upload.epoch {
@@ -254,7 +279,8 @@ pub fn settle(upload: &Upload, evidence: &Evidence<'_>) -> Settle {
             }
         }
         (Some(_), None) => Settle::Unconfirmed,
-        (None, None) if !evidence.listed && !evidence.observed => Settle::Reseal {
+        // An observation with no live record already stopped above.
+        (None, None) if !evidence.listed => Settle::Reseal {
             revision: 1,
             predecessor: None,
         },
@@ -273,11 +299,13 @@ mod tests {
             revision,
             digest,
             predecessor,
+            dropped: false,
         }
     }
 
     // TEST-S6-01. Repeat, successor, regression, equal revision with another
-    // digest, absence and a gap, each against the same observation.
+    // digest, a next revision over another base, absence and a gap, each
+    // against the same observation.
     #[test]
     fn a_record_is_judged_by_revision_and_digest_continuity() {
         let at = Walk::from(3, D[0]);
@@ -287,8 +315,9 @@ mod tests {
         assert_eq!(judged(Some(live(3, D[1], Some(D[2])))), Verdict::Conflict);
         assert_eq!(judged(Some(live(2, D[1], None))), Verdict::Regression);
         assert_eq!(judged(None), Verdict::Absent);
-        // A next revision over another base, and a skipped revision.
-        assert_eq!(judged(Some(live(4, D[1], Some(D[2])))), Verdict::Gap);
+        // A next revision over another base is conflicting ancestry; only a
+        // skipped revision is a gap.
+        assert_eq!(judged(Some(live(4, D[1], Some(D[2])))), Verdict::Conflict);
         assert_eq!(judged(Some(live(5, D[1], Some(D[0])))), Verdict::Gap);
         assert_eq!(judge(None, Some(&live(5, D[1], None))), Verdict::New);
         assert_eq!(judge(None, None), Verdict::Nothing);
@@ -317,11 +346,18 @@ mod tests {
             judged(&migrated, Some(live(4, D[1], Some(D[0])))),
             Verdict::Regression
         );
+        // The signed drop of the observed record, and a re-upload over it.
         let dropped = Walk {
             dropped: true,
             ..migrated
         };
-        assert_eq!(judged(&dropped, None), Verdict::Dropped);
+        let drop = Live {
+            dropped: true,
+            ..live(5, D[2], Some(D[1]))
+        };
+        assert_eq!(judged(&dropped, Some(drop)), Verdict::Dropped);
+        assert_eq!(judge(None, Some(&drop)), Verdict::Dropped);
+        assert_eq!(judged(&dropped, None), Verdict::Absent);
         assert_eq!(
             judged(&dropped, Some(live(6, D[3], Some(D[2])))),
             Verdict::Successor
@@ -350,7 +386,7 @@ mod tests {
             saved,
             base: None,
             listed: false,
-            observed: false,
+            observed: None,
         }
     }
 
@@ -384,6 +420,35 @@ mod tests {
         let first = upload(1, D[1], None);
         assert_eq!(
             settle(&first, &evidence(1, None, &Walk::from(1, D[1]))),
+            Settle::RetryExact
+        );
+    }
+
+    // SPEC-REPLAY-1 before SPEC-REPLAY-3: settle decides against the durable
+    // observation, so a Hub that rolls back what this reader saw gets no
+    // write, even the exact bytes.
+    #[test]
+    fn a_rollback_of_the_observation_authorizes_no_write() {
+        let first = upload(1, D[1], None);
+        let creation = Walk::from(1, D[2]);
+        let saved = Walk::from(1, D[1]);
+        let check = |live: Option<&Live>| {
+            settle(
+                &first,
+                &Evidence {
+                    observed: Some(&creation),
+                    ..evidence(1, live, &saved)
+                },
+            )
+        };
+        assert_eq!(check(None), Settle::Unconfirmed);
+        assert_eq!(check(Some(&live(1, D[3], None))), Settle::Unconfirmed);
+        assert_eq!(check(Some(&live(1, D[2], None))), Settle::Choice);
+        // The exact envelope live still confirms.
+        assert_eq!(check(Some(&live(1, D[1], None))), Settle::Confirmed);
+        // Negative control: with nothing observed, absence retries.
+        assert_eq!(
+            settle(&first, &evidence(1, None, &saved)),
             Settle::RetryExact
         );
     }
@@ -443,7 +508,7 @@ mod tests {
     fn a_first_revision_reseals_only_on_verified_absence() {
         let first = upload(1, D[1], None);
         let unwalked = Walk::from(1, D[1]);
-        let check = |live: Option<&Live>, listed, observed| {
+        let check = |live: Option<&Live>, listed, observed: Option<&Walk>| {
             settle(
                 &first,
                 &Evidence {
@@ -454,16 +519,18 @@ mod tests {
             )
         };
         assert_eq!(
-            check(None, false, false),
+            check(None, false, None),
             Settle::Reseal {
                 revision: 1,
                 predecessor: None,
             }
         );
         let creation = live(1, D[2], None);
-        assert_eq!(check(Some(&creation), false, false), Settle::Choice);
-        assert_eq!(check(None, true, false), Settle::Choice);
-        assert_eq!(check(None, false, true), Settle::Choice);
+        assert_eq!(check(Some(&creation), false, None), Settle::Choice);
+        assert_eq!(check(None, true, None), Settle::Choice);
+        // An observed creation that is now absent is a rollback, not absence.
+        let seen = Walk::from(1, D[2]);
+        assert_eq!(check(None, false, Some(&seen)), Settle::Unconfirmed);
         let accepted = Walk {
             revision: 2,
             digest: D[3],

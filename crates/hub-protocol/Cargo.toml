@@ -13,6 +13,8 @@ client-crypto = [
     "dep:aes", "dep:aes-gcm", "dep:polyval",
 ]
 host-verify = ["dep:p256"]
+# Host-test failure injection only; no shipped build enables it.
+test-faults = ["host-verify"]
 
 [dependencies]
 aes-gcm-siv = { version = "=0.12.1", optional = true, default-features = false, features = ["aes", "zeroize"] }

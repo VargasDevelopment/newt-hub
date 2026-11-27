@@ -187,6 +187,7 @@ impl DurableRoster {
 
     /// One book's saved sync journal, read up to `limit` bytes.
     pub(crate) fn journal(&self, book: &[u8; 16], limit: usize) -> Result<Option<Vec<u8>>> {
+        self.active()?;
         let file = match File::open(self.directory.join(journal_name(book))) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -200,11 +201,17 @@ impl DurableRoster {
         Ok(Some(bytes))
     }
 
-    /// Replace one book's sync journal under this handle's lock.
-    pub(crate) fn save_journal(&self, book: &[u8; 16], bytes: &[u8]) -> Result<()> {
+    /// Replace one book's sync journal under this handle's lock. As with
+    /// the snapshot, a failure after the rename leaves the installed bytes
+    /// unknown, so the handle stays disabled until a reopen syncs the
+    /// directory: nothing is sent from an unconfirmed journal.
+    pub(crate) fn save_journal(&mut self, book: &[u8; 16], bytes: &[u8]) -> Result<()> {
         self.active()?;
+        self.uncertain = true;
         let name = journal_name(book);
-        replace(&self.directory, &name, &(name.clone() + ".next"), bytes)
+        replace(&self.directory, &name, &(name.clone() + ".next"), bytes)?;
+        self.uncertain = false;
+        Ok(())
     }
 
     pub fn status(&self, head: &Hash) -> Result<Observation> {
@@ -282,7 +289,7 @@ pub(crate) fn replace(directory: &Path, name: &str, next: &str, bytes: &[u8]) ->
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(next, &path)?;
-    File::open(directory)?.sync_all()?;
+    sync_directory(directory)?;
     let mut installed = Vec::new();
     File::open(path)?
         .take((bytes.len() + 1) as u64)
@@ -291,6 +298,31 @@ pub(crate) fn replace(directory: &Path, name: &str, next: &str, bytes: &[u8]) ->
         return Err(StoreError::Corrupt);
     }
     Ok(())
+}
+
+fn sync_directory(directory: &Path) -> Result<()> {
+    #[cfg(feature = "test-faults")]
+    if faults::DIRECTORY_SYNC.replace(false) {
+        return Err(io::Error::other("injected directory sync failure").into());
+    }
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+/// Failure injection for host tests. The feature is never enabled in a
+/// shipped build.
+#[cfg(feature = "test-faults")]
+pub mod faults {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        pub(super) static DIRECTORY_SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fail this thread's next directory sync, after its rename.
+    pub fn fail_next_directory_sync() {
+        DIRECTORY_SYNC.set(true);
+    }
 }
 
 impl Snapshot {

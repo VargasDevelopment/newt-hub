@@ -31,6 +31,9 @@ pub enum Error {
     Ahead,
     /// A proven fork froze sync.
     Frozen,
+    /// The Hub's chain stops before this reader's verified head, so its
+    /// replies prove neither absence nor missing edges.
+    Behind,
     /// The verified head is in an epoch whose content key this reader does
     /// not hold yet. Open its wrap at the head first.
     Rekey,
@@ -334,6 +337,33 @@ pub fn chain(reply: &[u8]) -> Result<Chain<'_>> {
     Ok(Chain {
         genesis,
         successors,
+    })
+}
+
+/// A record/read drop proof: the signed rotation whose manifest drops the
+/// book, the hash of its signed body (the state it adopts) and the book ID.
+/// None of it counts until the rotation is found in the durable chain.
+pub struct DropProof<'a> {
+    pub successor: &'a [u8],
+    pub head: Hash,
+    pub book: Id,
+}
+
+pub fn drop_proof(reply: &[u8]) -> Result<DropProof<'_>> {
+    let codec = codec();
+    let mut input = Decoder::new(reply);
+    if input.array(2)? != 2 {
+        return Err(Error::Invalid);
+    }
+    let successor = codec.take(Form::SignedSuccessor, &mut input)?;
+    let book = *input.fixed()?;
+    if !input.remaining().is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok(DropProof {
+        successor: successor.encoded(),
+        head: sha256(successor.field(0)?.encoded()),
+        book,
     })
 }
 

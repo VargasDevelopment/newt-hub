@@ -8,7 +8,9 @@ use std::vec::Vec;
 
 use super::{
     Hash, Id, Operation,
-    client::{self, Binding, Client, Edge, Error, Outcome, Position, Result, Signer, Transport},
+    client::{
+        self, Binding, Client, DropProof, Edge, Error, Outcome, Position, Result, Signer, Transport,
+    },
     codec, fixed,
 };
 use crate::{
@@ -24,12 +26,12 @@ use crate::{
 const MAGIC: &[u8] = b"NHB1";
 const MAX_JOURNAL: usize = 4096;
 
-/// One book's durable sync state.
+/// One book's durable sync state. The observation only moves forward,
+/// through `observe`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Journal {
-    /// The last verified record: the comparison point for the next one.
-    pub observed: Option<Observed>,
-    pub intent: Option<Intent>,
+    observed: Option<Observed>,
+    intent: Option<Intent>,
 }
 
 /// A saved upload. The plaintext locator lets it be resealed after the old
@@ -61,18 +63,25 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     /// Fetch and adopt every verified successor after the durable head. A
     /// Hub that no longer serves this head sends its full chain instead, in
     /// which a valid alternate child proves a fork and freezes sync.
+    /// A full chain that neither reaches this head nor proves a fork is
+    /// a Hub behind this reader.
     pub fn catch_up(&mut self) -> Result<()> {
-        let head = self.head()?.head;
-        let reply = match self.read_roster(Some(&head)) {
-            Err(Error::Refused) => self.read_roster(None)?,
-            reply => reply?,
+        let head = self.head()?;
+        let (reply, full) = match self.read_roster(Some(&head.head)) {
+            Err(Error::Refused) => (self.read_roster(None)?, true),
+            reply => (reply?, false),
         };
-        for successor in client::chain(&reply)?.successors {
+        let successors = client::chain(&reply)?.successors;
+        let served = successors.len() as u64;
+        for successor in successors {
             match self.roster.observe(successor).map_err(store)? {
                 Observation::Adopted | Observation::Known => {}
                 Observation::Frozen => return Err(Error::Frozen),
                 Observation::Pending => return Err(Error::Pending),
             }
+        }
+        if full && served < head.version {
+            return Err(Error::Behind);
         }
         Ok(())
     }
@@ -83,27 +92,16 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     pub fn observe(&mut self, book: &Id) -> Result<Verdict> {
         let mut journal = self.journal(book)?;
         let live = self.live(book)?;
-        let walked = journal
-            .observed
-            .map(|seen| self.walk(book, seen.revision, seen.digest, &seen.binding.head))
-            .transpose()?;
-        let verdict = judge(
-            walked.as_ref().map(|(walk, _)| walk),
-            live.as_ref().map(|(live, _)| live),
-        );
-        if verdict.observes() {
-            journal.observed = match (live, walked) {
-                (Some((live, binding)), _) => Some(Observed {
-                    revision: live.revision,
-                    digest: live.digest,
-                    binding,
-                }),
-                (None, walked) => walked.map(|(walk, binding)| Observed {
-                    revision: walk.revision,
-                    digest: walk.digest,
-                    binding,
-                }),
-            };
+        let walked = self.walk_observed(book, &journal)?;
+        let verdict = judge(walked.as_ref(), live.as_ref().map(|(live, _)| live));
+        // Every observing verdict has a live record or drop.
+        if let (true, Some((live, binding))) = (verdict.observes(), live)
+            && journal.observe(Observed {
+                revision: live.revision,
+                digest: live.digest,
+                binding,
+            })
+        {
             self.save(book, &journal)?;
         }
         Ok(verdict)
@@ -191,6 +189,7 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         self.catch_up()?;
         let head = self.current()?;
         let live = self.live(book)?;
+        let observed = self.walk_observed(book, &journal)?;
         let upload = &saved.upload;
         let (walk, at) = self.walk(book, upload.revision, upload.digest, &saved.writer)?;
         let base = match upload.base {
@@ -208,13 +207,14 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
                 saved: &walk,
                 base: base.as_ref(),
                 listed: self.listed(book, saved.version)?,
-                observed: journal.observed.is_some(),
+                observed: observed.as_ref(),
             },
         );
         if settled == Settle::Confirmed {
-            // The confirmed record, or its migrated copy, becomes the
-            // high-water mark in the same replacement that clears the intent.
-            journal.observed = Some(Observed {
+            // The confirmed record, or its migrated copy, raises the
+            // high-water mark in the same replacement that clears the
+            // intent. A later observation stays.
+            journal.observe(Observed {
                 revision: walk.revision,
                 digest: walk.digest,
                 binding: at,
@@ -275,8 +275,10 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             Operation::RecordRead,
             &client::record_read(book),
         )?;
-        if reply == [0xf6] {
-            return Ok(None);
+        match reply.first() {
+            Some(0xf6) if reply.len() == 1 => return Ok(None),
+            Some(0x82) => return self.dropped(book, &reply).map(Some),
+            _ => {}
         }
         let opened = match client::open_position(self.roster, self.content_key, book, &reply) {
             Err(Error::Ahead) => {
@@ -295,8 +297,65 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             revision: opened.revision,
             digest: opened.digest,
             predecessor: opened.predecessor,
+            dropped: false,
         };
         Ok(Some((live, opened.binding.state())))
+    }
+
+    /// A drop proof standing for `book`'s live record. Its rotation must be
+    /// the exact adopted successor, adopt the current epoch, and drop this
+    /// book. Like a record, one citing unadopted state waits for catch-up.
+    fn dropped(&mut self, book: &Id, reply: &[u8]) -> Result<(Live, Checkpoint)> {
+        let proof = client::drop_proof(reply)?;
+        if proof.book != *book {
+            return Err(Error::Refused);
+        }
+        let state = match self.adopted(&proof)? {
+            Some(state) => state,
+            None => {
+                self.catch_up()?;
+                self.current()?;
+                self.adopted(&proof)?.ok_or(Error::Pending)?
+            }
+        };
+        let entry = client::manifest_entry(proof.successor, book)?.ok_or(Error::Refused)?;
+        let Edge::Dropped(digest) = entry.edge else {
+            return Err(Error::Refused);
+        };
+        if state.epoch != self.current()?.epoch {
+            return Err(Error::Refused);
+        }
+        let live = Live {
+            revision: entry.revision.checked_add(1).ok_or(Error::Invalid)?,
+            digest,
+            predecessor: Some(entry.digest),
+            dropped: true,
+        };
+        Ok((live, state))
+    }
+
+    /// The state a drop proof's rotation adopts, if this reader holds it.
+    fn adopted(&self, proof: &DropProof<'_>) -> Result<Option<Checkpoint>> {
+        let Some(state) = self.roster.find(&proof.head).map_err(store)? else {
+            return Ok(None);
+        };
+        let state = state.checkpoint();
+        if self.roster.successor(state.version).map_err(store)? != Some(proof.successor) {
+            return Err(Error::Refused);
+        }
+        Ok(Some(state))
+    }
+
+    /// The durable observation carried along signed migration edges.
+    fn walk_observed(&self, book: &Id, journal: &Journal) -> Result<Option<Walk>> {
+        journal
+            .observed
+            .map(|seen| {
+                Ok(self
+                    .walk(book, seen.revision, seen.digest, &seen.binding.head)?
+                    .0)
+            })
+            .transpose()
     }
 
     /// Follow `book`'s signed migration edges from (`revision`, `digest`) at
@@ -382,7 +441,7 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         Ok(head)
     }
 
-    fn save(&self, book: &Id, journal: &Journal) -> Result<()> {
+    fn save(&mut self, book: &Id, journal: &Journal) -> Result<()> {
         self.roster
             .save_journal(book, &journal.encode()?)
             .map_err(store)
@@ -434,6 +493,30 @@ impl Saved {
 }
 
 impl Journal {
+    /// The last verified record: the comparison point for the next one.
+    pub fn observed(&self) -> Option<Observed> {
+        self.observed
+    }
+
+    pub fn intent(&self) -> Option<&Intent> {
+        self.intent.as_ref()
+    }
+
+    /// The only write of the observation. Revisions rise along a record's
+    /// history, migrations and drops included, so a lower revision or a
+    /// different digest at the same one would lower the high-water mark.
+    /// Returns whether it moved.
+    fn observe(&mut self, next: Observed) -> bool {
+        let raises = self.observed.is_none_or(|seen| {
+            next.revision > seen.revision
+                || (next.revision == seen.revision && next.digest == seen.digest)
+        });
+        if raises {
+            self.observed = Some(next);
+        }
+        raises
+    }
+
     /// MAGIC; an observation flag and the observation (revision, digest,
     /// roster_version, key_epoch, head); an intent flag and the intent
     /// (envelope and locator, each after a two-byte length); then a SHA-256

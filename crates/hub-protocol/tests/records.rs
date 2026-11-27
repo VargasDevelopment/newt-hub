@@ -21,7 +21,9 @@ use newt_hub_protocol::{
 };
 
 const C: Id = [7; 16];
-const BOOKS: [Id; 5] = [[0x41; 16], [0x42; 16], [0x43; 16], [0x44; 16], [0x45; 16]];
+const BOOKS: [Id; 6] = [
+    [0x41; 16], [0x42; 16], [0x43; 16], [0x44; 16], [0x45; 16], [0x46; 16],
+];
 // A synthetic loss reason code for signed drops.
 const LOST: u64 = 1;
 
@@ -43,7 +45,8 @@ fn member(id: Id, signing: u8, wrap: u8) -> Vec<u8> {
 
 /// The collection's authority and its Hub. Test-only rotations are loaded
 /// straight into Hub storage, as a cutover will publish them, with every
-/// live record migrated under the new content key or dropped.
+/// live record migrated under the new content key or dropped. A dropped
+/// book reads as its drop proof.
 struct World {
     net: Net,
     genesis: Vec<u8>,
@@ -179,6 +182,7 @@ impl World {
         books.sort();
         let mut rows = Vec::new();
         let mut migrated = Vec::new();
+        let mut lost = Vec::new();
         for book in books {
             let Some(source) = self.record(&book) else {
                 continue;
@@ -218,8 +222,9 @@ impl World {
                     }
                 }
             }));
-            if let Some(envelope) = replacement {
-                migrated.push((book, envelope));
+            match replacement {
+                Some(envelope) => migrated.push((book, envelope)),
+                None => lost.push((book, source)),
             }
         }
         let manifest = cbor(|out| {
@@ -241,10 +246,27 @@ impl World {
             .collect();
         self.commit(core, Some(&manifest));
         self.keys.push(key);
-        let records = migrated
+        let rotation = self.chain.last().unwrap();
+        let mut records: Vec<_> = migrated
             .into_iter()
             .map(|(book, envelope)| (book, Self::stored(envelope)))
             .collect();
+        for (book, source) in lost {
+            let drop = cbor(|out| {
+                out.array(5)?;
+                out.uint(25)?;
+                out.bytes(&book)?;
+                out.uint(source.revision.into())?;
+                out.bytes(&source.digest)?;
+                out.uint(LOST)
+            });
+            let record = Record {
+                revision: source.revision + 1,
+                digest: sha256(&drop),
+                envelope: drop_proof(rotation, &book),
+            };
+            records.push((book, record));
+        }
         self.republish(records);
     }
 
@@ -369,6 +391,15 @@ impl World {
     }
 }
 
+/// A record/read drop proof: [signed rotation, book ID].
+fn drop_proof(rotation: &[u8], book: &Id) -> Vec<u8> {
+    cbor(|out| {
+        out.array(2)?;
+        out.raw(rotation)?;
+        out.bytes(book)
+    })
+}
+
 /// A nested canonical object, decoded as its own form.
 fn nested<'a>(view: &View<'a>, index: usize, form: Form) -> View<'a> {
     codec()
@@ -383,7 +414,7 @@ fn journal_path(dir: &Scratch, book: &Id) -> PathBuf {
 
 /// The saved upload's envelope.
 fn saved(journal: &Journal) -> Vec<u8> {
-    journal.intent.as_ref().unwrap().envelope.clone()
+    journal.intent().unwrap().envelope.clone()
 }
 
 // TEST-S6-01. Each live record is judged against the verified observation:
@@ -400,7 +431,7 @@ fn observations_follow_verified_records_and_survive_a_cut() {
     let observe = |world: &mut World, roster: &mut DurableRoster| world.b(roster, 0).observe(&book);
     let observed = |world: &mut World, roster: &mut DurableRoster| {
         let journal = world.b(roster, 0).journal(&book).unwrap();
-        journal.observed.map(|seen| (seen.revision, seen.digest))
+        journal.observed().map(|seen| (seen.revision, seen.digest))
     };
     assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Nothing));
 
@@ -507,8 +538,8 @@ fn a_saved_upload_settles_after_lost_replies_and_an_add() {
         let digest = sha256(&saved(journal));
         assert_eq!(world.record(book).unwrap().digest, digest);
         let settled = world.b(&mut roster, 0).journal(book).unwrap();
-        assert_eq!(settled.intent, None);
-        assert_eq!(settled.observed.map(|seen| seen.digest), Some(digest));
+        assert_eq!(settled.intent(), None);
+        assert_eq!(settled.observed().map(|seen| seen.digest), Some(digest));
     }
 }
 
@@ -548,8 +579,8 @@ fn an_accepted_upload_confirms_from_signed_migrations() {
         Ok(Some(Settle::Confirmed))
     );
     let journal = world.b(&mut roster, 2).journal(&book).unwrap();
-    assert_eq!(journal.intent, None);
-    let seen = journal.observed.unwrap();
+    assert_eq!(journal.intent(), None);
+    let seen = journal.observed().unwrap();
     assert_eq!((seen.revision, seen.digest), (3, migrated.digest));
     assert_eq!(
         world.b(&mut roster, 2).observe(&book),
@@ -739,13 +770,13 @@ fn records_citing_newer_state_are_judged_after_adoption() {
 
 // TEST-S6-04. First uploads across a removal. One accepted before the fence
 // confirms from the signed source. One the Hub never saw reseals at the
-// first revision on verified absence, and a cut after its journal
-// replacement retries those bytes. A competing creation migrated by the
-// rotation or a signed drop goes to reader choice. An unreachable chain
-// leaves the intent unconfirmed.
+// first revision on verified absence: a cut after its journal replacement
+// retries those bytes, a cut before it reseals afresh. A competing creation
+// migrated by the rotation or a signed drop goes to reader choice. An
+// unreachable chain leaves the intent unconfirmed.
 #[test]
 fn first_uploads_across_a_removal() {
-    let [accepted, absent, created, dropped, unreachable] = BOOKS;
+    let [accepted, absent, created, dropped, unreachable, cut] = BOOKS;
     let mut world = World::new();
     world.add(C, 7);
     let (dir, mut roster) = world.reader();
@@ -754,7 +785,7 @@ fn first_uploads_across_a_removal() {
         .b(&mut roster, 0)
         .upload(&mut fresh(1), &accepted, &locator(0));
     assert_eq!(upload, Err(Error::Pending));
-    for book in [absent, created, dropped, unreachable] {
+    for book in [absent, created, dropped, unreachable, cut] {
         world.fault(Operation::RecordCas, 4, 0);
         let upload = world
             .b(&mut roster, 0)
@@ -778,7 +809,7 @@ fn first_uploads_across_a_removal() {
         .b(&mut roster, 1)
         .journal(&accepted)
         .unwrap()
-        .observed
+        .observed()
         .unwrap();
     assert_eq!(seen.revision, 2);
     assert_ne!(seen.digest, accepted_digest);
@@ -802,6 +833,22 @@ fn first_uploads_across_a_removal() {
     assert_eq!((live.revision, &live.envelope), (1, &resealed));
     assert_eq!(world.open(&live.envelope, 1), locator(1));
 
+    let old = fs::read(journal_path(&dir, &cut)).unwrap();
+    world.fault(Operation::RecordCas, 4, 0);
+    assert_eq!(reconcile(&mut world, &mut roster, cut), Err(Error::Pending));
+    let resealed = saved(&world.b(&mut roster, 1).journal(&cut).unwrap());
+    fs::write(journal_path(&dir, &cut), old).unwrap();
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(6), &cut),
+        Ok(Some(Settle::Confirmed))
+    );
+    let live = world.record(&cut).unwrap();
+    assert_eq!(live.revision, 1);
+    assert_ne!(live.envelope, resealed);
+    assert_eq!(world.sent().last(), Some(&live.envelope));
+    assert_eq!(world.open(&live.envelope, 1), locator(1));
+
     assert_eq!(
         reconcile(&mut world, &mut roster, created),
         Ok(Some(Settle::Choice))
@@ -816,5 +863,267 @@ fn first_uploads_across_a_removal() {
         Err(Error::Pending)
     );
     let journal = world.b(&mut roster, 1).journal(&unreachable).unwrap();
-    assert!(journal.intent.is_some());
+    assert!(journal.intent().is_some());
+}
+
+// SPEC-REPLAY-3 after SPEC-REPLAY-1. An upload whose reply was lost
+// migrates to rev 2 while B already observed A's later rev 3. Confirmation
+// clears the intent but never lowers the observation, so rev 3 repeats.
+// Nor does it replace another rev 2 that a Hub showed B for the same book.
+#[test]
+fn a_confirmation_never_lowers_a_later_observation() {
+    let [book, forked, ..] = BOOKS;
+    let mut world = World::new();
+    world.add(C, 7);
+    let (dir, mut roster) = world.reader();
+    for book in [book, forked] {
+        world.fault(Operation::RecordCas, 0, 4);
+        let upload = world
+            .b(&mut roster, 0)
+            .upload(&mut fresh(1), &book, &locator(0));
+        assert_eq!(upload, Err(Error::Pending));
+    }
+    let mine = world.record(&forked).unwrap().digest;
+    world.remove(C, &BOOKS, &[]);
+    let edit = world.write(book, &locator(1), 2);
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::New));
+
+    let copy = world.record(&forked).unwrap();
+    let other = world.seal_at(forked, Some((1, mine)), &locator(1), 4);
+    world.plant(forked, other.clone());
+    assert_eq!(world.b(&mut roster, 1).observe(&forked), Ok(Verdict::New));
+    world.plant(forked, copy.envelope);
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(5), &forked),
+        Ok(Some(Settle::Confirmed))
+    );
+    let seen = world.b(&mut roster, 1).journal(&forked).unwrap();
+    assert_eq!(seen.intent(), None);
+    let seen = seen.observed().unwrap();
+    assert_eq!((seen.revision, seen.digest), (2, sha256(&other)));
+    assert_eq!(
+        world.b(&mut roster, 1).observe(&forked),
+        Ok(Verdict::Conflict)
+    );
+
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(3), &book),
+        Ok(Some(Settle::Confirmed))
+    );
+    let journal = world.b(&mut roster, 1).journal(&book).unwrap();
+    assert_eq!(journal.intent(), None);
+    let seen = journal.observed().unwrap();
+    assert_eq!((seen.revision, seen.digest), (3, edit));
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Repeat));
+}
+
+// SPEC-REPLAY-1 before SPEC-REPLAY-3. B observed A's creation while its own
+// first upload was unsent; a Hub that then reports absence in the same epoch
+// has rolled back, and gets no write. A book B never observed retries the
+// exact bytes on the same Hub.
+#[test]
+fn a_rolled_back_creation_gets_no_write() {
+    let [seen, unseen, ..] = BOOKS;
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    for book in [seen, unseen] {
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload = world
+            .b(&mut roster, 0)
+            .upload(&mut fresh(1), &book, &locator(0));
+        assert_eq!(upload, Err(Error::Pending));
+    }
+    world.write(seen, &locator(1), 2);
+    assert_eq!(world.b(&mut roster, 0).observe(&seen), Ok(Verdict::New));
+    let journals = [seen, unseen].map(|book| world.b(&mut roster, 0).journal(&book).unwrap());
+    world.withhold(&seen, &BOOKS);
+
+    assert_eq!(
+        world.b(&mut roster, 0).reconcile(&mut fresh(3), &seen),
+        Ok(Some(Settle::Unconfirmed))
+    );
+    assert!(world.sent().is_empty());
+    assert_eq!(world.b(&mut roster, 0).journal(&seen).unwrap(), journals[0]);
+    assert_eq!(
+        world.b(&mut roster, 0).reconcile(&mut fresh(4), &unseen),
+        Ok(Some(Settle::Confirmed))
+    );
+    assert_eq!(world.sent(), [saved(&journals[1])]);
+}
+
+// TEST-S6-01. A signed drop proof is judged as the dropped revision: the
+// loss shows once, repeats after that, and A's re-upload over it is a
+// successor. A proof for another book or from a successor that drops
+// nothing is refused.
+#[test]
+fn a_signed_drop_shows_the_loss_and_a_reupload_succeeds_it() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.remove(C, &BOOKS, &[book]);
+    let drop = world.record(&book).unwrap();
+    // The proof cites the rotation: B adopts it, then needs its key.
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Err(Error::Rekey));
+    let observe = |world: &mut World, roster: &mut DurableRoster| world.b(roster, 1).observe(&book);
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Dropped));
+    let seen = world.b(&mut roster, 1).journal(&book).unwrap().observed();
+    assert_eq!(
+        seen.map(|seen| (seen.revision, seen.digest)),
+        Some((2, drop.digest))
+    );
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Repeat));
+    world.write(book, &locator(1), 2);
+    let reupload = world.record(&book).unwrap();
+    assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Successor));
+
+    // Another book, a successor that drops nothing, and the rotation's
+    // body under a signature that is not the adopted one.
+    let rotation = world.chain.last().unwrap().clone();
+    let add = world.chain[1].clone();
+    let mut resigned = rotation.clone();
+    *resigned.last_mut().unwrap() ^= 1;
+    let collection = world.collection();
+    let plant = |world: &mut World, proof| {
+        let record = Record {
+            envelope: proof,
+            ..drop.clone()
+        };
+        world
+            .net
+            .store(|tx| tx.save_record(collection, book, record));
+    };
+    for proof in [
+        drop_proof(&rotation, &BOOKS[1]),
+        drop_proof(&add, &book),
+        drop_proof(&resigned, &book),
+    ] {
+        plant(&mut world, proof);
+        assert_eq!(observe(&mut world, &mut roster), Err(Error::Refused));
+    }
+
+    // After a later rotation migrates the re-upload, neither the old drop
+    // nor that rotation stands for the live record.
+    world.plant(book, reupload.envelope);
+    world.add(X, 9);
+    world.remove(X, &BOOKS, &[]);
+    assert_eq!(world.b(&mut roster, 1).catch_up(), Ok(()));
+    let migration = world.chain.last().unwrap().clone();
+    for proof in [drop_proof(&rotation, &book), drop_proof(&migration, &book)] {
+        plant(&mut world, proof);
+        assert_eq!(world.b(&mut roster, 2).observe(&book), Err(Error::Refused));
+    }
+}
+
+// SPEC-REPLAY-1. An upload must extend an observation in the current epoch;
+// one from before a rotation is refused and leaves the journal untouched
+// until the record is observed again.
+#[test]
+fn an_upload_over_an_older_epoch_observation_is_refused() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.remove(C, &BOOKS, &[]);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let old = fs::read(journal_path(&dir, &book)).unwrap();
+    let upload = world
+        .b(&mut roster, 1)
+        .upload(&mut fresh(2), &book, &locator(1));
+    assert_eq!(upload, Err(Error::Refused));
+    assert_eq!(fs::read(journal_path(&dir, &book)).unwrap(), old);
+    assert!(world.sent().is_empty());
+
+    assert_eq!(
+        world.b(&mut roster, 1).observe(&book),
+        Ok(Verdict::Migrated)
+    );
+    let upload = world
+        .b(&mut roster, 1)
+        .upload(&mut fresh(3), &book, &locator(1));
+    assert_eq!(upload, Ok(Some(Settle::Confirmed)));
+}
+
+// A Hub whose full chain stops before B's verified head proves no absence:
+// the saved first upload is neither retried nor resealed until the Hub
+// serves B's head again.
+#[test]
+fn a_hub_behind_this_reader_proves_no_absence() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+    let journal = world.b(&mut roster, 0).journal(&book).unwrap();
+
+    world
+        .net
+        .preload(&world.genesis, world.chain[..1].to_vec(), false);
+    assert_eq!(
+        world.b(&mut roster, 0).reconcile(&mut fresh(2), &book),
+        Err(Error::Behind)
+    );
+    assert_eq!(world.b(&mut roster, 0).journal(&book).unwrap(), journal);
+    let sent = world.sent().len();
+    world
+        .net
+        .preload(&world.genesis, world.chain.clone(), false);
+    assert_eq!(
+        world.b(&mut roster, 0).reconcile(&mut fresh(3), &book),
+        Ok(Some(Settle::Confirmed))
+    );
+    assert_eq!(world.sent()[sent..], [saved(&journal)]);
+}
+
+// SPEC-REPLAY-3: the reseal is sent only from a confirmed journal. A failed
+// directory sync after the rename disables the handle, so a retry sends
+// nothing; after a reopen syncs the directory, exactly the installed bytes
+// are sent.
+#[cfg(feature = "test-faults")]
+#[test]
+fn an_unconfirmed_journal_sends_nothing_until_reopened() {
+    use newt_hub_protocol::roster::durable::faults;
+
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(2), &book, &locator(1));
+    assert_eq!(upload, Err(Error::Pending));
+    let old = saved(&world.b(&mut roster, 0).journal(&book).unwrap());
+    world.remove(C, &BOOKS, &[]);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+
+    faults::fail_next_directory_sync();
+    for seed in [3, 4] {
+        assert_eq!(
+            world.b(&mut roster, 1).reconcile(&mut fresh(seed), &book),
+            Err(Error::Store)
+        );
+    }
+    assert!(world.sent().is_empty());
+    let mut roster = world.reboot(&dir, roster);
+    let installed = saved(&world.b(&mut roster, 1).journal(&book).unwrap());
+    assert_ne!(installed, old);
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(5), &book),
+        Ok(Some(Settle::Confirmed))
+    );
+    assert_eq!(world.sent(), [installed]);
 }
