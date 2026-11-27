@@ -80,6 +80,29 @@ impl<'a> Codec<'a> {
             .map(|bytes| View::new(form, bytes))
     }
 
+    /// Rebuild the canonical drop that a manifest row with a loss reason
+    /// stands for. Return None for a replacement row.
+    pub fn rebuild_drop<'b>(
+        &self,
+        row: &[u8],
+        output: &'b mut [u8],
+    ) -> Result<Option<&'b [u8]>, Error> {
+        let row = self.decode(Form::ManifestRow, row)?;
+        let reason = row.named(Name::Reason)?;
+        if reason.is_null() {
+            return Ok(None);
+        }
+        let source = row.named(Name::Source)?.view(Form::InventoryRow);
+        let mut encoder = Encoder::new(output);
+        encoder.array(5)?;
+        encoder.uint(Form::Drop.tag().ok_or(Error::Schema)?)?;
+        encoder.bytes(source.named(Name::Id)?.bytes()?)?;
+        encoder.uint(source.named(Name::Revision)?.uint()?)?;
+        encoder.bytes(source.named(Name::Digest)?.bytes()?)?;
+        encoder.uint(reason.uint()?)?;
+        self.validate(Form::Drop, encoder.finish()).map(Some)
+    }
+
     pub fn unpad_locator<'b>(&self, bucket: &'b [u8]) -> Result<&'b [u8], Error> {
         if bucket.len() != self.bounds.record_bucket() {
             return Err(Error::Bound);
@@ -354,20 +377,17 @@ fn match_trust(view: View<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+// Both outcomes are the source's next revision, so the source needs one.
 fn check_manifest_row(view: View<'_>) -> Result<(), Error> {
     let replacement = view.named(Name::Replacement)?;
-    let drop = view.named(Name::Drop)?;
-    if replacement.is_null() == drop.is_null() {
+    let reason = view.named(Name::Reason)?;
+    let revision = view
+        .named(Name::Source)?
+        .view(Form::InventoryRow)
+        .named(Name::Revision)?
+        .uint()?;
+    if replacement.is_null() == reason.is_null() || revision >= u64::from(u32::MAX) {
         return Err(Error::Schema);
-    }
-    if !drop.is_null() {
-        let source = view.named(Name::Source)?.view(Form::InventoryRow);
-        let drop = drop.view(Form::Drop);
-        for field in [Name::Id, Name::Revision, Name::Digest] {
-            if source.named(field)?.encoded() != drop.named(field)?.encoded() {
-                return Err(Error::Schema);
-            }
-        }
     }
     Ok(())
 }

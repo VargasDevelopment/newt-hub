@@ -135,9 +135,11 @@ def run():
     removal = [2, 1, 1, collection, digest(body), 2, 2, 1, [a], None]
     migration = [22, 1, digest(body), 2, digest(removal), row[2]]
     migrated_header = [20, 1, 1, collection, book_id, 2, 1, row[2], migration]
-    # Drop loss reason codes: 1 missing, 2 corrupt.
+    # Drop loss reason codes: 1 missing, 2 corrupt. A drop row carries only the
+    # code; its drop object is rebuilt from the source row.
     drop = [25, *row, 1]
-    manifest = [24, [[row, None, drop]]]
+    manifest = [24, [[row, None, 1]]]
+    last = [book_id, 0xFFFFFFFF, row[2]]
     anchor = [28, collection, origin, pin]
     intent = [30, 1, 1, collection, digest(body), digest(removal)]
     proof = [31, 1, 1, origin, b(19, 16), collection, 8, b(20), digest([None, envelope])]
@@ -186,6 +188,8 @@ def run():
         ("Device", a), ("Recovery", recovery), ("Commitment", commitment),
         ("Transcript", transcript), ("Envelope", envelope), ("Envelope", migrated), ("InventoryRow", row),
         ("ManifestRow", manifest[1][0]), ("Inventory", [row]),
+        ("Drop", [25, *row, 2]), ("ManifestRow", [row, None, 2]),
+        ("ManifestRow", [[book_id, 0xFFFFFFFE, row[2]], b(23), None]), ("InventoryRow", last),
     ]
     # These are wire-shape cases. The predecessor/recipient authorization
     # rules require authenticated state and are exercised by chain tests.
@@ -201,12 +205,12 @@ def run():
         f"{form} {encode(value).hex()} {digest(value).hex()}\n" for form, value in fixtures
     ))
     invalid = [
-        ("manifest-both", "ManifestRow", [row, b(23), drop]),
+        ("manifest-both", "ManifestRow", [row, b(23), 1]),
         ("manifest-neither", "ManifestRow", [row, None, None]),
-        ("drop-source-id", "ManifestRow", [row, None, [25, b(24, 16), row[1], row[2], drop[-1]]]),
-        ("drop-source-digest", "ManifestRow", [row, None, [25, row[0], row[1], b(24), drop[-1]]]),
+        ("manifest-reason-unknown", "ManifestRow", [row, None, 3]),
+        ("manifest-replacement-last-revision", "ManifestRow", [last, b(23), None]),
+        ("manifest-drop-last-revision", "ManifestRow", [last, None, 1]),
         ("envelope-short-bucket", "Envelope", [*envelope[:2], envelope[2][:-1], envelope[3]]),
-        ("drop-source-revision", "ManifestRow", [row, None, [25, row[0], row[1] + 1, row[2], drop[-1]]]),
         ("migration-source", "RecordHeader", [*migrated_header[:-1], [*migration[:-1], b(24)]]),
         ("genesis-role", "Genesis", [1, 1, 1, z]),
         ("core-no-authority", "Core", [*core[:8], [[a[0], 2, *a[2:]], z], None]),
@@ -288,6 +292,9 @@ def run():
     assert y_join[1][1] == y_core
     x_join = step(x_remove, 1, 3, 1, [a, y], None,
                   [commit(a[0], 2), [y[0], 3, digest(y_wrap)]], 1)
+    # A same-epoch sibling joins y with another wrap key but commits y_wrap.
+    y_other = step(y_add, 1, 3, 0, [a, z, x, [*y[:4], b(41)]], None,
+                   [commitment, commit(x[0], 2), [y[0], 3, digest(y_wrap)]], 1)
     reused = [*n[:4], z[4]]
     order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
     high_s = successor[2][:32] + (order - int.from_bytes(successor[2][32:], "big")).to_bytes(32, "big")
@@ -316,6 +323,7 @@ def run():
         ("wrong-signer", [4, body, signature(body, 3)]),
         ("missing-add-wrap", changed(successor, 1, 2, [])),
         ("unexpected-genesis-wrap", changed(successor, 1, 2, [commit(a[0], 1), commitment])),
+        ("orphan-commitment", changed(successor, 1, 2, [commitment, commit(b(63, 16), 2)])),
         ("stale-transfer-wrap", changed(rotation, 1, 2, [commit(a[0], 2), commitment])),
         ("retired-recovery-wrap", changed(replace, 3, 2, [*replace[1][2][:2], commit(recovery[0], 4)])),
         ("missing-manifest", changed(remove, 3, 3, None)),
@@ -348,6 +356,7 @@ def run():
           for part, item in zip(("wrap", "head"), header_wrap(index, value))],
         ("epoch-x-remove", x_remove), ("epoch-x-join", x_join),
         ("epoch-y-add", y_add), ("epoch-y-join", y_join), ("epoch-y-wrap", y_wrap),
+        ("sibling-y-join", y_other),
     ]
     (dest / "roster.txt").write_text("".join(
         f"{name} {encode(value).hex()}\n" for name, value in roster
@@ -356,6 +365,39 @@ def run():
         f"{encode(value).hex()}\n" for value in limit
     ))
     bounds(dest, b, collection, recovery, enc, sealed, header, envelope, local[0])
+
+    # A reachable maximal rotation: 24 small rotations, seven adds, then two
+    # maximal successors at two-byte versions and epochs.
+    def signed(parent, kind, version, epoch, devices, rec, commits, manifest=None):
+        core = [2, 1, 1, collection, parent, kind, version, epoch, devices, rec]
+        body = [3, core, commits, manifest]
+        return [4, body, signature(body, 1)]
+
+    spare = [[b(i, 16), point(130 + 2 * i), point(131 + 2 * i), b(100 + i)] for i in (20, 21)]
+    devices = [a] + [[b(i, 16), 2, point(100 + 2 * i), point(101 + 2 * i), b(100 + i)]
+                     for i in range(2, 9)]
+    def other(previous):
+        return spare[previous[1][1][9] == spare[0]]
+
+    chain = [signed(collection, 4, 1, 0, [a], spare[0], [commit(spare[0][0], 1)])]
+    for version in range(2, 26):
+        rec = other(chain[-1])
+        chain.append(signed(digest(chain[-1][1]), 5, version, version - 1, [a], rec,
+                            [commit(a[0], version), commit(rec[0], version)], [24, []]))
+    for count in range(2, 9):
+        version = 24 + count
+        rows = chain[-1][1][2]
+        added = commit(devices[count - 1][0], version)
+        chain.append(signed(digest(chain[-1][1]), 1, version, 24, devices[:count], rec,
+                            [*rows[:-1], added, rows[-1]]))
+    for version in (33, 34):
+        rec = other(chain[-1])
+        chain.append(signed(digest(chain[-1][1]), 5, version, version - 8, devices, rec,
+                            [commit(m[0], version) for m in [*devices, rec]],
+                            [24, manifest_rows(200)]))
+    (dest / "roster-maximal.txt").write_text("".join(
+        f"{encode(value).hex()}\n" for value in chain
+    ))
     (dest / "signatures.txt").write_text("".join(
         f"{form} {encode(item).hex()} {point(key).hex()} {signature(item, key).hex()}\n"
         for form, item, key in auth
@@ -373,8 +415,16 @@ def run():
     ))
 
 
+def manifest_rows(count):
+    """Replacement rows at maximum integer widths, the largest row shape."""
+    return [
+        [[i.to_bytes(16, "big"), 0xFFFFFFFE, bytes([i % 256]) * 32], bytes([7]) * 32, None]
+        for i in range(count)
+    ]
+
+
 def bounds(dest, b, collection, recovery, enc, sealed, header, envelope, local):
-    """Write each frozen bound at its limit and one past it, plus the maximal successor."""
+    """Write each frozen bound at its limit and one past it."""
     label = "a" * 63
     host = ".".join([label, label, label, "a" * 49, "example", "com"])
     origin = f"https://{host}:65535"
@@ -390,13 +440,6 @@ def bounds(dest, b, collection, recovery, enc, sealed, header, envelope, local):
 
     def commits(count):
         return [[b(i, 16), 64, b(50 + i)] for i in range(1, count + 1)]
-
-    def manifest_rows(count):
-        rows = []
-        for i in range(count):
-            source = [i.to_bytes(16, "big"), 0xFFFFFFFE, b(i % 256)]
-            rows.append([source, None, [25, *source, 2]])
-        return rows
 
     def proof(text):
         return [31, 1, 1, text, b(19, 16), collection, 8, b(20), b(21)]
@@ -440,10 +483,9 @@ def bounds(dest, b, collection, recovery, enc, sealed, header, envelope, local):
         ("Wrap.2", [7, header, enc, sealed], [7, header, enc, sealed + b"\0"]),
         ("Envelope.2", envelope, [*envelope[:2], envelope[2] + b"\0", envelope[3]]),
     ]
-    maximal = [4, [3, core(8), commits(9), [24, manifest_rows(200)]], b(70, 64)]
     (dest / "bounds.txt").write_text("".join(
         f"{name} {encode(at).hex()} {encode(over).hex()}\n" for name, at, over in rows
-    ) + f"maximal-successor {encode(maximal).hex()} -\n")
+    ))
 
 
 if __name__ == "__main__":

@@ -509,10 +509,6 @@ fn rejects_reordered_or_duplicate_commitments_manifests_and_inventory() {
         let id_offset = find(&row, &[0x50]) + 1;
         let second_id = position + row.len() + id_offset;
         invalid[second_id..second_id + 16].fill(0);
-        if form == RotationManifest {
-            let drop_start = position + row.len() + find(&row, &[0x85, 0x18, 25]);
-            invalid[drop_start + 4..drop_start + 20].fill(0);
-        }
         assert_eq!(codec.validate(form, &invalid), Err(Error::Order));
     }
 }
@@ -758,18 +754,25 @@ fn every_frozen_v1_bound_accepts_its_limit_and_refuses_one_more() {
     }
 }
 
-// The largest successor v1 accepts: eight devices, recovery, nine commitments
-// and 200 drop rows at maximum integer widths. The device must buffer one.
+// A drop row carries only its reason code. Rebuilding its drop from the source
+// row must give the independent bytes and digest for each code.
 #[test]
-fn maximal_signed_successor_size_is_pinned() {
+fn drop_rows_rebuild_the_independent_drop_for_each_reason() {
     let codec = Codec::new(&V1Bounds, p256_point);
-    let maximal = include_str!("fixtures/bounds.txt")
-        .lines()
-        .find_map(|line| line.strip_prefix("maximal-successor "))
-        .map(|rest| hex(rest.split(' ').next().unwrap()))
-        .unwrap();
-    assert!(codec.validate(SignedSuccessor, &maximal).is_ok());
-    assert_eq!(maximal.len(), 26_122);
+    let drops: Vec<_> = vectors().filter(|(form, ..)| *form == "Drop").collect();
+    let rows: Vec<_> = vectors()
+        .filter(|(form, ..)| *form == "ManifestRow")
+        .map(|(_, bytes, _)| bytes)
+        .collect();
+    let mut out = [0; 64];
+    for (row, (_, drop, digest)) in rows.iter().zip(&drops) {
+        let rebuilt = codec.rebuild_drop(row, &mut out).unwrap().unwrap();
+        assert_eq!(rebuilt, drop.as_slice());
+        assert_eq!(sha256(rebuilt).as_slice(), digest.as_slice());
+    }
+    assert_eq!(drops.len(), 2);
+    assert_ne!(drops[0].1, drops[1].1);
+    assert_eq!(codec.rebuild_drop(&rows[2], &mut out), Ok(None));
 }
 
 #[test]
