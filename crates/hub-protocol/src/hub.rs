@@ -2,6 +2,7 @@
 //! suffix and supplies the configured origin, trusted server time,
 //! transactional storage and entropy.
 
+pub mod client;
 mod request;
 pub mod storage;
 

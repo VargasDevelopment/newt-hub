@@ -132,6 +132,13 @@ impl DurableRoster {
         Ok(self.snapshot.pending.as_deref())
     }
 
+    /// The verified state at `head` if it is the durable head or one of its
+    /// ancestors.
+    pub fn find(&self, head: &Hash) -> Result<Option<VerifiedRoster>> {
+        self.active()?;
+        Ok(self.snapshot.find(head)?)
+    }
+
     pub fn status(&self, head: &Hash) -> Result<Observation> {
         if self.frozen()? {
             return Ok(Observation::Frozen);
