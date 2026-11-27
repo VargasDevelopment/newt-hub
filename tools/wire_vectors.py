@@ -1,9 +1,11 @@
 """Generate fixed synthetic wire inputs with cbor2 6.3.0."""
+import base64
 import hashlib
 import hmac
 from pathlib import Path
 import subprocess
 import os
+import tempfile
 
 import cbor2
 
@@ -16,15 +18,57 @@ def digest(value):
     return hashlib.sha256(encode(value)).digest()
 
 
-def point(scalar):
+def private_key(scalar):
     # RFC 5915 ECPrivateKey with the P-256 OID and no public point.
     der = bytes.fromhex("30310201010420") + scalar.to_bytes(32, "big")
     der += bytes.fromhex("a00a06082a8648ce3d030107")
+    return der
+
+
+def point(scalar):
     spki = subprocess.check_output(
         ["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
-        input=der,
+        input=private_key(scalar),
     )
     return spki[-65:]
+
+
+def signature(value, scalar):
+    with tempfile.NamedTemporaryFile() as key:
+        key.write(private_key(scalar))
+        key.flush()
+        der = subprocess.check_output(
+            ["openssl", "pkeyutl", "-sign", "-keyform", "DER", "-inkey", key.name,
+             "-pkeyopt", "digest:sha256", "-pkeyopt", "nonce-type:1"],
+            input=digest(value),
+        )
+    assert der[0] == 0x30 and der[1] == len(der) - 2 and der[2] == 2
+    s_start = 4 + der[3]
+    assert der[s_start] == 2 and s_start + 2 + der[s_start + 1] == len(der)
+    r = int.from_bytes(der[4:s_start], "big")
+    s = int.from_bytes(der[s_start + 2:], "big")
+    order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+    return r.to_bytes(32, "big") + min(s, order - s).to_bytes(32, "big")
+
+
+def expand(salt, secret, info):
+    prk = hmac.digest(salt, secret, "sha256")
+    return hmac.digest(prk, encode(info) + b"\x01", "sha256")
+
+
+def backup_entry(secret, anchor):
+    packed = b"\x01" + secret + digest(anchor)[:16]
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    payload = base64.b32encode(packed).decode().rstrip("=")
+    groups = [payload[i:i+5] for i in range(0, len(payload), 5)]
+    entry = "-".join(
+        group + alphabet[(index + sum(
+            (2 * pos - 1) * alphabet.index(symbol)
+            for pos, symbol in enumerate(group, 1)
+        )) % 32]
+        for index, group in enumerate(groups, 1)
+    )
+    return entry.encode()
 
 
 def run():
@@ -55,7 +99,7 @@ def run():
     commitment = [z[0], 1, digest(wrap)]
     checkpoint = [29, collection, collection, 0, 0]
     body = [3, core, [commitment], None]
-    successor = [4, body, b(10, 64)]
+    successor = [4, body, signature(body, 1)]
     start = [9, 1, 1, b(12), b(13), 1, 2, origin, ca, collection, collection, 0, 0, a, z]
     pair_commitment = [10, start, b(14)]
     transcript = [start, digest(pair_commitment), b(15), b(14)]
@@ -67,12 +111,26 @@ def run():
     confirmation_keys = [hmac.digest(prk, encode(i) + b"\x01", "sha256") for i in mac_info]
     confirmations = [hmac.digest(k, encode(i), "sha256") for k, i in zip(confirmation_keys, mac_input)]
     sas_bytes = hmac.digest(prk, encode(sas) + b"\x01", "sha256")[:5]
-    attestation = [16, transcript, *confirmations, b(1, 64), b(2, 64), b(3, 64), b(4, 64)]
+    signing = [[14, role, transcript] for role in (1, 2)]
+    service = [[15, role, transcript] for role in (1, 2)]
+    attestation = [16, transcript, *confirmations,
+                   signature(signing[0], 1), signature(signing[1], 3),
+                   signature(service[0], 2), signature(service[1], 4)]
     book_input = [19, 1, collection, b(17)]
     book_id = hmac.digest(b(18), encode(book_input), "sha256")[:16]
     ordinary = [21, 1, digest(body)]
     record = [20, 1, 1, collection, book_id, 1, 0, None, ordinary]
-    envelope = [record, b(8, 12), b(9, 512), b(10, 16)]
+    locator = [23, 1, 1, 0, "chapter.xhtml", 3, 100, "café"]
+    padding = (len(encode(locator)).to_bytes(2, "big") + encode(locator)).ljust(512, b"\0")
+
+    def seal(aad, key, nonce, plain):
+        output = bytes.fromhex(subprocess.check_output(
+            [tool, "record-fixture", key.hex(), nonce.hex(), encode(aad).hex(),
+             plain.hex()], text=True,
+        ))
+        return [aad, nonce, output[:-16], output[-16:]]
+
+    envelope = seal(record, b(7), b(8, 12), padding)
     row = [book_id, 1, digest(envelope)]
     removal = [2, 1, 1, collection, digest(body), 2, 2, 1, [a], None]
     migration = [22, 1, digest(body), 2, digest(removal), row[2]]
@@ -84,7 +142,23 @@ def run():
     proof = [31, 1, 1, origin, b(19, 16), collection, 8, b(20), digest([None, envelope])]
     receipt = [32, 1, 1, origin, b(19, 16), collection, 8, proof[-1], 1, digest(envelope)]
     sealing = [34, 1, 1, collection, 1]
-    locator = [23, 1, 1, 0, "chapter.xhtml", 3, 100, "café"]
+    migrated = seal(migrated_header, b(21), b(11, 12), padding)
+    credentials = [36, 1, origin, ca, a[0], b(4, 16), *[b(i) for i in range(5, 10)], checkpoint]
+    cutover_key = [37, 1, digest(intent), digest(removal), b(5)]
+    sealing_info = [[33, 1, 1, purpose] for purpose in (1, 2)]
+    local_keys = [expand(b(0), b(22), domain) for domain in sealing_info]
+    local = [
+        [35, *seal(aad, key, b(1, 12), encode(plain))]
+        for aad, key, plain in zip([sealing, [*sealing[:-1], 2]], local_keys,
+                                   [credentials, cutover_key])
+    ]
+    enroll = [39, attestation, digest(core)]
+    auth = [
+        ("SignedBody", body, 1), ("CutoverIntent", intent, 1),
+        ("ServiceProof", proof, 2), ("EnrollApproval", enroll, 1),
+        *[("SigningPossession", item, key) for item, key in zip(signing, [1, 3])],
+        *[("ServicePossession", item, key) for item, key in zip(service, [2, 4])],
+    ]
     fixtures = [
         ("Genesis", genesis), ("Core", core), ("SignedBody", body),
         ("SignedSuccessor", successor), ("WrapHeader", header), ("WrapInfo", info),
@@ -92,7 +166,8 @@ def run():
         ("PairCommitment", pair_commitment), ("SasInfo", sas),
         *[("ConfirmationInfo", i) for i in mac_info],
         *[("ConfirmationInput", i) for i in mac_input],
-        ("SigningPossession", [14, 1, transcript]), ("ServicePossession", [15, 2, transcript]),
+        *[("SigningPossession", item) for item in signing],
+        *[("ServicePossession", item) for item in service],
         ("EnrollmentAttestation", attestation), ("ContentDerivationInfo", [17, 1, 1]),
         ("IdDerivationInfo", [18, 1, 1]), ("BookId", book_input),
         ("RecordHeader", record), ("OrdinaryBinding", ordinary), ("MigrationBinding", migration),
@@ -101,14 +176,14 @@ def run():
         ("RotationManifest", manifest), ("Drop", drop),
         ("CaTrust", ca), ("PinTrust", pin), ("BackupAnchor", anchor), ("RosterCheckpoint", checkpoint),
         ("CutoverIntent", intent), ("ServiceProof", proof), ("Receipt", receipt),
-        ("LocalSealingInfo", [33, 1, 1, 1]), ("LocalSealingHeader", sealing),
-        ("LocalSealedRecord", [35, sealing, b(1, 12), b(2, 32), b(3, 16)]),
-        ("DeviceCredentials", [36, 1, origin, ca, a[0], b(4, 16), *[b(i) for i in range(5, 10)], checkpoint]),
-        ("CutoverKey", [37, 1, digest(intent), digest(removal), b(5)]),
-        ("PairingHello", [38, 1, b(12), a]), ("EnrollApproval", [39, attestation, digest(core)]),
+        *[("LocalSealingInfo", item) for item in sealing_info],
+        ("LocalSealingHeader", sealing), ("LocalSealingHeader", local[1][1]),
+        *[("LocalSealedRecord", item) for item in local],
+        ("DeviceCredentials", credentials), ("CutoverKey", cutover_key),
+        ("PairingHello", [38, 1, b(12), a]), ("EnrollApproval", enroll),
         ("SuppressionEntry", [40, 1, None, collection, 1, None]),
         ("Device", a), ("Recovery", recovery), ("Commitment", commitment),
-        ("Transcript", transcript), ("Envelope", envelope), ("InventoryRow", row),
+        ("Transcript", transcript), ("Envelope", envelope), ("Envelope", migrated), ("InventoryRow", row),
         ("ManifestRow", manifest[1][0]), ("Inventory", [row]),
     ]
     # These are wire-shape cases. The predecessor/recipient authorization
@@ -135,16 +210,80 @@ def run():
         ("genesis-role", "Genesis", [1, 1, 1, z]),
         ("core-no-authority", "Core", [*core[:8], [[a[0], 2, *a[2:]], z], None]),
         ("core-two-authorities", "Core", [*core[:8], [a, [z[0], 1, *z[2:]]], None]),
+        ("cutover-key-size", "LocalSealedRecord", [*local[1][:3], local[1][3][:-1], local[1][4]]),
+        ("wrap-short", "Wrap", [*wrap[:3], wrap[-1][:-1]]),
         ("ca-host", "BackupAnchor", [28, collection, origin, [26, "example"]]),
     ]
     (dest / "wire-invalid.txt").write_text("".join(
         f"{label} {form} {encode(value).hex()}\n" for label, form, value in invalid
+    ))
+    def step(previous, kind, version, epoch, devices, rec, commits, signer):
+        core = [2, 1, 1, collection, digest(previous[1]), kind, version, epoch, devices, rec]
+        manifest = [24, []] if epoch != previous[1][1][7] else None
+        body = [3, core, commits, manifest]
+        return [4, body, signature(body, signer)]
+
+    def commit(id, version):
+        return [id, version, b(version)]
+
+    aa, zz = [a[0], 2, *a[2:]], [z[0], 1, *z[2:]]
+    r2 = [b(4, 16), point(7), point(8), b(32)]
+    n = [b(5, 16), 1, point(9), point(10), b(33)]
+    carry_provision = step(successor, 4, 2, 0, [a, z], recovery,
+                           [commitment, commit(recovery[0], 2)], 1)
+    carry_changed = step(successor, 4, 2, 0, [a, z], recovery,
+                         [[*commitment[:2], b(51)], commit(recovery[0], 2)], 1)
+    rotation = step(successor, 3, 2, 0, [aa, zz], None,
+                    [commit(a[0], 2), commit(z[0], 2)], 1)
+    provision = step(rotation, 4, 3, 0, [aa, zz], recovery,
+                     [*rotation[1][2], commit(recovery[0], 3)], 3)
+    replace = step(provision, 5, 4, 1, [aa, zz], r2,
+                   [commit(id, 4) for id in (a[0], z[0], r2[0])], 3)
+    remove = step(replace, 2, 5, 2, [zz], r2, [commit(z[0], 5), commit(r2[0], 5)], 3)
+    recover = step(remove, 7, 6, 3, [n], r2, [commit(r2[0], 6), commit(n[0], 6)], 7)
+    off = step(recover, 6, 7, 4, [n], None, [commit(n[0], 7)], 9)
+
+    def changed(original, signer, field, value):
+        body = original[1].copy()
+        if isinstance(field, int):
+            body[field] = value
+        else:
+            body[1] = body[1].copy()
+            body[1][field[0]] = value
+        return [4, body, signature(body, signer)]
+
+    roster = [
+        ("genesis", genesis), ("first-add", successor), ("first-wrap", wrap),
+        ("carry-provision", carry_provision), ("carry-changed", carry_changed),
+        ("transfer", rotation), ("provision", provision), ("replace", replace),
+        ("remove", remove), ("recover", recover), ("off", off),
+        ("wrong-parent", changed(successor, 1, (4,), b(50))),
+        ("wrong-epoch", changed(successor, 1, (7,), 1)),
+        ("wrong-signer", [4, body, signature(body, 3)]),
+        ("missing-add-wrap", changed(successor, 1, 2, [])),
+        ("unexpected-genesis-wrap", changed(successor, 1, 2, [commit(a[0], 1), commitment])),
+        ("stale-transfer-wrap", changed(rotation, 1, 2, [commit(a[0], 2), commitment])),
+        ("retired-recovery-wrap", changed(replace, 3, 2, [*replace[1][2][:2], commit(recovery[0], 4)])),
+        ("missing-manifest", changed(remove, 3, 3, None)),
+        ("stale-epoch-on-turn-off", changed(off, 9, (7,), 3)),
+        ("wrong-recovery-signer", [4, recover[1], signature(recover[1], 3)]),
+    ]
+    (dest / "roster.txt").write_text("".join(
+        f"{name} {encode(value).hex()}\n" for name, value in roster
+    ))
+    (dest / "signatures.txt").write_text("".join(
+        f"{form} {encode(item).hex()} {point(key).hex()} {signature(item, key).hex()}\n"
+        for form, item, key in auth
     ))
     (dest / "derivations.txt").write_text("".join(
         f"{name} {value.hex()}\n" for name, value in [
             ("book-id", book_id), ("pair-dh", b(16)), ("sas-bytes", sas_bytes),
             ("confirm-key-a", confirmation_keys[0]), ("confirm-key-b", confirmation_keys[1]),
             ("confirmation-a", confirmations[0]), ("confirmation-b", confirmations[1]),
+            ("initial-content-key", expand(collection, b(23), [17, 1, 1])),
+            ("id-key", expand(collection, b(23), [18, 1, 1])),
+            ("credentials-local-key", local_keys[0]), ("cutover-local-key", local_keys[1]),
+            ("backup-entry", backup_entry(b(24), anchor)),
         ]
     ))
 

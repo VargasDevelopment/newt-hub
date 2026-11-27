@@ -15,6 +15,38 @@ pub trait Bounds {
     fn record_bucket(&self) -> usize;
 }
 
+/// Published limits for the version 1 profile.
+pub struct V1Bounds;
+
+pub const MAX_SUCCESSORS: u64 = 64;
+pub const MAX_DEVICES: usize = 8;
+
+impl Bounds for V1Bounds {
+    fn maximum(&self, form: Form, field: usize) -> Option<usize> {
+        use Form::*;
+
+        let (name, max) = match form {
+            Core => (Name::Devices, MAX_DEVICES),
+            SignedBody => (Name::Commitments, MAX_DEVICES + 1),
+            RotationManifest | Inventory => (Name::Rows, 200),
+            LocalSealedRecord => (Name::Sealed, 874),
+            Locator if form.position(Name::Href) == Some(field) => (Name::Href, 384),
+            Locator => (Name::Quote, 82),
+            Drop => (Name::Reason, 128),
+            CaTrust => (Name::Host, 253),
+            PairStart | BackupAnchor | DeviceCredentials | PinTrust | ServiceProof | Receipt => {
+                (Name::Origin, 267)
+            }
+            _ => return None,
+        };
+        (form.position(name) == Some(field)).then_some(max)
+    }
+
+    fn record_bucket(&self) -> usize {
+        512
+    }
+}
+
 /// Use the platform's point validator. The firmware supplies its SDK port.
 pub type P256PointCheck = fn(&[u8; 65]) -> bool;
 
@@ -120,6 +152,17 @@ impl<'a> Codec<'a> {
                 match_trust(view)
             }
             Form::BackupAnchor | Form::DeviceCredentials => match_trust(view),
+            Form::LocalSealedRecord => {
+                let purpose = view
+                    .field(0)?
+                    .view(Form::LocalSealingHeader)
+                    .field(3)?
+                    .uint()?;
+                if purpose == 2 && view.named(Name::Sealed)?.bytes()?.len() != 106 {
+                    return Err(Error::Schema);
+                }
+                Ok(())
+            }
             Form::ManifestRow => check_manifest_row(view),
             Form::RecordHeader => match_migration_source(view),
             _ => Ok(()),

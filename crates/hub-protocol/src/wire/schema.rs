@@ -177,7 +177,7 @@ impl Form {
             ],
             SignedSuccessor => &[Nested(SignedBody), SIG],
             WrapHeader | WrapInfo => &[HASH, COUNT, COUNT, HASH, ONE, ID, Uint(1, 3), X25519],
-            Wrap => &[Nested(WrapHeader), X25519, Named(Name::Sealed, &Bytes)],
+            Wrap => &[Nested(WrapHeader), X25519, Named(Name::Sealed, &Fixed(86))],
             WrapPayload => &[HASH, HASH],
             PairStart => &[
                 ONE,
