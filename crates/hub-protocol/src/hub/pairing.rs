@@ -1,0 +1,919 @@
+//! SPEC-PAIR-1 and SPEC-PAIR-2 on the device: one pairing attempt between an
+//! enrolled reader (A) and a joiner (B) over the Hub relay, the authority's
+//! approval of the exact enrollment, and the joiner's activation from the
+//! checkpoint it compared in person.
+//!
+//! Each reader feeds the messages it reads from the relay into its attempt
+//! and writes back what the attempt returns. Any failure closes the attempt
+//! for good; a restart is a new attempt with fresh challenges and shares.
+
+use std::{path::Path, string::String, vec, vec::Vec};
+
+use zeroize::Zeroizing;
+
+use super::{
+    Hash, RELAY_TTL,
+    client::{self, Signer},
+    codec, fixed,
+};
+use crate::{
+    Decoder,
+    crypto::{
+        NetworkEntropy, PairingSecret, TryCryptoRng, hkdf_sha256, hmac_sha256, open_wrap, sha256,
+        verify_hmac_sha256,
+    },
+    roster::{
+        Checkpoint, P256, VerifiedRoster,
+        durable::{DurableRoster, Observation, StoreError},
+        signed_successor,
+    },
+    verify::p256_prehash,
+    wire::{Form, Name, View},
+};
+
+const STEPS: usize = 11;
+const ROLE_A: u64 = 1;
+const ROLE_B: u64 = 2;
+const MAX_BODY: usize = 4096;
+const MAX_WRAP: usize = 512;
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// The attempt failed earlier. Start a new one.
+    Closed,
+    Expired,
+    /// A step arrived out of order, or a confirmation before its time.
+    Order,
+    /// A step differs from the one already accepted.
+    Changed,
+    /// A message lacks this reader's own values or contradicts an earlier one.
+    Mismatch,
+    Commitment,
+    Confirmation,
+    Possession,
+    /// The enrolling state is no longer the authority's verified head.
+    Stale,
+    /// The approved enrollment is not yet on the Hub.
+    Pending,
+    Invalid,
+    Crypto,
+    Store,
+}
+
+impl From<crate::Error> for Error {
+    fn from(_: crate::Error) -> Self {
+        Self::Invalid
+    }
+}
+
+impl From<super::Error> for Error {
+    fn from(_: super::Error) -> Self {
+        Self::Invalid
+    }
+}
+
+impl From<crate::roster::Error> for Error {
+    fn from(_: crate::roster::Error) -> Self {
+        Self::Invalid
+    }
+}
+
+impl From<StoreError> for Error {
+    fn from(_: StoreError) -> Self {
+        Self::Store
+    }
+}
+
+impl From<client::Error> for Error {
+    fn from(_: client::Error) -> Self {
+        Self::Invalid
+    }
+}
+
+/// A reader's own public descriptor and the keys it proves possession of.
+pub struct Identity<'a, S> {
+    pub descriptor: &'a [u8],
+    pub signing: &'a S,
+    pub service: &'a S,
+}
+
+/// The endpoint both readers configured locally.
+pub struct Endpoint<'a> {
+    pub origin: &'a str,
+    pub trust: &'a [u8],
+}
+
+/// What both readers compare: three four-digit groups.
+pub type Digits = [u16; 3];
+
+/// The first 39 bits of the SAS bytes, MSB first, as three 13-bit groups
+/// plus 1000.
+pub fn sas_digits(sas: &[u8; 5]) -> Digits {
+    let bits = u64::from_be_bytes([0, 0, 0, sas[0], sas[1], sas[2], sas[3], sas[4]]) >> 1;
+    [2, 1, 0].map(|group| 1000 + ((bits >> (13 * group)) & 0x1fff) as u16)
+}
+
+/// State shared by both roles. Steps hold every message of the attempt,
+/// whoever wrote it, so an exact duplicate replays the saved response.
+struct Attempt {
+    role: u64,
+    deadline: u64,
+    closed: bool,
+    steps: [Option<Vec<u8>>; STEPS],
+    challenge: Hash,
+    secret: Option<PairingSecret>,
+    share: Hash,
+    origin: String,
+    trust: Vec<u8>,
+    descriptor: Vec<u8>,
+    start: Vec<u8>,
+    commitment: Hash,
+    transcript: Vec<u8>,
+    digits: Option<Digits>,
+    // Confirmation keys for roles A and B.
+    keys: Option<Zeroizing<[[u8; 32]; 2]>>,
+    confirmed: bool,
+}
+
+impl Attempt {
+    fn new(
+        role: u64,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        descriptor: &[u8],
+        endpoint: &Endpoint<'_>,
+        now: u64,
+    ) -> Result<Self> {
+        codec().validate(Form::Device, descriptor)?;
+        if !codec().trust_names(endpoint.origin, endpoint.trust)? {
+            return Err(Error::Mismatch);
+        }
+        let challenge = *entropy.key().map_err(|_| Error::Crypto)?;
+        let secret = PairingSecret::generate(entropy).map_err(|_| Error::Crypto)?;
+        Ok(Self {
+            role,
+            deadline: now.checked_add(RELAY_TTL).ok_or(Error::Invalid)?,
+            closed: false,
+            steps: Default::default(),
+            challenge,
+            share: secret.public_key(),
+            secret: Some(secret),
+            origin: endpoint.origin.into(),
+            trust: endpoint.trust.into(),
+            descriptor: descriptor.into(),
+            start: Vec::new(),
+            commitment: [0; 32],
+            transcript: Vec::new(),
+            digits: None,
+            keys: None,
+            confirmed: false,
+        })
+    }
+
+    /// Run `handle` on a peer step and save both the step and its response.
+    fn receive(
+        &mut self,
+        step: usize,
+        message: &[u8],
+        now: u64,
+        handle: impl FnOnce(&mut Self, &[u8]) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.guard(now, |attempt| {
+            let peer_writes = if attempt.role == ROLE_A { 0 } else { 1 };
+            if !(1..=STEPS).contains(&step) || step % 2 != peer_writes {
+                return Err(Error::Order);
+            }
+            if let Some(saved) = &attempt.steps[step - 1] {
+                return if saved == message {
+                    Ok(attempt.steps.get(step).cloned().flatten())
+                } else {
+                    Err(Error::Changed)
+                };
+            }
+            if attempt.steps[..step - 1].iter().any(Option::is_none) {
+                return Err(Error::Order);
+            }
+            let reply = handle(attempt, message)?;
+            attempt.steps[step - 1] = Some(message.into());
+            if let Some(reply) = &reply {
+                attempt.save(step + 1, reply.clone());
+            }
+            Ok(reply)
+        })
+    }
+
+    /// Any failure closes the attempt and drops its secrets.
+    fn guard<T>(&mut self, now: u64, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let result = if now >= self.deadline {
+            Err(Error::Expired)
+        } else {
+            run(self)
+        };
+        if result.is_err() {
+            self.closed = true;
+            self.secret = None;
+            self.keys = None;
+        }
+        result
+    }
+
+    fn save(&mut self, step: usize, message: Vec<u8>) {
+        self.steps[step - 1] = Some(message);
+    }
+
+    fn saved(&self, step: usize) -> Option<Vec<u8>> {
+        self.steps[step - 1].clone()
+    }
+
+    fn hello(&self) -> Result<Vec<u8>> {
+        encode_form(Form::PairingHello, 512, |out| {
+            out.array(4)?;
+            out.uint(Form::PairingHello as u64)?;
+            out.uint(self.role)?;
+            out.bytes(&self.challenge)?;
+            out.raw(&self.descriptor)
+        })
+    }
+
+    fn start(&self) -> Result<View<'_>> {
+        Ok(codec().decode(Form::PairStart, &self.start)?)
+    }
+
+    fn peer(&self, role: u64) -> Result<View<'_>> {
+        let name = if role == ROLE_A {
+            Name::PeerA
+        } else {
+            Name::PeerB
+        };
+        Ok(self.start()?.named(name)?.view(Form::Device))
+    }
+
+    /// Derive the digits and both confirmation keys from the shared secret,
+    /// then forget it. Nothing the peer sends later can change the digits.
+    fn agree(&mut self, peer_share: &Hash) -> Result<()> {
+        let secret = self.secret.take().ok_or(Error::Order)?;
+        let dh = secret.agree(peer_share).map_err(|_| Error::Crypto)?;
+        let (a, b) = if self.role == ROLE_A {
+            (&self.share, peer_share)
+        } else {
+            (peer_share, &self.share)
+        };
+        self.transcript = encode_form(Form::Transcript, self.start.len() + 128, |out| {
+            out.array(4)?;
+            out.raw(&self.start)?;
+            out.bytes(&self.commitment)?;
+            out.bytes(a)?;
+            out.bytes(b)
+        })?;
+        let digest = sha256(&self.transcript);
+        let info = encode_form(Form::SasInfo, 64, |out| {
+            out.array(2)?;
+            out.uint(Form::SasInfo as u64)?;
+            out.bytes(&digest)
+        })?;
+        let mut sas = [0; 5];
+        hkdf_sha256(None, &*dh, &info, &mut sas).map_err(|_| Error::Crypto)?;
+        self.digits = Some(sas_digits(&sas));
+        let mut keys = Zeroizing::new([[0; 32]; 2]);
+        for (key, role) in keys.iter_mut().zip([ROLE_A, ROLE_B]) {
+            let info = encode_form(Form::ConfirmationInfo, 64, |out| {
+                out.array(3)?;
+                out.uint(Form::ConfirmationInfo as u64)?;
+                out.uint(role)?;
+                out.bytes(&digest)
+            })?;
+            hkdf_sha256(None, &*dh, &info, key).map_err(|_| Error::Crypto)?;
+        }
+        self.keys = Some(keys);
+        Ok(())
+    }
+
+    fn confirmation_input(&self, role: u64) -> Result<Vec<u8>> {
+        encode_form(Form::ConfirmationInput, self.transcript.len() + 16, |out| {
+            out.array(4)?;
+            out.uint(Form::ConfirmationInput as u64)?;
+            out.uint(role)?;
+            out.raw(&self.transcript)?;
+            out.uint(1)
+        })
+    }
+
+    fn confirmation(&self) -> Result<Vec<u8>> {
+        let keys = self.keys.as_ref().ok_or(Error::Order)?;
+        let mac = hmac_sha256(
+            &keys[(self.role - 1) as usize],
+            &self.confirmation_input(self.role)?,
+        );
+        b32(&mac)
+    }
+
+    fn check_confirmation(&self, message: &[u8]) -> Result<()> {
+        let peer = 3 - self.role;
+        let keys = self.keys.as_ref().ok_or(Error::Order)?;
+        let mac = read_b32(message)?;
+        if !verify_hmac_sha256(
+            &keys[(peer - 1) as usize],
+            &self.confirmation_input(peer)?,
+            &mac,
+        ) {
+            return Err(Error::Confirmation);
+        }
+        Ok(())
+    }
+
+    fn possession<S: Signer>(&self, identity: &Identity<'_, S>) -> Result<Vec<u8>> {
+        let signing = identity.signing.sign_prehash(&sha256(&purpose(
+            Form::SigningPossession,
+            self.role,
+            &self.transcript,
+        )?));
+        let service = identity.service.sign_prehash(&sha256(&purpose(
+            Form::ServicePossession,
+            self.role,
+            &self.transcript,
+        )?));
+        encode(160, |out| {
+            out.array(2)?;
+            out.bytes(&signing)?;
+            out.bytes(&service)
+        })
+    }
+
+    fn check_possession(&self, role: u64, message: &[u8]) -> Result<()> {
+        prove_possession(
+            &self.peer(role)?,
+            role,
+            &self.transcript,
+            &read_possession(message)?,
+        )
+    }
+
+    /// The attestation both readers can build once both possession steps
+    /// are in: T, both confirmations, then signing and service proofs.
+    fn attestation(&self) -> Result<Vec<u8>> {
+        let step = |index: usize| self.steps[index - 1].as_deref().ok_or(Error::Order);
+        let [sign_a, service_a] = read_possession(step(9)?)?;
+        let [sign_b, service_b] = read_possession(step(10)?)?;
+        let (confirm_a, confirm_b) = (read_b32(step(7)?)?, read_b32(step(8)?)?);
+        encode_form(
+            Form::EnrollmentAttestation,
+            self.transcript.len() + 512,
+            |out| {
+                out.array(8)?;
+                out.uint(Form::EnrollmentAttestation as u64)?;
+                out.raw(&self.transcript)?;
+                out.bytes(&confirm_a)?;
+                out.bytes(&confirm_b)?;
+                for proof in [sign_a, sign_b, service_a, service_b] {
+                    out.bytes(&proof)?;
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+/// The enrolled reader. It opens the attempt, freezes the start array from
+/// its durable checkpoint and finally relays the signed enrollment evidence.
+pub struct Inviter<'a, S> {
+    attempt: Attempt,
+    head: VerifiedRoster,
+    identity: Identity<'a, S>,
+}
+
+impl<'a, S: Signer> Inviter<'a, S> {
+    /// Returns the attempt and its step 1 hello.
+    pub fn open(
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        roster: &DurableRoster,
+        identity: Identity<'a, S>,
+        endpoint: &Endpoint<'_>,
+        now: u64,
+    ) -> Result<(Self, Vec<u8>)> {
+        let head = roster.verified()?;
+        if !head.lists(identity.descriptor)? {
+            return Err(Error::Mismatch);
+        }
+        let mut attempt = Attempt::new(ROLE_A, entropy, identity.descriptor, endpoint, now)?;
+        let hello = attempt.hello()?;
+        attempt.save(1, hello.clone());
+        Ok((
+            Self {
+                attempt,
+                head,
+                identity,
+            },
+            hello,
+        ))
+    }
+
+    /// Feed an even step read from the relay. Returns the next step to write.
+    pub fn receive(&mut self, step: usize, message: &[u8], now: u64) -> Result<Option<Vec<u8>>> {
+        let head = &self.head;
+        let identity = &self.identity;
+        self.attempt
+            .receive(step, message, now, |attempt, message| match step {
+                2 => inviter_start(attempt, head, message).map(Some),
+                4 => {
+                    attempt.commitment = read_b32(message)?;
+                    b32(&attempt.share).map(Some)
+                }
+                6 => {
+                    let share = read_b32(message)?;
+                    if commitment(&attempt.start, &share)? != attempt.commitment {
+                        return Err(Error::Commitment);
+                    }
+                    attempt.agree(&share)?;
+                    Ok(None)
+                }
+                8 => {
+                    attempt.check_confirmation(message)?;
+                    attempt.possession(identity).map(Some)
+                }
+                10 => {
+                    attempt.check_possession(ROLE_B, message)?;
+                    attempt.save(10, message.into());
+                    evidence(attempt, head, identity).map(Some)
+                }
+                _ => Err(Error::Order),
+            })
+    }
+
+    /// The reader confirmed that both screens show the same digits. Returns
+    /// step 7.
+    pub fn confirm(&mut self, now: u64) -> Result<Vec<u8>> {
+        self.attempt.guard(now, |attempt| {
+            if let Some(saved) = attempt.saved(7) {
+                return Ok(saved);
+            }
+            if attempt.steps[..6].iter().any(Option::is_none) {
+                return Err(Error::Order);
+            }
+            let confirmation = attempt.confirmation()?;
+            attempt.save(7, confirmation.clone());
+            Ok(confirmation)
+        })
+    }
+
+    pub fn digits(&self) -> Option<Digits> {
+        self.attempt.digits
+    }
+}
+
+/// Step 3: freeze the start array from A's verified head and B's hello.
+fn inviter_start(attempt: &mut Attempt, head: &VerifiedRoster, hello: &[u8]) -> Result<Vec<u8>> {
+    let hello = codec().decode(Form::PairingHello, hello)?;
+    if hello.field(0)?.uint()? != ROLE_B {
+        return Err(Error::Mismatch);
+    }
+    let at = head.checkpoint();
+    let start = encode_form(Form::PairStart, 2048, |out| {
+        out.array(15)?;
+        for value in [Form::PairStart as u64, 1, 1] {
+            out.uint(value)?;
+        }
+        out.bytes(&attempt.challenge)?;
+        out.raw(hello.field(1)?.encoded())?;
+        out.uint(ROLE_A)?;
+        out.uint(ROLE_B)?;
+        out.text(&attempt.origin)?;
+        out.raw(&attempt.trust)?;
+        out.bytes(&at.collection)?;
+        out.bytes(&at.head)?;
+        out.uint(at.version)?;
+        out.uint(at.epoch)?;
+        out.raw(&attempt.descriptor)?;
+        out.raw(hello.field(2)?.encoded())
+    })?;
+    attempt.start = start.clone();
+    Ok(start)
+}
+
+/// Step 11: the enrollment attestation, the exact proposed core and A's
+/// signature over both.
+fn evidence<S: Signer>(
+    attempt: &Attempt,
+    head: &VerifiedRoster,
+    identity: &Identity<'_, S>,
+) -> Result<Vec<u8>> {
+    let attestation = attempt.attestation()?;
+    let mut core = vec![0; MAX_BODY];
+    let joiner = attempt.peer(ROLE_B)?.encoded().to_vec();
+    let core = head.add_core(&joiner, &mut core)?;
+    let approval = encode_form(Form::EnrollApproval, attestation.len() + 64, |out| {
+        out.array(3)?;
+        out.uint(Form::EnrollApproval as u64)?;
+        out.raw(&attestation)?;
+        out.bytes(&sha256(core))
+    })?;
+    let signature = identity.signing.sign_prehash(&sha256(&approval));
+    encode(approval.len() + 80, |out| {
+        out.array(2)?;
+        out.raw(&approval)?;
+        out.bytes(&signature)
+    })
+}
+
+/// The joiner. It checks that the start array carries its own values, sends
+/// its commitment before it learns A's share, and activates only from an
+/// authority-signed enrollment of its exact descriptor.
+pub struct Joiner<'a, S> {
+    attempt: Attempt,
+    identity: Identity<'a, S>,
+    wrap_secret: &'a [u8; 32],
+    candidate: Option<Hash>,
+}
+
+/// A collection key, wiped when dropped.
+pub type Secret = Zeroizing<[u8; 32]>;
+
+/// An activated joiner: its durable roster pinned through the compared
+/// checkpoint, and the keys from its committed wrap.
+pub struct Active {
+    pub roster: DurableRoster,
+    pub id_key: Secret,
+    pub content_key: Secret,
+}
+
+impl<'a, S: Signer> Joiner<'a, S> {
+    pub fn open(
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        identity: Identity<'a, S>,
+        wrap_secret: &'a [u8; 32],
+        endpoint: &Endpoint<'_>,
+        now: u64,
+    ) -> Result<Self> {
+        Ok(Self {
+            attempt: Attempt::new(ROLE_B, entropy, identity.descriptor, endpoint, now)?,
+            identity,
+            wrap_secret,
+            candidate: None,
+        })
+    }
+
+    /// Feed an odd step read from the relay. Returns the next step to write.
+    pub fn receive(&mut self, step: usize, message: &[u8], now: u64) -> Result<Option<Vec<u8>>> {
+        let identity = &self.identity;
+        let candidate = &mut self.candidate;
+        self.attempt
+            .receive(step, message, now, |attempt, message| match step {
+                1 => {
+                    let hello = codec().decode(Form::PairingHello, message)?;
+                    if hello.field(0)?.uint()? != ROLE_A {
+                        return Err(Error::Mismatch);
+                    }
+                    attempt.hello().map(Some)
+                }
+                3 => {
+                    joiner_start(attempt, message)?;
+                    attempt.start = message.into();
+                    attempt.commitment = commitment(message, &attempt.share)?;
+                    b32(&attempt.commitment).map(Some)
+                }
+                5 => {
+                    attempt.agree(&read_b32(message)?)?;
+                    b32(&attempt.share).map(Some)
+                }
+                7 => {
+                    attempt.check_confirmation(message)?;
+                    if !attempt.confirmed {
+                        return Ok(None);
+                    }
+                    attempt.confirmation().map(Some)
+                }
+                9 => {
+                    attempt.check_possession(ROLE_A, message)?;
+                    attempt.possession(identity).map(Some)
+                }
+                11 => {
+                    let (approval, signature) = read_evidence(message)?;
+                    if approval.field(0)?.encoded() != attempt.attestation()? {
+                        return Err(Error::Mismatch);
+                    }
+                    let signing = fixed(attempt.peer(ROLE_A)?.named(Name::Signing)?)?;
+                    if !p256_prehash(&signing, &sha256(approval.encoded()), &signature) {
+                        return Err(Error::Possession);
+                    }
+                    *candidate = Some(fixed(approval.field(1)?)?);
+                    Ok(None)
+                }
+                _ => Err(Error::Order),
+            })
+    }
+
+    /// The reader confirmed that both screens show the same digits. Returns
+    /// step 8 once A's confirmation (step 7) has been verified.
+    pub fn confirm(&mut self, now: u64) -> Result<Option<Vec<u8>>> {
+        self.attempt.guard(now, |attempt| {
+            if let Some(saved) = attempt.saved(8) {
+                return Ok(Some(saved));
+            }
+            if attempt.steps[..6].iter().any(Option::is_none) {
+                return Err(Error::Order);
+            }
+            attempt.confirmed = true;
+            if attempt.steps[6].is_none() {
+                return Ok(None);
+            }
+            let confirmation = attempt.confirmation()?;
+            attempt.save(8, confirmation.clone());
+            Ok(Some(confirmation))
+        })
+    }
+
+    pub fn digits(&self) -> Option<Digits> {
+        self.attempt.digits
+    }
+
+    /// Verify a full roster/read reply from genesis through the compared
+    /// checkpoint and the approved enrollment, open the committed wrap, and
+    /// only then save the chain to `directory`.
+    pub fn activate(&self, directory: &Path, chain: &[u8], wrap: &[u8]) -> Result<Active> {
+        let candidate = self
+            .candidate
+            .filter(|_| !self.attempt.closed)
+            .ok_or(Error::Order)?;
+        let start = self.attempt.start()?;
+        let pinned = Checkpoint {
+            collection: fixed(start.field(8)?)?,
+            head: fixed(start.field(9)?)?,
+            version: start.field(10)?.uint()?,
+            epoch: start.field(11)?.uint()?,
+        };
+        let chain = client::chain(chain)?;
+        let genesis = chain.genesis.ok_or(Error::Invalid)?;
+        let mut states = vec![
+            VerifiedRoster::genesis(P256::HOST, &pinned.collection, genesis)
+                .map_err(|_| Error::Mismatch)?,
+        ];
+        for successor in &chain.successors {
+            let next = states[states.len() - 1].advance(successor)?;
+            states.push(next);
+        }
+        let index = usize::try_from(pinned.version).map_err(|_| Error::Invalid)?;
+        let (at_pin, enrolled) = match (states.get(index), states.get(index + 1)) {
+            (Some(at_pin), Some(enrolled)) => (at_pin, enrolled),
+            (Some(at_pin), None) if at_pin.checkpoint() == pinned => return Err(Error::Pending),
+            _ => return Err(Error::Mismatch),
+        };
+        let descriptor = self.identity.descriptor;
+        let head = &states[states.len() - 1];
+        // The digits covered the pinned checkpoint, not A's candidate core, so
+        // the Hub history must match both.
+        if at_pin.checkpoint() != pinned
+            || enrolled.core_hash() != Some(candidate)
+            || !enrolled.lists(descriptor)?
+            || !head.lists(descriptor)?
+        {
+            return Err(Error::Mismatch);
+        }
+
+        let id: [u8; 16] = fixed(codec().decode(Form::Device, descriptor)?.named(Name::Id)?)?;
+        let parsed = codec().decode(Form::Wrap, wrap)?;
+        let header = parsed.field(0)?.view(Form::WrapHeader);
+        let issuing = usize::try_from(header.field(1)?.uint()?).map_err(|_| Error::Invalid)?;
+        head.verify_wrap(states.get(issuing).ok_or(Error::Mismatch)?, &id, wrap)?;
+        let (id_key, content_key) = open_committed(self.wrap_secret, parsed)?;
+
+        let mut roster = DurableRoster::initialize(directory, &pinned.collection, genesis)?;
+        for successor in &chain.successors {
+            if roster.observe(successor)? != Observation::Adopted {
+                return Err(Error::Store);
+            }
+        }
+        Ok(Active {
+            roster,
+            id_key,
+            content_key,
+        })
+    }
+}
+
+/// Step 3 on B: its own challenge, descriptor and endpoint, and A's values
+/// exactly as A's hello offered them. The checkpoint stays provisional.
+fn joiner_start(attempt: &Attempt, start: &[u8]) -> Result<()> {
+    let start = codec().decode(Form::PairStart, start)?;
+    let hello = codec().decode(
+        Form::PairingHello,
+        attempt.steps[0].as_deref().ok_or(Error::Order)?,
+    )?;
+    let own = start.field(2)?.encoded() == hello.field(1)?.encoded()
+        && start.field(3)?.bytes()? == attempt.challenge
+        && start.named(Name::Origin)?.text()? == attempt.origin
+        && start.named(Name::Trust)?.encoded() == attempt.trust
+        && start.named(Name::PeerA)?.encoded() == hello.field(2)?.encoded()
+        && start.named(Name::PeerB)?.encoded() == attempt.descriptor;
+    if !own {
+        return Err(Error::Mismatch);
+    }
+    Ok(())
+}
+
+/// What the authority publishes for one approved enrollment.
+pub struct Package {
+    pub successor: Vec<u8>,
+    pub wrap: Vec<u8>,
+}
+
+/// The authority's separate approval of relayed evidence (step 11). It
+/// checks its own endpoint and current checkpoint, the enrolled peer's
+/// signature and both readers' possession proofs, then signs exactly the
+/// proposed core and saves the successor before anything is published.
+/// The confirmation MACs need the pairing secret, so only the two readers
+/// can check them.
+#[allow(clippy::too_many_arguments)]
+pub fn approve<S: Signer>(
+    roster: &mut DurableRoster,
+    endpoint: &Endpoint<'_>,
+    evidence: &[u8],
+    entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+    id_key: &[u8; 32],
+    content_key: &[u8; 32],
+    signing: &S,
+) -> Result<Package> {
+    let (approval, signature) = read_evidence(evidence)?;
+    let attestation = approval.field(0)?.view(Form::EnrollmentAttestation);
+    let transcript = attestation.field(0)?.view(Form::Transcript);
+    let start = transcript.field(0)?.view(Form::PairStart);
+    if start.named(Name::Origin)?.text()? != endpoint.origin
+        || start.named(Name::Trust)?.encoded() != endpoint.trust
+    {
+        return Err(Error::Mismatch);
+    }
+    let head = roster.verified()?;
+    let at = head.checkpoint();
+    if fixed::<32>(start.field(8)?)? != at.collection
+        || fixed::<32>(start.field(9)?)? != at.head
+        || start.field(10)?.uint()? != at.version
+        || start.field(11)?.uint()? != at.epoch
+    {
+        return Err(Error::Stale);
+    }
+    let peer_a = start.named(Name::PeerA)?.view(Form::Device);
+    let peer_b = start.named(Name::PeerB)?.view(Form::Device);
+    if !head.lists(peer_a.encoded())? {
+        return Err(Error::Mismatch);
+    }
+    let signing_a = fixed(peer_a.named(Name::Signing)?)?;
+    if !p256_prehash(&signing_a, &sha256(approval.encoded()), &signature) {
+        return Err(Error::Possession);
+    }
+    let proof = |index| fixed::<64>(attestation.field(index)?);
+    let transcript = transcript.encoded();
+    prove_possession(&peer_a, ROLE_A, transcript, &[proof(3)?, proof(5)?])?;
+    prove_possession(&peer_b, ROLE_B, transcript, &[proof(4)?, proof(6)?])?;
+
+    let (mut body, mut wrap) = (vec![0; MAX_BODY], vec![0; MAX_WRAP]);
+    let add = head.add_device(
+        peer_b.encoded(),
+        entropy,
+        id_key,
+        content_key,
+        &mut body,
+        &mut wrap,
+    )?;
+    let core = codec().decode(Form::SignedBody, add.body)?.field(0)?;
+    if sha256(core.encoded()) != fixed::<32>(approval.field(1)?)? {
+        return Err(Error::Mismatch);
+    }
+    let body = add.body;
+    roster.stage(|_| {
+        let signature = signing.sign_prehash(&sha256(body));
+        let mut out = vec![0; body.len() + 80];
+        let len = signed_successor(body, &signature, &mut out)
+            .map_err(|error| StoreError::Protocol(error.into()))?
+            .len();
+        out.truncate(len);
+        Ok(out)
+    })?;
+    Ok(Package {
+        successor: roster.retry()?.ok_or(Error::Store)?.into(),
+        wrap: add.wrap.into(),
+    })
+}
+
+fn open_committed(secret: &[u8; 32], wrap: View<'_>) -> Result<(Secret, Secret)> {
+    let header = wrap.field(0)?.encoded();
+    let mut info = header.to_vec();
+    // Wrap info is the header under its own tag, the second byte.
+    info[1] = Form::WrapInfo as u8;
+    let sealed = wrap.named(Name::Sealed)?.bytes()?;
+    let (ciphertext, tag) = sealed.split_at(sealed.len() - 16);
+    let mut payload = Zeroizing::new([0; 70]);
+    payload.copy_from_slice(ciphertext);
+    open_wrap(
+        secret,
+        &fixed(wrap.field(1)?)?,
+        &info,
+        header,
+        tag.try_into().map_err(|_| Error::Invalid)?,
+        &mut payload[..],
+    )
+    .map_err(|_| Error::Crypto)?;
+    let payload = codec().decode(Form::WrapPayload, &payload[..])?;
+    Ok((
+        Zeroizing::new(fixed(payload.field(0)?)?),
+        Zeroizing::new(fixed(payload.field(1)?)?),
+    ))
+}
+
+fn encode_form(
+    form: Form,
+    capacity: usize,
+    write: impl FnOnce(&mut crate::Encoder<'_>) -> core::result::Result<(), crate::Error>,
+) -> Result<Vec<u8>> {
+    Ok(super::encode_form(form, capacity, write)?)
+}
+
+fn encode(
+    capacity: usize,
+    write: impl FnOnce(&mut crate::Encoder<'_>) -> core::result::Result<(), crate::Error>,
+) -> Result<Vec<u8>> {
+    Ok(super::encode(capacity, write)?)
+}
+
+fn b32(value: &Hash) -> Result<Vec<u8>> {
+    encode(34, |out| out.bytes(value))
+}
+
+fn read_b32(message: &[u8]) -> Result<Hash> {
+    let mut input = Decoder::new(message);
+    let value = *input.fixed::<32>()?;
+    if !input.remaining().is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok(value)
+}
+
+fn read_possession(message: &[u8]) -> Result<[[u8; 64]; 2]> {
+    let mut input = Decoder::new(message);
+    if input.array(2)? != 2 {
+        return Err(Error::Invalid);
+    }
+    let proofs = [*input.fixed::<64>()?, *input.fixed::<64>()?];
+    if !input.remaining().is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok(proofs)
+}
+
+/// Step 11 is [enroll approval, enrolled peer's signature].
+fn read_evidence(evidence: &[u8]) -> Result<(View<'_>, [u8; 64])> {
+    let mut input = Decoder::new(evidence);
+    if input.array(2)? != 2 {
+        return Err(Error::Invalid);
+    }
+    let approval = codec().take(Form::EnrollApproval, &mut input)?;
+    let signature = *input.fixed::<64>()?;
+    if !input.remaining().is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok((approval, signature))
+}
+
+/// [purpose, role, T] for the possession proofs.
+fn purpose(form: Form, role: u64, transcript: &[u8]) -> Result<Vec<u8>> {
+    encode_form(form, transcript.len() + 16, |out| {
+        out.array(3)?;
+        out.uint(form as u64)?;
+        out.uint(role)?;
+        out.raw(transcript)
+    })
+}
+
+/// SHA-256 of [commitment purpose, start, B share].
+fn commitment(start: &[u8], share: &Hash) -> Result<Hash> {
+    let bytes = encode_form(Form::PairCommitment, start.len() + 48, |out| {
+        out.array(3)?;
+        out.uint(Form::PairCommitment as u64)?;
+        out.raw(start)?;
+        out.bytes(share)
+    })?;
+    Ok(sha256(&bytes))
+}
+
+/// Check [signing proof, service proof] against the peer's descriptor keys.
+fn prove_possession(
+    peer: &View<'_>,
+    role: u64,
+    transcript: &[u8],
+    proofs: &[[u8; 64]; 2],
+) -> Result<()> {
+    for ((name, form), proof) in [
+        (Name::Signing, Form::SigningPossession),
+        (Name::Service, Form::ServicePossession),
+    ]
+    .into_iter()
+    .zip(proofs)
+    {
+        let key = fixed(peer.named(name)?)?;
+        if !p256_prehash(&key, &sha256(&purpose(form, role, transcript)?), proof) {
+            return Err(Error::Possession);
+        }
+    }
+    Ok(())
+}

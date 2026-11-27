@@ -229,6 +229,34 @@ pub fn roster_read(after: Option<&Hash>) -> Vec<u8> {
     }
 }
 
+/// A pairing/relay request: write `message` at `step`, or read it with None.
+pub fn relay(attempt: &Id, step: usize, message: Option<&[u8]>) -> Result<Vec<u8>> {
+    Ok(encode(message.map_or(0, <[u8]>::len) + 32, |out| {
+        out.array(3)?;
+        out.bytes(attempt)?;
+        out.uint(step as u64)?;
+        match message {
+            Some(message) => out.bytes(message),
+            None => out.null(),
+        }
+    })?)
+}
+
+/// A relay read reply: the step's message, or None while it is unwritten.
+pub fn relay_message(reply: &[u8]) -> Result<Option<&[u8]>> {
+    let mut input = Decoder::new(reply);
+    let message = if input.next()? == 0xf6 {
+        input.null()?;
+        None
+    } else {
+        Some(input.bytes(super::MAX_RELAY_MESSAGE)?)
+    };
+    if !input.remaining().is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok(message)
+}
+
 pub fn roster_commit(signed: &[u8]) -> Vec<u8> {
     [&[0x81][..], signed].concat()
 }

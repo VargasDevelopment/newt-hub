@@ -1,0 +1,775 @@
+#![cfg(all(feature = "client-crypto", feature = "host-verify"))]
+
+#[allow(dead_code)]
+mod support;
+
+use std::path::Path;
+
+use newt_hub_protocol::{
+    crypto::sha256,
+    hub::{
+        Id, Operation, RELAY_TTL,
+        client::{self, Client, Outcome, Signer},
+        pairing::{Endpoint, Error, Identity, Inviter, Joiner, approve, sas_digits},
+    },
+    roster::{
+        durable::{DurableRoster, Observation},
+        signed_successor,
+    },
+};
+use support::hub::*;
+
+const ATTEMPT: Id = [9; 16];
+const C: Id = [7; 16];
+const B_WRAP_PUBLIC: &str = "3948cfe0ad1ddb695d780e59077195da6c56506b027329794ab02bca80815c4d";
+// RFC 7748 Section 6.1 Alice key pair, C's synthetic wrap keys.
+const C_WRAP: &str = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+const C_WRAP_PUBLIC: &str = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+const ID_KEY: [u8; 32] = [1; 32];
+const CONTENT_KEY: [u8; 32] = [2; 32];
+const START: u64 = 1_000_000;
+
+fn descriptor(id: Id, signing: &Key, service: &Key, wrap: &str) -> Vec<u8> {
+    cbor(|out| {
+        out.array(5)?;
+        out.bytes(&id)?;
+        out.uint(2)?;
+        out.bytes(&signing.public())?;
+        out.bytes(&service.public())?;
+        out.bytes(&hex(wrap))
+    })
+}
+
+fn secret(text: &str) -> [u8; 32] {
+    hex(text).try_into().unwrap()
+}
+
+fn chain(genesis: &[u8], successors: &[&[u8]]) -> Vec<u8> {
+    cbor(|out| {
+        out.array(2)?;
+        out.raw(genesis)?;
+        out.array(successors.len())?;
+        successors
+            .iter()
+            .try_for_each(|successor| out.raw(successor))
+    })
+}
+
+fn flip_last(mut message: Vec<u8>) -> Vec<u8> {
+    *message.last_mut().unwrap() ^= 1;
+    message
+}
+
+fn persisted(directory: &Path) -> bool {
+    directory.join("roster.state").exists()
+}
+
+/// The genesis authority A (keys 1 and 2) and joiner B (keys 3 and 4).
+struct Cast {
+    genesis: Vec<u8>,
+    _dir: Scratch,
+    keys: [Key; 4],
+    a: Vec<u8>,
+    b: Vec<u8>,
+    b_wrap: [u8; 32],
+    trust: Vec<u8>,
+}
+
+impl Cast {
+    /// The cast and A's durable roster at genesis.
+    fn new() -> (Self, DurableRoster) {
+        let genesis = fixture("genesis");
+        let dir = Scratch::new();
+        let roster = DurableRoster::initialize(&dir.0, &sha256(&genesis), &genesis).unwrap();
+        let keys = [1, 2, 3, 4].map(Key::new);
+        let b = descriptor(B, &keys[2], &keys[3], B_WRAP_PUBLIC);
+        let cast = Self {
+            genesis,
+            _dir: dir,
+            keys,
+            a: vector("Device", 0),
+            b,
+            b_wrap: secret(B_WRAP),
+            trust: ca(),
+        };
+        (cast, roster)
+    }
+
+    fn endpoint(&self) -> Endpoint<'_> {
+        Endpoint {
+            origin: ORIGIN,
+            trust: &self.trust,
+        }
+    }
+
+    fn readers(
+        &self,
+        roster: &DurableRoster,
+        seed: u64,
+    ) -> (Inviter<'_, Key>, Vec<u8>, Joiner<'_, Key>) {
+        let (a, hello) = Inviter::open(
+            &mut fresh(seed),
+            roster,
+            Identity {
+                descriptor: &self.a,
+                signing: &self.keys[0],
+                service: &self.keys[1],
+            },
+            &self.endpoint(),
+            START,
+        )
+        .unwrap();
+        let b = Joiner::open(
+            &mut fresh(seed + 1),
+            Identity {
+                descriptor: &self.b,
+                signing: &self.keys[2],
+                service: &self.keys[3],
+            },
+            &self.b_wrap,
+            &self.endpoint(),
+            START,
+        )
+        .unwrap();
+        (a, hello, b)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Stop {
+    At(usize, Error),
+    /// The readers saw different digits, so neither confirmed.
+    Digits,
+}
+
+/// A relay's change to one message in transit.
+type Substitute<'a> = Box<dyn Fn(Vec<u8>) -> Vec<u8> + 'a>;
+
+struct Run {
+    sent: Vec<Vec<u8>>,
+    next: Option<Vec<u8>>,
+}
+
+/// Carry each step through `relay`, which may change it in transit, to its
+/// reader until step `last`. Readers confirm only when their digits match.
+/// With `twice`, every step is delivered again and must replay its response.
+fn exchange<S: Signer>(
+    a: &mut Inviter<'_, S>,
+    b: &mut Joiner<'_, S>,
+    hello: Vec<u8>,
+    last: usize,
+    twice: bool,
+    mut relay: impl FnMut(usize, Vec<u8>) -> Vec<u8>,
+) -> Result<Run, Stop> {
+    let mut sent = Vec::new();
+    let mut next = Some(hello);
+    for step in 1..=last {
+        if step == 7 {
+            if a.digits() != b.digits() {
+                return Err(Stop::Digits);
+            }
+            assert_eq!(b.confirm(START), Ok(None));
+            next = Some(a.confirm(START).map_err(|error| Stop::At(7, error))?);
+        }
+        let message = relay(step, next.take().expect("the writer has a message"));
+        let mut deliver = || {
+            if step % 2 == 1 {
+                b.receive(step, &message, START)
+            } else {
+                a.receive(step, &message, START)
+            }
+        };
+        let reply = deliver().map_err(|error| Stop::At(step, error))?;
+        if twice {
+            assert_eq!(deliver(), Ok(reply.clone()), "replay of step {step}");
+        }
+        sent.push(message);
+        next = reply;
+    }
+    Ok(Run { sent, next })
+}
+
+fn put(net: &mut Net, client: &Client<Key>, step: usize, message: &[u8]) {
+    let request = client::relay(&ATTEMPT, step, Some(message)).unwrap();
+    client.call(net, Operation::Relay, &request).unwrap();
+}
+
+fn get(net: &mut Net, client: &Client<Key>, step: usize) -> Vec<u8> {
+    let request = client::relay(&ATTEMPT, step, None).unwrap();
+    let reply = client.call(net, Operation::Relay, &request).unwrap();
+    client::relay_message(&reply).unwrap().unwrap().to_vec()
+}
+
+#[test]
+fn digits_match_the_independent_sas_vector() {
+    let sas = include_str!("fixtures/derivations.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix("sas-bytes "))
+        .map(hex)
+        .unwrap();
+    assert_eq!(sas_digits(&sas.try_into().unwrap()), [8910, 1142, 2138]);
+    assert_eq!(sas_digits(&[0; 5]), [1000; 3]);
+    assert_eq!(sas_digits(&[0xff; 5]), [9191; 3]);
+}
+
+// TEST-S5-01. A and B run every step through the Hub relay and compare the
+// same digits. The authority's signed add carries B's wrap; B verifies the
+// chain through the compared checkpoint, opens the wrap and only then saves.
+#[test]
+fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpoint() {
+    let (cast, mut roster) = Cast::new();
+    let mut net = Net::new(ORIGIN);
+    let collection = net.hub.install_collection(&cast.genesis).unwrap();
+    let client_a = net.device(collection, A, 2);
+    let dir_b = Scratch::new();
+    {
+        let (mut a, hello, mut b) = cast.readers(&roster, 1);
+        put(&mut net, &client_a, 1, &hello);
+        let grant = net
+            .hub
+            .issue_pairing_grant(collection, ATTEMPT, cast.keys[3].public(), net.now)
+            .unwrap();
+        let client_b = Client::new(ORIGIN, &cast.trust, grant, collection, Key::new(4)).unwrap();
+        // Each writer polls the previous step, then writes its own.
+        for step in 1..=11 {
+            let joiner_reads = step % 2 == 1;
+            let client = if joiner_reads { &client_b } else { &client_a };
+            let message = get(&mut net, client, step);
+            let mut reply = if joiner_reads {
+                b.receive(step, &message, net.now)
+            } else {
+                a.receive(step, &message, net.now)
+            }
+            .unwrap();
+            if step == 6 {
+                let digits = a.digits().unwrap();
+                assert_eq!(b.digits(), Some(digits));
+                assert!(digits.iter().all(|group| (1000..=9191).contains(group)));
+                assert_eq!(b.confirm(net.now), Ok(None));
+                reply = Some(a.confirm(net.now).unwrap());
+            }
+            if let Some(reply) = reply {
+                put(&mut net, client, step + 1, &reply);
+            }
+        }
+
+        // Before the authority approves, B has nothing to activate.
+        let reply = client_a
+            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .unwrap();
+        assert_eq!(
+            b.activate(&dir_b.0, &reply, &[]).err(),
+            Some(Error::Pending)
+        );
+        assert!(!persisted(&dir_b.0));
+
+        let evidence = get(&mut net, &client_a, 11);
+        let package = approve(
+            &mut roster,
+            &cast.endpoint(),
+            &evidence,
+            &mut fresh(9),
+            &ID_KEY,
+            &CONTENT_KEY,
+            &cast.keys[0],
+        )
+        .unwrap();
+        let commit = client::roster_commit(&package.successor);
+        let head = roster
+            .verified()
+            .unwrap()
+            .advance(&package.successor)
+            .unwrap()
+            .checkpoint();
+        assert_eq!(
+            client_a.mutate(&mut net, Operation::RosterCommit, &commit),
+            Ok(Outcome::Committed(head.head))
+        );
+        assert_eq!(
+            roster.observe(&package.successor).unwrap(),
+            Observation::Adopted
+        );
+
+        // The Hub now lists B, so B can hold a device grant.
+        let device_b = net.device(collection, B, 4);
+        let reply = device_b
+            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .unwrap();
+        let active = b.activate(&dir_b.0, &reply, &package.wrap).unwrap();
+        assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
+        assert_eq!(active.roster.verified().unwrap().checkpoint(), head);
+    }
+    // The saved chain survives a restart.
+    let reopened = DurableRoster::open(&dir_b.0, &collection).unwrap();
+    assert_eq!(
+        reopened.verified().unwrap().checkpoint(),
+        roster.verified().unwrap().checkpoint()
+    );
+}
+
+// TEST-S5-01. B is an ordinary member and invites C. B cannot approve, and C
+// cannot activate before the authority separately approves the exact core.
+// A forged, stale or tampered approval is refused, and C refuses a Hub
+// history that differs from the checkpoint it compared.
+#[test]
+fn a_nonauthority_peer_relays_evidence_for_separate_authority_approval() {
+    let genesis = fixture("genesis");
+    let first_add = fixture("first-add");
+    let collection = sha256(&genesis);
+    let (dir_a, dir_b, dir_c) = (Scratch::new(), Scratch::new(), Scratch::new());
+    let mut roster_a = DurableRoster::initialize(&dir_a.0, &collection, &genesis).unwrap();
+    let mut roster_b = DurableRoster::initialize(&dir_b.0, &collection, &genesis).unwrap();
+    for roster in [&mut roster_a, &mut roster_b] {
+        assert_eq!(roster.observe(&first_add).unwrap(), Observation::Adopted);
+    }
+    let [k1, k3, k4, k7, k8] = [1, 3, 4, 7, 8].map(Key::new);
+    let trust = ca();
+    let endpoint = Endpoint {
+        origin: ORIGIN,
+        trust: &trust,
+    };
+    let b_descriptor = descriptor(B, &k3, &k4, B_WRAP_PUBLIC);
+    let c_descriptor = descriptor(C, &k7, &k8, C_WRAP_PUBLIC);
+    let c_wrap = secret(C_WRAP);
+    let (mut b, hello) = Inviter::open(
+        &mut fresh(1),
+        &roster_b,
+        Identity {
+            descriptor: &b_descriptor,
+            signing: &k3,
+            service: &k4,
+        },
+        &endpoint,
+        START,
+    )
+    .unwrap();
+    let mut c = Joiner::open(
+        &mut fresh(2),
+        Identity {
+            descriptor: &c_descriptor,
+            signing: &k7,
+            service: &k8,
+        },
+        &c_wrap,
+        &endpoint,
+        START,
+    )
+    .unwrap();
+    let run = exchange(&mut b, &mut c, hello, 10, false, |_, message| message).unwrap();
+    let evidence = &run.next.unwrap();
+    // Without the relayed evidence C has no approved core to look for.
+    assert_eq!(
+        c.activate(&dir_c.0, &chain(&genesis, &[&first_add]), &[])
+            .err(),
+        Some(Error::Order)
+    );
+    assert_eq!(c.receive(11, evidence, START), Ok(None));
+    let approve_with = |roster: &mut DurableRoster, evidence: &[u8], key: &Key| {
+        approve(
+            roster,
+            &endpoint,
+            evidence,
+            &mut fresh(5),
+            &ID_KEY,
+            &CONTENT_KEY,
+            key,
+        )
+    };
+
+    assert_eq!(
+        c.activate(&dir_c.0, &chain(&genesis, &[&first_add]), &[])
+            .err(),
+        Some(Error::Pending)
+    );
+    // B is no authority, so its signature cannot make the add.
+    assert!(approve_with(&mut roster_b, evidence, &k3).is_err());
+    assert_eq!(roster_b.retry().unwrap(), None);
+
+    // B, a member, signs an approval whose joiner proof is invalid.
+    // Evidence is [approval, signature]: a one-byte head, then 66 signature bytes.
+    let approval = evidence[1..evidence.len() - 66].to_vec();
+    let proof = &run.sent[9][3..67];
+    let at = approval
+        .windows(64)
+        .position(|window| window == proof)
+        .unwrap();
+    let mut forged = approval.clone();
+    forged[at + 63] ^= 1;
+    let resigned = cbor(|out| {
+        out.array(2)?;
+        out.raw(&forged)?;
+        out.bytes(&k3.sign_prehash(&sha256(&forged)))
+    });
+    assert_eq!(
+        approve_with(&mut roster_a, &resigned, &k1).err(),
+        Some(Error::Possession)
+    );
+    assert_eq!(
+        approve_with(&mut roster_a, &flip_last(evidence.clone()), &k1).err(),
+        Some(Error::Possession)
+    );
+    assert_eq!(roster_a.retry().unwrap(), None);
+
+    let package = approve_with(&mut roster_a, evidence, &k1).unwrap();
+    // The saved successor must be published before another child is signed.
+    assert!(approve_with(&mut roster_a, evidence, &k1).is_err());
+    assert_eq!(
+        roster_a.observe(&package.successor).unwrap(),
+        Observation::Adopted
+    );
+    assert_eq!(
+        approve_with(&mut roster_a, evidence, &k1).err(),
+        Some(Error::Stale)
+    );
+
+    // A Hub history that differs at the compared checkpoint is refused.
+    let alternative = fixture("first-alternative");
+    assert_eq!(
+        c.activate(&dir_c.0, &chain(&genesis, &[&alternative]), &package.wrap)
+            .err(),
+        Some(Error::Mismatch)
+    );
+    assert!(!persisted(&dir_c.0));
+    let active = c
+        .activate(
+            &dir_c.0,
+            &chain(&genesis, &[&first_add, &package.successor]),
+            &package.wrap,
+        )
+        .unwrap();
+    assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
+    assert_eq!(
+        active.roster.verified().unwrap().checkpoint(),
+        roster_a.verified().unwrap().checkpoint()
+    );
+}
+
+// TEST-S5-01. The digits cover the checkpoint in the start, not the
+// approved core. A listed peer that pins one history and signs a core built
+// on another cannot enroll the joiner on the history it did not compare.
+#[test]
+fn a_peer_that_pinned_another_history_cannot_enroll_the_joiner_on_this_one() {
+    let genesis = fixture("genesis");
+    let collection = sha256(&genesis);
+    let (dir_fork, dir_real, dir_c) = (Scratch::new(), Scratch::new(), Scratch::new());
+    let mut fork = DurableRoster::initialize(&dir_fork.0, &collection, &genesis).unwrap();
+    let mut real = DurableRoster::initialize(&dir_real.0, &collection, &genesis).unwrap();
+    let first_add = fixture("first-add");
+    assert_eq!(
+        fork.observe(&fixture("first-alternative")).unwrap(),
+        Observation::Adopted
+    );
+    assert_eq!(real.observe(&first_add).unwrap(), Observation::Adopted);
+    let [k1, k2, k7, k8] = [1, 2, 7, 8].map(Key::new);
+    let trust = ca();
+    let endpoint = Endpoint {
+        origin: ORIGIN,
+        trust: &trust,
+    };
+    let a_descriptor = vector("Device", 0);
+    let c_descriptor = descriptor(C, &k7, &k8, C_WRAP_PUBLIC);
+    let c_wrap = secret(C_WRAP);
+    let (mut a, hello) = Inviter::open(
+        &mut fresh(1),
+        &fork,
+        Identity {
+            descriptor: &a_descriptor,
+            signing: &k1,
+            service: &k2,
+        },
+        &endpoint,
+        START,
+    )
+    .unwrap();
+    let mut c = Joiner::open(
+        &mut fresh(2),
+        Identity {
+            descriptor: &c_descriptor,
+            signing: &k7,
+            service: &k8,
+        },
+        &c_wrap,
+        &endpoint,
+        START,
+    )
+    .unwrap();
+    let run = exchange(&mut a, &mut c, hello, 10, false, |_, message| message).unwrap();
+
+    // A re-signs its approval with the core that adds C on the real head.
+    let real_head = real.verified().unwrap();
+    let mut core = vec![0; 2048];
+    let candidate = sha256(real_head.add_core(&c_descriptor, &mut core).unwrap());
+    let evidence = run.next.unwrap();
+    let mut approval = evidence[1..evidence.len() - 66].to_vec();
+    let at = approval.len() - 32;
+    approval[at..].copy_from_slice(&candidate);
+    let forged = cbor(|out| {
+        out.array(2)?;
+        out.raw(&approval)?;
+        out.bytes(&k1.sign_prehash(&sha256(&approval)))
+    });
+    assert_eq!(c.receive(11, &forged, START), Ok(None));
+
+    // The authority enrolls exactly that core on the real history.
+    let (mut body, mut wrap) = (vec![0; 4096], vec![0; 512]);
+    let add = real_head
+        .add_device(
+            &c_descriptor,
+            &mut fresh(5),
+            &ID_KEY,
+            &CONTENT_KEY,
+            &mut body,
+            &mut wrap,
+        )
+        .unwrap();
+    let mut successor = vec![0; 4096];
+    let successor = signed_successor(
+        add.body,
+        &k1.sign_prehash(&sha256(add.body)),
+        &mut successor,
+    )
+    .unwrap();
+    assert_eq!(real.observe(successor).unwrap(), Observation::Adopted);
+    assert_eq!(
+        c.activate(
+            &dir_c.0,
+            &chain(&genesis, &[&first_add, successor]),
+            add.wrap
+        )
+        .err(),
+        Some(Error::Mismatch)
+    );
+    assert!(!persisted(&dir_c.0));
+}
+
+// TEST-S5-01. A wrap that B's wrap secret cannot open leaves B inactive with
+// nothing saved.
+#[test]
+fn an_unopenable_wrap_leaves_the_joiner_inactive() {
+    let (mut cast, mut roster) = Cast::new();
+    // B claims a wrap key whose secret it does not hold.
+    cast.b_wrap = secret(C_WRAP);
+    let (mut a, hello, mut b) = cast.readers(&roster, 1);
+    let run = exchange(&mut a, &mut b, hello, 11, false, |_, message| message).unwrap();
+    let package = approve(
+        &mut roster,
+        &cast.endpoint(),
+        &run.sent[10],
+        &mut fresh(9),
+        &ID_KEY,
+        &CONTENT_KEY,
+        &cast.keys[0],
+    )
+    .unwrap();
+    let dir_b = Scratch::new();
+    assert_eq!(
+        b.activate(
+            &dir_b.0,
+            &chain(&cast.genesis, &[&package.successor]),
+            &package.wrap
+        )
+        .err(),
+        Some(Error::Crypto)
+    );
+    assert!(!persisted(&dir_b.0));
+}
+
+// TEST-S5-01. A relay that changes any message in either direction is
+// caught by the start check, the commitment, the digits, a confirmation or
+// a possession proof.
+#[test]
+fn a_relay_that_substitutes_a_message_in_either_direction_is_caught() {
+    let (cast, roster) = Cast::new();
+    let x = descriptor([5; 16], &Key::new(5), &Key::new(6), C_WRAP_PUBLIC);
+    let hello = |role: u64, descriptor: &[u8]| {
+        cbor(|out| {
+            out.array(4)?;
+            out.uint(38)?;
+            out.uint(role)?;
+            out.bytes(&[0x5a; 32])?;
+            out.raw(descriptor)
+        })
+    };
+    let attacker_share = cbor(|out| out.bytes(&hex(B_WRAP_PUBLIC)));
+    let collection = sha256(&cast.genesis);
+    let cases: [(usize, Substitute<'_>, Stop); 11] = [
+        (1, Box::new(|_| hello(1, &x)), Stop::At(3, Error::Mismatch)),
+        (2, Box::new(|_| hello(2, &x)), Stop::At(3, Error::Mismatch)),
+        // B commits over the start it received, so A's check catches it.
+        (
+            3,
+            Box::new(move |start| {
+                let mut start = start;
+                let first = start.windows(32).position(|w| w == collection).unwrap();
+                let head = first + 32 + 2;
+                start[head] ^= 1;
+                start
+            }),
+            Stop::At(6, Error::Commitment),
+        ),
+        (4, Box::new(flip_last), Stop::At(6, Error::Commitment)),
+        (5, Box::new(move |_| attacker_share.clone()), Stop::Digits),
+        (6, Box::new(flip_last), Stop::At(6, Error::Commitment)),
+        (7, Box::new(flip_last), Stop::At(7, Error::Confirmation)),
+        (8, Box::new(flip_last), Stop::At(8, Error::Confirmation)),
+        (9, Box::new(flip_last), Stop::At(9, Error::Possession)),
+        (10, Box::new(flip_last), Stop::At(10, Error::Possession)),
+        (11, Box::new(flip_last), Stop::At(11, Error::Possession)),
+    ];
+    for (target, tamper, expected) in cases {
+        let (mut a, hello, mut b) = cast.readers(&roster, target as u64 * 10);
+        let outcome = exchange(&mut a, &mut b, hello, 11, false, |step, message| {
+            if step == target {
+                tamper(message)
+            } else {
+                message
+            }
+        });
+        assert_eq!(outcome.err(), Some(expected), "step {target}");
+    }
+}
+
+// TEST-S5-01. Out-of-order, premature, reflected and changed steps close the
+// attempt for good.
+#[test]
+fn reordered_premature_reflected_or_changed_steps_close_the_attempt() {
+    let (cast, roster) = Cast::new();
+    let ok = |_: usize, message: Vec<u8>| message;
+
+    let (mut a, hello, mut b) = cast.readers(&roster, 1);
+    assert_eq!(b.receive(3, &hello, START), Err(Error::Order));
+    assert_eq!(b.receive(1, &hello, START), Err(Error::Closed));
+    assert_eq!(a.receive(4, &hello, START), Err(Error::Order));
+    assert_eq!(a.confirm(START), Err(Error::Closed));
+
+    // Confirming before the shares are exchanged is premature on either side.
+    let (mut a, hello, mut b) = cast.readers(&roster, 2);
+    exchange(&mut a, &mut b, hello, 4, false, ok).unwrap();
+    assert_eq!(a.confirm(START), Err(Error::Order));
+    assert_eq!(b.confirm(START), Err(Error::Order));
+
+    // B's confirmation cannot arrive before A has confirmed.
+    let (mut a, hello, mut b) = cast.readers(&roster, 3);
+    exchange(&mut a, &mut b, hello, 6, false, ok).unwrap();
+    let forged = cbor(|out| out.bytes(&[0; 32]));
+    assert_eq!(a.receive(8, &forged, START), Err(Error::Order));
+
+    // A's own confirmation reflected back as B's.
+    let (mut a, hello, mut b) = cast.readers(&roster, 4);
+    let run = exchange(&mut a, &mut b, hello, 7, false, ok).unwrap();
+    assert_eq!(a.receive(8, &run.sent[6], START), Err(Error::Confirmation));
+
+    // A's own possession proofs reflected back as B's.
+    let (mut a, hello, mut b) = cast.readers(&roster, 5);
+    let run = exchange(&mut a, &mut b, hello, 9, false, ok).unwrap();
+    assert_eq!(a.receive(10, &run.sent[8], START), Err(Error::Possession));
+
+    // A changed step closes the attempt; later valid steps are refused.
+    let (mut a, hello, mut b) = cast.readers(&roster, 6);
+    let run = exchange(&mut a, &mut b, hello, 4, false, ok).unwrap();
+    assert_eq!(
+        a.receive(2, &flip_last(run.sent[1].clone()), START),
+        Err(Error::Changed)
+    );
+    assert_eq!(a.receive(4, &run.sent[3], START), Err(Error::Closed));
+}
+
+// TEST-S5-01. A reconnect may deliver any step again and gets the saved
+// response. A step after the ten-minute deadline, or a restart with fresh
+// values before confirmation, closes the attempt.
+#[test]
+fn reconnects_replay_while_timeouts_and_restarts_close_the_attempt() {
+    let (cast, roster) = Cast::new();
+    let ok = |_: usize, message: Vec<u8>| message;
+    let (mut a, hello, mut b) = cast.readers(&roster, 1);
+    exchange(&mut a, &mut b, hello, 11, true, ok).unwrap();
+
+    let late = START + RELAY_TTL;
+    for step in 1..=11 {
+        let (mut a, hello, mut b) = cast.readers(&roster, step as u64 * 10);
+        let run = exchange(&mut a, &mut b, hello, step - 1, false, ok).unwrap();
+        let outcome = match (step, run.next) {
+            (7, None) => a.confirm(late).map(Some),
+            (_, Some(message)) if step % 2 == 1 => b.receive(step, &message, late),
+            (_, Some(message)) => a.receive(step, &message, late),
+            (_, None) => unreachable!("every other step has a pending message"),
+        };
+        assert_eq!(outcome, Err(Error::Expired), "step {step}");
+    }
+    let (mut a, hello, mut b) = cast.readers(&roster, 200);
+    exchange(&mut a, &mut b, hello, 6, false, ok).unwrap();
+    assert_eq!(b.confirm(late), Err(Error::Expired));
+
+    // A restarts before confirmation with a fresh hello or a fresh start.
+    let (mut restarted, again, _) = cast.readers(&roster, 300);
+    for restart_at in [1, 3] {
+        let (mut a, hello, mut b) = cast.readers(&roster, 310 + restart_at as u64);
+        let run = exchange(&mut a, &mut b, hello, 4, false, ok).unwrap();
+        let replacement = if restart_at == 1 {
+            again.clone()
+        } else {
+            restarted.receive(2, &run.sent[1], START).unwrap().unwrap()
+        };
+        assert_eq!(
+            b.receive(restart_at, &replacement, START),
+            Err(Error::Changed)
+        );
+    }
+}
+
+// TEST-S5-01. A contender cannot take over an attempt already bound to B:
+// the relay keeps the first hello, and B cannot write over a contender's.
+#[test]
+fn a_contender_cannot_join_an_attempt_bound_to_another_joiner() {
+    let (cast, roster) = Cast::new();
+    let mut net = Net::new(ORIGIN);
+    let collection = net.hub.install_collection(&cast.genesis).unwrap();
+    let client_a = net.device(collection, A, 2);
+    let contender_keys = [Key::new(5), Key::new(6)];
+    let contender = descriptor(
+        [5; 16],
+        &contender_keys[0],
+        &contender_keys[1],
+        C_WRAP_PUBLIC,
+    );
+    let c_wrap = secret(C_WRAP);
+    for contender_first in [false, true] {
+        let (_a, hello, mut b) = cast.readers(&roster, if contender_first { 20 } else { 10 });
+        let mut c = Joiner::open(
+            &mut fresh(99),
+            Identity {
+                descriptor: &contender,
+                signing: &contender_keys[0],
+                service: &contender_keys[1],
+            },
+            &c_wrap,
+            &cast.endpoint(),
+            START,
+        )
+        .unwrap();
+        net.now += RELAY_TTL;
+        put(&mut net, &client_a, 1, &hello);
+        let mut grant = |key: &Key, scalar| {
+            let grant = net
+                .hub
+                .issue_pairing_grant(collection, ATTEMPT, key.public(), net.now)
+                .unwrap();
+            Client::new(ORIGIN, &cast.trust, grant, collection, Key::new(scalar)).unwrap()
+        };
+        let (client_b, client_c) = (grant(&cast.keys[3], 4), grant(&contender_keys[1], 6));
+        let hello_b = b.receive(1, &hello, START).unwrap().unwrap();
+        let hello_c = c.receive(1, &hello, START).unwrap().unwrap();
+        let (first, second) = if contender_first {
+            ((&client_c, &hello_c), (&client_b, &hello_b))
+        } else {
+            ((&client_b, &hello_b), (&client_c, &hello_c))
+        };
+        put(&mut net, first.0, 2, first.1);
+        let request = client::relay(&ATTEMPT, 2, Some(second.1)).unwrap();
+        assert_eq!(
+            second.0.call(&mut net, Operation::Relay, &request),
+            Err(client::Error::Refused)
+        );
+        assert_eq!(&get(&mut net, &client_a, 2), first.1);
+    }
+}

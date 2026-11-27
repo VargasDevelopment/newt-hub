@@ -3,6 +3,7 @@
 //! transactional storage and entropy.
 
 pub mod client;
+pub mod pairing;
 mod request;
 pub mod storage;
 
