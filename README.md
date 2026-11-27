@@ -65,3 +65,29 @@ OPENSSL_VECTORS="$PWD/.tools/hub-vectors/openssl-vectors" \
   cargo test --locked --offline --all-features --test crypto \
   openssl_seals_and_opens_protocol_contexts -- --ignored
 ```
+
+## Server
+
+`crates/hub-server` builds `newt-hub`, a thin HTTPS adapter around the Hub
+core in `hub-protocol`. It stores state in SQLite (WAL, `synchronous=FULL`)
+and runs each request's transaction on one database thread behind a bounded
+queue. TLS uses rustls with the ring provider. The core keeps every
+authentication, scope and transaction rule.
+
+Make a synthetic CA and server certificate with the system `openssl` CLI.
+`.dev-hub/` is ignored by Git; never commit keys or certificates.
+
+```sh
+tools/dev-tls.sh .dev-hub/tls hub.example.com
+cargo build --locked --release -p newt-hub-server
+target/release/newt-hub --origin https://hub.example.com:8443 \
+  --cert .dev-hub/tls/hub.example.com.pem --key .dev-hub/tls/hub.example.com.key \
+  --db .dev-hub/hub.sqlite
+```
+
+The default bind address is `127.0.0.1:8443`. Pass `--bind ADDRESS:PORT`
+to listen on another interface. The origin names the endpoint that devices
+dial and that proofs bind to, so it need not match the bind address.
+Clients trust `.dev-hub/tls/ca.pem` for that host.
+
+The server tests run `tools/dev-tls.sh` and so need the `openssl` CLI.
