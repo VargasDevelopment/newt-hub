@@ -552,8 +552,8 @@ fn a_saved_upload_settles_after_lost_replies_and_an_add() {
 
 // TEST-S6-02. An upload the Hub accepted before an add and two consecutive
 // rotations confirms from the signed sources after a reboot, even under a
-// later edit by A, which is then judged as an ordinary successor of the
-// migrated copy.
+// later edit by A. The upload itself is observed, and A's edit is then
+// judged as an ordinary successor of its migrated copy.
 #[test]
 fn an_accepted_upload_confirms_from_signed_migrations() {
     let book = BOOKS[0];
@@ -565,12 +565,12 @@ fn an_accepted_upload_confirms_from_signed_migrations() {
         .b(&mut roster, 0)
         .upload(&mut fresh(1), &book, &locator(0));
     assert_eq!(upload, Err(Error::Pending));
+    let accepted = world.record(&book).unwrap().digest;
 
     world.add(X, 9);
     world.remove(C, &BOOKS, &[]);
     world.remove(X, &BOOKS, &[]);
-    let migrated = world.record(&book).unwrap();
-    assert_eq!(migrated.revision, 3);
+    assert_eq!(world.record(&book).unwrap().revision, 3);
     world.write(book, &locator(1), 2);
 
     // The rotations are adopted durably before the old key is refused.
@@ -588,7 +588,7 @@ fn an_accepted_upload_confirms_from_signed_migrations() {
     let journal = world.b(&mut roster, 2).journal(&book).unwrap();
     assert_eq!(journal.intent(), None);
     let seen = journal.observed().unwrap();
-    assert_eq!((seen.revision, seen.digest), (3, migrated.digest));
+    assert_eq!((seen.revision, seen.digest), (1, accepted));
     assert_eq!(
         world.b(&mut roster, 2).observe(&book),
         Ok(Verdict::Successor)
@@ -812,18 +812,17 @@ fn first_uploads_across_a_removal() {
         reconcile(&mut world, &mut roster, accepted),
         Ok(Some(Settle::Confirmed))
     );
-    let seen = world
-        .b(&mut roster, 1)
-        .journal(&accepted)
-        .unwrap()
-        .observed()
-        .unwrap();
-    assert_eq!(seen.revision, 2);
-    assert_ne!(seen.digest, accepted_digest);
+    let seen = |world: &mut World, roster: &mut DurableRoster| {
+        let journal = world.b(roster, 1).journal(&accepted).unwrap();
+        journal.observed().map(|seen| (seen.revision, seen.digest))
+    };
+    assert_eq!(seen(&mut world, &mut roster), Some((1, accepted_digest)));
     assert_eq!(
-        Some(seen.digest),
-        world.record(&accepted).map(|record| record.digest)
+        world.b(&mut roster, 1).observe(&accepted),
+        Ok(Verdict::Migrated)
     );
+    let copy = world.record(&accepted).unwrap();
+    assert_eq!(seen(&mut world, &mut roster), Some((2, copy.digest)));
 
     world.fault(Operation::RecordCas, 4, 0);
     assert_eq!(
@@ -1379,8 +1378,8 @@ fn a_migrated_upload_confirms_while_the_hub_withholds_it() {
         .b(&mut roster, 0)
         .upload(&mut fresh(1), &book, &locator(0));
     assert_eq!(upload, Err(Error::Pending));
+    let accepted = world.record(&book).unwrap().digest;
     world.remove(C, &BOOKS, &[]);
-    let migrated = world.record(&book).unwrap();
     world.withhold(&book, &BOOKS);
     assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
 
@@ -1393,7 +1392,7 @@ fn a_migrated_upload_confirms_while_the_hub_withholds_it() {
     let journal = world.b(&mut roster, 1).journal(&book).unwrap();
     assert_eq!(journal.intent(), None);
     let seen = journal.observed().map(|seen| (seen.revision, seen.digest));
-    assert_eq!(seen, Some((2, migrated.digest)));
+    assert_eq!(seen, Some((1, accepted)));
 }
 
 // SPEC-REPLAY-3 rule 1, then SPEC-REPLAY-1. The reply to B's upload is
@@ -1453,4 +1452,148 @@ fn a_bare_genesis_does_not_reach_the_pin() {
     assert_eq!(world.b(&mut roster, 0).catch_up(), Err(Error::Behind));
     world.net.forged = Some(empty);
     assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+}
+
+// Confirmation only clears the intent. B's first upload was accepted with
+// its reply lost, then a Hub showed B a competing rev 1. A rotation
+// migrates B's upload, which confirms, but the conflicting observation
+// stays, so the conflict is still reported and nothing is written.
+#[test]
+fn a_confirmation_keeps_a_conflicting_observation() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 0, 4);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+    let accepted = world.record(&book).unwrap();
+    let competing = world.seal_at(book, None, &locator(1), 2);
+    world.plant(book, competing.clone());
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.plant(book, accepted.envelope);
+    world.remove(C, &BOOKS, &[]);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let observed = |world: &mut World, roster: &mut DurableRoster| {
+        let journal = world.b(roster, 1).journal(&book).unwrap();
+        journal.observed().map(|seen| (seen.revision, seen.digest))
+    };
+
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(3), &book),
+        Ok(Some(Settle::Confirmed))
+    );
+    let journal = world.b(&mut roster, 1).journal(&book).unwrap();
+    assert_eq!(journal.intent(), None);
+    assert_eq!(
+        observed(&mut world, &mut roster),
+        Some((1, sha256(&competing)))
+    );
+    assert_eq!(
+        world.b(&mut roster, 1).observe(&book),
+        Ok(Verdict::Conflict)
+    );
+    assert_eq!(
+        observed(&mut world, &mut roster),
+        Some((1, sha256(&competing)))
+    );
+}
+
+// A standing drop that B observed still stands when the Hub then shows
+// nothing: Repeat, and an upload over it is retried with the exact bytes.
+#[test]
+fn an_observed_drop_stands_through_a_null_read() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.write(book, &locator(0), 1);
+    world.remove(C, &BOOKS, &[book]);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Dropped));
+    world.republish(Vec::new());
+
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Repeat));
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut roster, 1)
+        .upload(&mut fresh(2), &book, &locator(1));
+    assert_eq!(upload, Err(Error::Pending));
+    let journal = world.b(&mut roster, 1).journal(&book).unwrap();
+    let sent = world.sent().len();
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(3), &book),
+        Ok(Some(Settle::Unconfirmed))
+    );
+    assert_eq!(world.sent()[sent..], [saved(&journal)]);
+}
+
+// Observe walks a confirmed upload to its signed drop before anything
+// after it: B's rev 1 is dropped at rev 2 and A then writes revs 3 and 4.
+// The drop is reported and saved, then rev 4 is judged against it.
+#[test]
+fn a_lost_upload_reports_its_drop_before_later_writes() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 0, 4);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+    world.remove(C, &BOOKS, &[book]);
+    let drop = world.record(&book).unwrap();
+    world.write(book, &locator(1), 2);
+    world.write(book, &locator(0), 3);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let observed = |world: &mut World, roster: &mut DurableRoster| {
+        let journal = world.b(roster, 1).journal(&book).unwrap();
+        journal.observed().map(|seen| (seen.revision, seen.digest))
+    };
+
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(4), &book),
+        Ok(Some(Settle::ConfirmedLost))
+    );
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Dropped));
+    assert_eq!(observed(&mut world, &mut roster), Some((2, drop.digest)));
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Gap));
+    assert_eq!(observed(&mut world, &mut roster), Some((2, drop.digest)));
+}
+
+// A Hub that falls behind at the catch-up inside the absence check, after
+// the first one passed, still leaves the adopted edge to confirm B's
+// migrated upload.
+#[test]
+fn a_hub_behind_at_the_absence_check_leaves_the_edges_to_decide() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 0, 4);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+    world.remove(C, &BOOKS, &[]);
+    world.withhold(&book, &BOOKS);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let behind = cbor(|out| {
+        out.array(2)?;
+        out.raw(&world.genesis)?;
+        out.array(1)?;
+        out.raw(&world.chain[0])
+    });
+    world.net.faulty = Some(Operation::RosterRead);
+    world.net.forged = Some(behind);
+    world.net.forge_after = 1;
+
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(2), &book),
+        Ok(Some(Settle::Confirmed))
+    );
+    assert_eq!(world.net.forge_after, 0);
 }

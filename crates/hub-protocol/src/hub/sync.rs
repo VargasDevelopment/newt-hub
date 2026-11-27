@@ -116,26 +116,9 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             Read::Absent => None,
             Read::Withheld => return Ok(Verdict::Absent),
         };
-        let walked = self.walk_observed(book, journal.observed)?;
-        let verdict = judge(
-            walked.as_ref().map(|(walk, _)| walk),
-            live.as_ref().map(|(live, _)| live),
-        );
-        // A crossed drop is observed before anything after it.
-        let next = match (walked, live) {
-            (Some((walk, binding)), _) if walk.dropped => {
-                Some((walk.revision, walk.digest, binding))
-            }
-            (_, Some((live, binding))) => Some((live.revision, live.digest, binding)),
-            _ => None,
-        };
-        if verdict.observes()
-            && let Some((revision, digest, binding)) = next
-            && journal.observe(Observed {
-                revision,
-                digest,
-                binding,
-            })
+        let (verdict, next) = self.judged(book, &journal, live)?;
+        if let Some(next) = next
+            && journal.observe(next)
         {
             self.save(book, &journal)?;
         }
@@ -244,29 +227,25 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         };
         let saved = Saved::parse(&intent.envelope)?;
         // Missing edges and absence mean something only on the complete
-        // chain. A Hub behind this reader leaves the adopted edges to decide.
-        let behind = match self.catch_up() {
-            Err(Error::Behind) => true,
-            caught => {
-                caught?;
-                false
-            }
-        };
+        // chain. A Hub behind this reader, at either catch-up, leaves the
+        // adopted edges to decide.
+        let read = self
+            .catch_up()
+            .and_then(|()| self.live(book, journal.observed));
         let head = self.current()?;
-        let current = if behind {
-            Current::Behind
-        } else {
-            match self.live(book, journal.observed)? {
+        let current = match read {
+            Err(Error::Behind) => Current::Behind,
+            read => match read? {
                 Read::Record(live, _) => Current::Record(live),
                 Read::Absent => Current::Absent,
                 Read::Withheld => Current::Withheld,
-            }
+            },
         };
         let observed = self
             .walk_observed(book, journal.observed)?
             .map(|(walk, _)| walk);
         let upload = &saved.upload;
-        let (walk, at) = self.walk(book, upload.revision, upload.digest, &saved.writer)?;
+        let (walk, _) = self.walk(book, upload.revision, upload.digest, &saved.writer)?;
         let base = match upload.base {
             Some(digest) => {
                 let revision = upload.revision.checked_sub(1).ok_or(Error::Invalid)?;
@@ -288,25 +267,26 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         ) else {
             return Ok(None);
         };
-        // The confirmed record, or its migrated copy, raises the high-water
-        // mark in the same replacement that clears the intent. A lost upload
-        // is observed itself, so the next observe walks on to its drop and
-        // reports the loss. A later observation stays.
-        let confirmed = match settled {
-            Settle::Confirmed => (walk.revision, walk.digest, at),
-            Settle::ConfirmedLost => {
-                let writer = self.roster.find(&saved.writer).map_err(store)?;
-                let writer = writer.ok_or(Error::Refused)?.checkpoint();
-                (upload.revision, upload.digest, writer)
-            }
-            _ => return Ok(Some(settled)),
+        if !matches!(settled, Settle::Confirmed | Settle::ConfirmedLost) {
+            return Ok(Some(settled));
+        }
+        // Confirmation itself only clears the intent. In the same journal
+        // replacement, the upload is judged like any record, so a conflict
+        // keeps the old observation, and observe later walks on to its
+        // migrations or drop. A crossed drop is left for observe to report.
+        let writer = self.roster.find(&saved.writer).map_err(store)?;
+        let writer = writer.ok_or(Error::Refused)?.checkpoint();
+        let ours = Live {
+            revision: upload.revision,
+            digest: upload.digest,
+            predecessor: upload.base,
+            dropped: false,
         };
-        let (revision, digest, binding) = confirmed;
-        journal.observe(Observed {
-            revision,
-            digest,
-            binding,
-        });
+        if let (verdict, Some(next)) = self.judged(book, &journal, Some((ours, writer)))?
+            && verdict != Verdict::Dropped
+        {
+            journal.observe(next);
+        }
         journal.intent = None;
         self.save(book, &journal)?;
         Ok(Some(settled))
@@ -392,8 +372,8 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
 
     /// The one rule for Hub absence (SPEC-REPLAY-1, SPEC-CUTOVER-2): it is
     /// evidence only once catch-up has verified that the Hub's chain ends
-    /// at the pinned head, and the last adopted manifest entry for `book`
-    /// signs a source older than the durable observation `seen`. Otherwise
+    /// at the pinned head, and the durable observation `seen` covers the
+    /// last adopted manifest entry for `book`. Otherwise
     /// that entry decides: a drop stands as the live record, and a
     /// replacement is being withheld.
     fn absence(&mut self, book: &Id, seen: Option<Observed>) -> Result<Read> {
@@ -402,7 +382,7 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         let Some((entry, at)) = self.latest_entry(book)? else {
             return Ok(Read::Absent);
         };
-        if seen.is_some_and(|seen| seen.revision > entry.revision) {
+        if covers(seen, &entry)? {
             return Ok(Read::Absent);
         }
         Ok(match signed_drop(&entry)? {
@@ -466,6 +446,42 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             return Err(Error::Refused);
         }
         Ok(Some(state))
+    }
+
+    /// The one judgement that moves an observation (SPEC-REPLAY-1): `record`
+    /// against the durable observation carried along signed edges. A
+    /// crossed signed drop is judged first, so the record waits for the
+    /// next judgement. Returns the verdict and, if it observes, the next
+    /// observation.
+    fn judged(
+        &self,
+        book: &Id,
+        journal: &Journal,
+        record: Option<(Live, Checkpoint)>,
+    ) -> Result<(Verdict, Option<Observed>)> {
+        let walked = self.walk_observed(book, journal.observed)?;
+        let (verdict, next) = match (walked, record) {
+            (Some((walk, at)), _) if walk.dropped => (
+                Verdict::Dropped,
+                Some(Observed {
+                    revision: walk.revision,
+                    digest: walk.digest,
+                    binding: at,
+                }),
+            ),
+            (walked, record) => (
+                judge(
+                    walked.as_ref().map(|(walk, _)| walk),
+                    record.as_ref().map(|(live, _)| live),
+                ),
+                record.map(|(live, binding)| Observed {
+                    revision: live.revision,
+                    digest: live.digest,
+                    binding,
+                }),
+            ),
+        };
+        Ok((verdict, next.filter(|_| verdict.observes())))
     }
 
     /// The durable observation carried along signed migration edges, and
@@ -556,6 +572,14 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             .save_journal(book, &journal.encode()?)
             .map_err(store)
     }
+}
+
+/// Whether the observation is past `entry`: beyond the revision its
+/// migration or drop produces, source + 1. At that revision the entry still
+/// stands.
+fn covers(seen: Option<Observed>, entry: &Entry) -> Result<bool> {
+    let produced = entry.revision.checked_add(1).ok_or(Error::Invalid)?;
+    Ok(seen.is_some_and(|seen| seen.revision > produced))
 }
 
 /// The live drop a manifest entry signs, or None for a replacement.

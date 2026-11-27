@@ -169,6 +169,8 @@ pub struct Net {
     pub lose_replies: usize,
     // Answer with these bytes instead of the Hub's reply.
     pub forged: Option<Vec<u8>>,
+    // Serve this many replies honestly before forging.
+    pub forge_after: usize,
     // When set, the faults above apply only to this operation.
     pub faulty: Option<Operation>,
 }
@@ -195,6 +197,7 @@ impl Net {
             fail_before: 0,
             lose_replies: 0,
             forged: None,
+            forge_after: 0,
             faulty: None,
         }
     }
@@ -263,7 +266,11 @@ impl Transport for Net {
             self.lose_replies -= 1;
             return Err(Failure::Retryable);
         }
-        Ok(self.forged.clone().unwrap_or(reply))
+        if targeted && self.forge_after > 0 {
+            self.forge_after -= 1;
+            return Ok(reply);
+        }
+        Ok(self.forged.clone().filter(|_| targeted).unwrap_or(reply))
     }
 
     fn pause(&mut self, seconds: u64) {
