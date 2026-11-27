@@ -137,6 +137,10 @@ impl DurableRoster {
         })
     }
 
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub fn verified(&self) -> Result<VerifiedRoster> {
         self.active()?;
         Ok(self.snapshot.head()?)
@@ -415,7 +419,8 @@ fn parent_hash(signed: &[u8]) -> super::Result<Hash> {
     fixed(&core.field(3)?)
 }
 
-fn lock(directory: &Path) -> Result<File> {
+/// The collection directory's exclusive lock, held while its files change.
+pub(crate) fn lock(directory: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

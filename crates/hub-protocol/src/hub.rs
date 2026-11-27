@@ -459,13 +459,19 @@ impl Context<'_> {
             Request::RecordRead(book) => Ok(tx
                 .record(&self.scope, &book)?
                 .map_or_else(|| vec![0xf6], |record| record.envelope)),
-            // A device reads only its own wrap, at the head it has verified.
-            // A carried wrap is stored under the head that issued it.
+            // A device still listed at the head reads only its own wrap, as
+            // committed by any state in the stored chain, so a joiner can
+            // read its enrollment wrap after later commits. A carried wrap is
+            // stored under the head that issued it; a superseded one may
+            // already be released, which reads as null.
             Request::WrapRead(at, recipient) => {
-                if at != current.head || recipient != self.device {
-                    return Err(Error::Refused);
-                }
-                let Some(version) = head.wrap_version(&recipient) else {
+                let state = self
+                    .chain
+                    .iter()
+                    .find(|state| state.checkpoint().head == at)
+                    .filter(|_| recipient == self.device)
+                    .ok_or(Error::Refused)?;
+                let Some(version) = state.wrap_version(&recipient) else {
                     return Ok(vec![0xf6]);
                 };
                 let issuing = usize::try_from(version)
@@ -474,8 +480,11 @@ impl Context<'_> {
                     .ok_or(Error::Storage)?
                     .checkpoint()
                     .head;
-                tx.wrap(&self.scope, &issuing, &recipient)?
-                    .ok_or(Error::Storage)
+                match tx.wrap(&self.scope, &issuing, &recipient)? {
+                    Some(wrap) => Ok(wrap),
+                    None if head.wrap_version(&recipient) == Some(version) => Err(Error::Storage),
+                    None => Ok(vec![0xf6]),
+                }
             }
             Request::RosterCommit(signed, wraps) => {
                 if self.collection.fenced {

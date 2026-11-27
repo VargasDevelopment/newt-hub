@@ -13,7 +13,7 @@ use std::{
 
 use newt_hub_protocol::{
     Encoder,
-    crypto::{NetworkEntropy, TryCryptoRng, TryRng, sha256},
+    crypto::{NetworkEntropy, TryCryptoRng, TryRng, seal_wrap, sha256},
     hub::{
         self, Entropy, Error, Hash, Hub, Id, Operation,
         client::{self, Client, Failure, Signer, Transport},
@@ -21,7 +21,7 @@ use newt_hub_protocol::{
     },
     roster::{Checkpoint, P256, VerifiedRoster},
     verify::p256_point,
-    wire::{Codec, V1Bounds},
+    wire::{Codec, Form, V1Bounds},
 };
 use p256::ecdsa::{Signature, SigningKey, signature::hazmat::PrehashSigner};
 
@@ -343,4 +343,103 @@ impl TryCryptoRng for Counter {}
 
 pub fn fresh(seed: u64) -> NetworkEntropy<Counter> {
     NetworkEntropy::from_ready_source(Counter(seed << 32))
+}
+
+/// Test-only roster evidence: the core of a `kind` successor of `parent`
+/// over canonical device and recovery descriptors.
+pub fn core(parent: &Checkpoint, kind: u64, devices: &[&[u8]], recovery: Option<&[u8]>) -> Vec<u8> {
+    let rotates = matches!(kind, 2 | 5 | 6 | 7);
+    cbor(|out| {
+        out.array(10)?;
+        for value in [2, 1, 1] {
+            out.uint(value)?;
+        }
+        out.bytes(&parent.collection)?;
+        out.bytes(&parent.head)?;
+        out.uint(kind)?;
+        out.uint(parent.version + 1)?;
+        out.uint(parent.epoch + u64::from(rotates))?;
+        out.array(devices.len())?;
+        devices.iter().try_for_each(|device| out.raw(device))?;
+        match recovery {
+            Some(recovery) => out.raw(recovery),
+            None => out.null(),
+        }
+    })
+}
+
+/// Sign [core, commitments, manifest] as a successor.
+pub fn sign(
+    core: &[u8],
+    commitments: &[(Id, u64, Hash)],
+    manifest: Option<&[u8]>,
+    signer: &Key,
+) -> Vec<u8> {
+    let body = cbor(|out| {
+        out.array(4)?;
+        out.uint(3)?;
+        out.raw(core)?;
+        out.array(commitments.len())?;
+        for (id, version, digest) in commitments {
+            out.array(3)?;
+            out.bytes(id)?;
+            out.uint(*version)?;
+            out.bytes(digest)?;
+        }
+        match manifest {
+            Some(manifest) => out.raw(manifest),
+            None => out.null(),
+        }
+    });
+    let signature = signer.sign_prehash(&sha256(&body));
+    cbor(|out| {
+        out.array(3)?;
+        out.uint(4)?;
+        out.raw(&body)?;
+        out.bytes(&signature)
+    })
+}
+
+/// The wrap of (id key, content key) that the state built from `core`
+/// issues to member `id` with `role` and wrap key `member`, sealed to
+/// `seal_to`. A different `seal_to` gives a wrap only that key opens.
+pub fn issue_wrap(
+    core: &[u8],
+    id: &Id,
+    role: u64,
+    member: &[u8; 32],
+    seal_to: &[u8; 32],
+    keys: (&[u8; 32], &[u8; 32]),
+) -> Vec<u8> {
+    let fields = codec().decode(Form::Core, core).unwrap();
+    let header = cbor(|out| {
+        out.array(9)?;
+        out.uint(5)?;
+        out.bytes(&sha256(core))?;
+        out.uint(fields.field(5)?.uint()?)?;
+        out.uint(fields.field(6)?.uint()?)?;
+        out.bytes(fields.field(2)?.bytes()?)?;
+        out.uint(1)?;
+        out.bytes(id)?;
+        out.uint(role)?;
+        out.bytes(member)
+    });
+    // Wrap info is the header under its own tag, the second byte.
+    let mut info = header.clone();
+    info[1] = Form::WrapInfo as u8;
+    let mut payload = cbor(|out| {
+        out.array(3)?;
+        out.uint(8)?;
+        out.bytes(keys.0)?;
+        out.bytes(keys.1)
+    });
+    let sealed = seal_wrap(&mut fresh(77), seal_to, &info, &header, &mut payload).unwrap();
+    payload.extend_from_slice(&sealed.tag);
+    cbor(|out| {
+        out.array(4)?;
+        out.uint(7)?;
+        out.raw(&header)?;
+        out.bytes(&sealed.encapsulation)?;
+        out.bytes(&payload)
+    })
 }

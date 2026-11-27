@@ -8,7 +8,8 @@
 //! for good; a restart is a new attempt with fresh challenges and shares.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     string::String,
     vec,
@@ -539,11 +540,28 @@ pub struct Joiner<'a, S> {
 pub type Secret = Zeroizing<[u8; 32]>;
 
 /// An activated joiner: its durable roster pinned through the compared
-/// checkpoint, and the keys from its committed wrap.
+/// checkpoint, and the keys from its enrollment wrap.
 pub struct Active {
     pub roster: DurableRoster,
     pub id_key: Secret,
     pub content_key: Secret,
+    /// SHA-256 of the start whose pending record this activation came from.
+    start: Hash,
+}
+
+impl Active {
+    /// Remove the pending enrollment once the caller has durably saved its
+    /// active state. Until then `resume` stays repeatable. Only this
+    /// activation's own record is removed.
+    pub fn finish(&self) -> Result<()> {
+        let directory = self.roster.directory();
+        match PendingEnrollment::load(directory)? {
+            Some(pending) if sha256(&pending.start) == self.start => {
+                PendingEnrollment::clear(directory)
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl<'a, S: Signer> Joiner<'a, S> {
@@ -673,9 +691,9 @@ impl<'a, S: Signer> Joiner<'a, S> {
 /// Activate a joiner from durable state alone: its pending enrollment, its
 /// own descriptor and wrap secret. Verify a full roster/read reply from
 /// genesis through the compared checkpoint and the exact add, open the
-/// committed wrap, and only then save the chain in one write and clear the
-/// pending record. A retry after a cut resumes from a chain an earlier
-/// activation saved.
+/// enrollment wrap, and only then save the chain in one write. A retry after
+/// a cut resumes from a chain an earlier activation saved. The record stays
+/// until the caller has saved its active state and calls `Active::finish`.
 pub fn resume(
     directory: &Path,
     descriptor: &[u8],
@@ -726,11 +744,13 @@ pub fn resume(
         pending.candidate.as_ref(),
     )?;
 
+    // Open the exact wrap the enrolled state issued to this joiner. Keys of
+    // any later epoch are adopted through record sync.
     let id: [u8; 16] = fixed(codec().decode(Form::Device, descriptor)?.named(Name::Id)?)?;
     let parsed = codec().decode(Form::Wrap, wrap)?;
-    let header = parsed.field(0)?.view(Form::WrapHeader);
-    let issuing = usize::try_from(header.field(1)?.uint()?).map_err(|_| Error::Invalid)?;
-    head.verify_wrap(states.get(issuing).ok_or(Error::Mismatch)?, &id, wrap)?;
+    enrolled
+        .verify_wrap(enrolled, &id, wrap)
+        .map_err(|_| Error::Mismatch)?;
     let (id_key, content_key) = open_committed(wrap_secret, parsed)?;
 
     let roster = match DurableRoster::open(directory, &pinned.collection) {
@@ -754,11 +774,11 @@ pub fn resume(
         }
         Err(error) => return Err(error.into()),
     };
-    PendingEnrollment::clear(directory)?;
     Ok(Active {
         roster,
         id_key,
         content_key,
+        start: sha256(&pending.start),
     })
 }
 
@@ -904,9 +924,23 @@ struct PendingEnrollment {
 }
 
 impl PendingEnrollment {
+    /// Save this record under the directory's roster lock: a new record only
+    /// where none exists, otherwise only over the same attempt's record, so
+    /// a second attempt in the directory cannot replace the first.
+    fn save(&self, directory: &Path) -> Result<()> {
+        let _lock = durable::lock(directory).map_err(|_| Error::Pending)?;
+        match (Self::load(directory)?, &self.candidate) {
+            (None, None) => self.write(directory),
+            // A replayed step 9 keeps what this attempt already saved.
+            (Some(saved), None) if saved.start == self.start => Ok(()),
+            (Some(saved), Some(_)) if saved.start == self.start => self.write(directory),
+            _ => Err(Error::Pending),
+        }
+    }
+
     /// MAGIC, a two-byte start length, the start, a candidate flag and the
     /// candidate, then a SHA-256 of everything before it.
-    fn save(&self, directory: &Path) -> Result<()> {
+    fn write(&self, directory: &Path) -> Result<()> {
         let mut out = PENDING_MAGIC.to_vec();
         let length = u16::try_from(self.start.len()).map_err(|_| Error::Invalid)?;
         out.extend_from_slice(&length.to_be_bytes());
@@ -925,11 +959,15 @@ impl PendingEnrollment {
     }
 
     fn load(directory: &Path) -> Result<Option<Self>> {
-        let bytes = match fs::read(directory.join(PENDING)) {
-            Ok(bytes) => bytes,
+        let file = match fs::File::open(directory.join(PENDING)) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(Error::Store),
         };
+        let mut bytes = Vec::new();
+        file.take(MAX_PENDING as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Store)?;
         if bytes.len() > MAX_PENDING || bytes.len() < 32 {
             return Err(Error::Store);
         }
@@ -954,7 +992,7 @@ impl PendingEnrollment {
         }))
     }
 
-    /// Remove the record once the verified chain is installed.
+    /// Remove the record and sync the directory.
     fn clear(directory: &Path) -> Result<()> {
         match fs::remove_file(directory.join(PENDING)) {
             Ok(()) => {}

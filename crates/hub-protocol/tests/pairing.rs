@@ -6,6 +6,7 @@ mod support;
 use std::{
     cell::RefCell,
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -17,7 +18,7 @@ use newt_hub_protocol::{
         pairing::{Endpoint, Error, Identity, Inviter, Joiner, approve, resume, sas_digits},
     },
     roster::{
-        Checkpoint,
+        Checkpoint, VerifiedRoster,
         durable::{DurableRoster, Observation, Package},
         signed_successor,
     },
@@ -116,6 +117,19 @@ impl Cast {
         roster: &DurableRoster,
         seed: u64,
     ) -> (Inviter<'_, Key>, Vec<u8>, Joiner<'_, Key>) {
+        let dir = Scratch::new();
+        let path = dir.0.clone();
+        self.b_dirs.borrow_mut().push(dir);
+        self.readers_in(roster, seed, &path)
+    }
+
+    /// Readers whose joiner keeps its durable state in `dir`.
+    fn readers_in(
+        &self,
+        roster: &DurableRoster,
+        seed: u64,
+        dir: &Path,
+    ) -> (Inviter<'_, Key>, Vec<u8>, Joiner<'_, Key>) {
         let (a, hello) = Inviter::open(
             &mut fresh(seed),
             roster,
@@ -128,7 +142,6 @@ impl Cast {
             START,
         )
         .unwrap();
-        let dir = Scratch::new();
         let b = Joiner::open(
             &mut fresh(seed + 1),
             Identity {
@@ -138,11 +151,10 @@ impl Cast {
             },
             &self.b_wrap,
             &self.endpoint(),
-            &dir.0,
+            dir,
             START,
         )
         .unwrap();
-        self.b_dirs.borrow_mut().push(dir);
         (a, hello, b)
     }
 
@@ -611,6 +623,13 @@ fn an_unopenable_wrap_leaves_the_joiner_inactive() {
 fn a_cold_restart_activates_from_the_durable_pending_enrollment() {
     for last in [10, 11] {
         let (cast, mut roster) = Cast::new();
+        // Another attempt's record, for the check that finishing leaves it.
+        let foreign = {
+            let other = Scratch::new();
+            let (mut a, hello, mut b) = cast.readers_in(&roster, 20, &other.0);
+            exchange(&mut a, &mut b, hello, 10, false, |_, message| message).unwrap();
+            fs::read(other.0.join("enroll.pending")).unwrap()
+        };
         let evidence = {
             let (mut a, hello, mut b) = cast.readers(&roster, 1);
             let run = exchange(&mut a, &mut b, hello, last, false, |_, message| message).unwrap();
@@ -659,14 +678,32 @@ fn a_cold_restart_activates_from_the_durable_pending_enrollment() {
         assert!(!persisted(&dir));
         fs::remove_dir(dir.join("roster.next")).unwrap();
         assert_eq!(resume_in(&dir), Ok(head));
+
+        // Until the caller has saved its active state and finished, resume
+        // repeats with the same keys, even after a failed clear.
+        let resumed = || resume(&dir, &cast.b, &cast.b_wrap, &reply, &wrap).unwrap();
+        let active = resumed();
+        assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
+        let mode = |bits| fs::set_permissions(&dir, fs::Permissions::from_mode(bits)).unwrap();
+        mode(0o555);
+        assert_eq!(active.finish(), Err(Error::Store));
+        mode(0o755);
+        drop(active);
+        let active = resumed();
+        assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
+
+        // Finishing leaves another attempt's record alone.
+        fs::write(dir.join("enroll.pending"), &foreign).unwrap();
+        assert_eq!(active.finish(), Ok(()));
+        assert_eq!(fs::read(dir.join("enroll.pending")).unwrap(), foreign);
+        fs::write(dir.join("enroll.pending"), &pending).unwrap();
+        assert_eq!(active.finish(), Ok(()));
         assert!(!dir.join("enroll.pending").exists());
+        drop(active);
+        assert_eq!(resume_in(&dir), Err(Error::Order));
         if last == 10 {
             continue;
         }
-
-        // The chain was saved, then power was lost before the record was cleared.
-        fs::write(dir.join("enroll.pending"), &pending).unwrap();
-        assert_eq!(resume_in(&dir), Ok(head));
 
         // Only genesis was saved.
         let other = Scratch::new();
@@ -701,6 +738,159 @@ fn a_cold_restart_activates_from_the_durable_pending_enrollment() {
         let empty = Scratch::new();
         assert_eq!(resume_in(&empty.0), Err(Error::Order));
         assert!(!persisted(&empty.0));
+    }
+}
+
+// TEST-S5-01. Two attempts share one directory. Whichever reaches step 9
+// second is refused, in either order, and approval evidence updates only its
+// own attempt's record.
+#[test]
+fn a_second_attempt_cannot_replace_a_pending_enrollment() {
+    let (cast, roster) = Cast::new();
+    for first in [0, 1] {
+        let dir = Scratch::new();
+        let (mut a1, hello1, mut b1) = cast.readers_in(&roster, 1, &dir.0);
+        let (mut a2, hello2, mut b2) = cast.readers_in(&roster, 30, &dir.0);
+        let mut runs = [
+            (&mut a1, &mut b1, Some(hello1)),
+            (&mut a2, &mut b2, Some(hello2)),
+        ];
+        let mut run = |index: usize| {
+            let (a, b, hello) = &mut runs[index];
+            exchange(a, b, hello.take().unwrap(), 10, false, |_, message| message)
+        };
+        let winner = run(first).unwrap();
+        let saved = fs::read(dir.0.join("enroll.pending")).unwrap();
+        assert_eq!(run(1 - first).err(), Some(Stop::At(9, Error::Pending)));
+        assert_eq!(fs::read(dir.0.join("enroll.pending")).unwrap(), saved);
+        let evidence = winner.next.unwrap();
+        let (_, winner_b, _) = &mut runs[first];
+        assert_eq!(winner_b.receive(11, &evidence, START), Ok(None));
+    }
+
+    // The first attempt's record is gone (finished elsewhere) and a second
+    // attempt saved its own: the first's late approval does not replace it.
+    let dir = Scratch::new();
+    let (mut a1, hello1, mut b1) = cast.readers_in(&roster, 1, &dir.0);
+    let (mut a2, hello2, mut b2) = cast.readers_in(&roster, 30, &dir.0);
+    let first = exchange(&mut a1, &mut b1, hello1, 10, false, |_, message| message).unwrap();
+    fs::remove_file(dir.0.join("enroll.pending")).unwrap();
+    exchange(&mut a2, &mut b2, hello2, 10, false, |_, message| message).unwrap();
+    let second = fs::read(dir.0.join("enroll.pending")).unwrap();
+    assert_eq!(
+        b1.receive(11, &first.next.unwrap(), START),
+        Err(Error::Pending)
+    );
+    assert_eq!(fs::read(dir.0.join("enroll.pending")).unwrap(), second);
+}
+
+/// After B's enrollment, A provisions a recovery member and then turns it
+/// off: a rotation that issues A and B fresh wraps. B's later wrap is sealed
+/// to `seal_to`.
+fn rotate(
+    cast: &Cast,
+    enrolled: &VerifiedRoster,
+    enrollment: &[u8],
+    seal_to: &str,
+) -> ([Vec<u8>; 2], Vec<u8>) {
+    let recovery = cbor(|out| {
+        out.array(4)?;
+        out.bytes(&[3; 16])?;
+        out.bytes(&Key::new(5).public())?;
+        out.bytes(&Key::new(6).public())?;
+        out.bytes(&hex(C_WRAP_PUBLIC))
+    });
+    let devices = [cast.a.as_slice(), cast.b.as_slice()];
+    let at = enrolled.checkpoint();
+    let provision_core = core(&at, 4, &devices, Some(&recovery));
+    let provision = sign(
+        &provision_core,
+        &[
+            (B, at.version, sha256(enrollment)),
+            ([3; 16], at.version + 1, [0x11; 32]),
+        ],
+        None,
+        &cast.keys[0],
+    );
+    let provisioned = enrolled.advance(&provision).unwrap();
+    let off_core = core(&provisioned.checkpoint(), 6, &devices, None);
+    let later = issue_wrap(
+        &off_core,
+        &B,
+        2,
+        &secret(B_WRAP_PUBLIC),
+        &secret(seal_to),
+        (&[5; 32], &[6; 32]),
+    );
+    let version = at.version + 2;
+    let manifest = cbor(|out| {
+        out.array(2)?;
+        out.uint(24)?;
+        out.array(0)
+    });
+    let off = sign(
+        &off_core,
+        &[(A, version, [0x22; 32]), (B, version, sha256(&later))],
+        Some(&manifest),
+        &cast.keys[0],
+    );
+    // B's later wrap is valid at the rotated head.
+    let rotated = provisioned.advance(&off).unwrap();
+    rotated.verify_wrap(&rotated, &B, &later).unwrap();
+    ([provision, off], later)
+}
+
+// TEST-S5-01. Activation opens the exact enrollment wrap. After a later
+// rotation issues B a fresh wrap, resume refuses that wrap and accepts the
+// enrollment wrap. An unopenable enrollment wrap is refused even when the
+// later wrap would open.
+#[test]
+fn activation_opens_only_the_exact_enrollment_wrap() {
+    for openable in [true, false] {
+        let (mut cast, mut roster) = Cast::new();
+        let seal_to = if openable {
+            B_WRAP_PUBLIC
+        } else {
+            // B holds C's secret, so only a wrap sealed to C's key opens.
+            cast.b_wrap = secret(C_WRAP);
+            C_WRAP_PUBLIC
+        };
+        let evidence = {
+            let (mut a, hello, mut b) = cast.readers(&roster, 1);
+            let run = exchange(&mut a, &mut b, hello, 11, false, |_, message| message).unwrap();
+            run.sent[10].clone()
+        };
+        approve(
+            &mut roster,
+            &cast.endpoint(),
+            &evidence,
+            &mut fresh(9),
+            &ID_KEY,
+            &CONTENT_KEY,
+            &cast.keys[0],
+        )
+        .unwrap();
+        let mut net = Net::new(ORIGIN);
+        let collection = net.hub.install_collection(&cast.genesis).unwrap();
+        let client_a = net.device(collection, A, 2);
+        let head = publish(&mut net, &client_a, &mut roster);
+        let (reply, enrollment) = fetch(&mut net, collection, B, 4, &head.head);
+        let add = client::chain(&reply).unwrap().successors[0].to_vec();
+        let ([provision, off], later) =
+            rotate(&cast, &roster.verified().unwrap(), &enrollment, seal_to);
+        let full = chain(&cast.genesis, &[&add, &provision, &off]);
+        let dir = cast.b_dir();
+        let resumed = |wrap: &[u8]| resume(&dir, &cast.b, &cast.b_wrap, &full, wrap);
+
+        assert_eq!(resumed(&later).err(), Some(Error::Mismatch));
+        if openable {
+            let active = resumed(&enrollment).unwrap();
+            assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
+            assert_eq!(active.roster.verified().unwrap().checkpoint().version, 3);
+        } else {
+            assert_eq!(resumed(&enrollment).err(), Some(Error::Crypto));
+            assert!(!persisted(&dir));
+        }
     }
 }
 

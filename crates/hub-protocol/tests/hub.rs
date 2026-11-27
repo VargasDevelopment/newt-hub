@@ -1233,11 +1233,13 @@ fn a_retried_commit_with_other_wraps_is_refused() {
     );
 }
 
-// TEST-S5-01. A device reads only its own wrap, at the current head. A
-// carried wrap comes from the head that issued it, and a device without a
-// commitment gets null.
+// TEST-S5-01. A device still listed at the head reads only its own wrap, as
+// committed by any state in the stored chain, so a joiner can read its
+// enrollment wrap after later commits. A carried wrap comes from the head
+// that issued it, a device without a commitment gets null, and a head
+// outside the chain or a device no longer listed is refused.
 #[test]
-fn wrap_read_serves_only_the_devices_own_wrap_at_the_current_head() {
+fn wrap_read_serves_the_devices_own_wrap_from_any_state_in_its_chain() {
     let genesis = fixture("genesis");
     let mut net = Net::new(ORIGIN);
     let collection = net.preload(&genesis, named(&["first-add", "carry-provision"]), false);
@@ -1253,7 +1255,30 @@ fn wrap_read_serves_only_the_devices_own_wrap_at_the_current_head() {
         )
     };
     assert_eq!(read(&mut net, &b, &head, &B), Ok(fixture("first-wrap")));
+    assert_eq!(read(&mut net, &b, &added, &B), Ok(fixture("first-wrap")));
+    assert_eq!(read(&mut net, &b, &collection, &B), Ok(vec![0xf6]));
     assert_eq!(read(&mut net, &a, &head, &A), Ok(vec![0xf6]));
     assert_eq!(read(&mut net, &a, &head, &B), Err(client::Error::Refused));
-    assert_eq!(read(&mut net, &b, &added, &B), Err(client::Error::Refused));
+    assert_eq!(
+        read(&mut net, &b, &[0xaa; 32], &B),
+        Err(client::Error::Refused)
+    );
+
+    // A's grant predates a removal that leaves only B listed.
+    let mut net = Net::new(ORIGIN);
+    let chain = ["first-add", "transfer", "provision", "replace", "remove"];
+    let collection = net.preload(&genesis, named(&chain), false);
+    let removed = [77; 16];
+    let grant = Grant {
+        collection,
+        service_key: Key::new(2).public(),
+        scope: Scope::Device(A),
+    };
+    net.store(|tx| tx.save_grant(removed, grant));
+    let a = Client::new(ORIGIN, &ca(), removed, collection, Key::new(2)).unwrap();
+    let added = state(&genesis, &chain[..1]).head;
+    assert_eq!(read(&mut net, &a, &added, &A), Err(client::Error::Refused));
+    // Later commits superseded B's enrollment wrap, so it reads as released.
+    let b = net.device(collection, B, 4);
+    assert_eq!(read(&mut net, &b, &added, &B), Ok(vec![0xf6]));
 }
