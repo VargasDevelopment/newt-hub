@@ -23,3 +23,5 @@ hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio
 hyper = { version = "=1.13.0", default-features = false, features = ["client"] }
 http-body-util = { version = "=0.1.5", default-features = false }
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+# Paused time for the connection deadline tests; adds no crate.
+tokio = { version = "=1.54.1", default-features = false, features = ["test-util"] }

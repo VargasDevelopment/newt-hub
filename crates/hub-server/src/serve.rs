@@ -27,7 +27,7 @@ use hyper_util::{
 use newt_hub_protocol::hub::{self, Hub, MAX_BODY, Operation, valid_origin};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     runtime::Runtime,
     sync::{Semaphore, mpsc, oneshot},
     time::{Sleep, sleep, timeout},
@@ -217,10 +217,15 @@ async fn accept(listener: TcpListener, acceptor: TlsAcceptor, app: Router, deadl
     }
 }
 
-async fn connection(stream: TcpStream, acceptor: TlsAcceptor, app: Router, deadlines: Deadlines) {
+/// One connection from its TLS handshake on. Generic over the socket so
+/// tests can drive it through an in-memory one on paused time.
+async fn connection<S>(socket: S, acceptor: TlsAcceptor, app: Router, deadlines: Deadlines)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     // Write progress is measured at the socket, below TLS: a TLS flush can
     // stay pending for a whole buffer while its ciphertext still drains.
-    let socket = WriteIdle::new(stream, deadlines.write_idle);
+    let socket = WriteIdle::new(socket, deadlines.write_idle);
     let Ok(Ok(tls)) = timeout(deadlines.handshake, acceptor.accept(socket)).await else {
         return;
     };

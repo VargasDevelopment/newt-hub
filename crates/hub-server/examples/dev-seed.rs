@@ -2,7 +2,8 @@
 //! and one device grant, so a test device can make real proof-bound calls.
 //! The collection is the protocol crate's generated genesis fixture and the
 //! device key is its fixture key, a public test value. Never use it for a
-//! real collection.
+//! real collection. It assumes nothing replaces the database's directory
+//! entries while it runs.
 //!
 //! cargo run --locked -p newt-hub-server --example dev-seed -- \
 //!     --origin https://hub.example.com:8443 --db .dev-hub/hub.sqlite

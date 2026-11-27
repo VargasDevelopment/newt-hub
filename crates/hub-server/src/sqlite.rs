@@ -168,8 +168,9 @@ impl SqliteStorage {
     }
 
     /// Initialize a new Hub database at `path`, refusing any file that
-    /// already exists. The name is reserved atomically before SQLite opens
-    /// it; if a later step fails, the reserved file stays.
+    /// already exists. The name is reserved atomically, then SQLite opens it
+    /// again by name, so nothing may replace it in between. If a later step
+    /// fails, the reserved file stays.
     pub fn create(path: &Path, origin: &str) -> std::result::Result<Self, OpenError> {
         fs::File::create_new(path).map_err(OpenError::Io)?;
         Self::open(path, origin)
