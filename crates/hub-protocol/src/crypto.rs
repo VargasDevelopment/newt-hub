@@ -41,7 +41,8 @@ pub fn hmac_sha256(key: &[u8], bytes: &[u8]) -> [u8; 32] {
 }
 
 pub fn verify_hmac_sha256(key: &[u8], bytes: &[u8], expected: &[u8; 32]) -> bool {
-    mac(key, bytes).verify_slice(expected).is_ok()
+    // Fixed-size verification compares through the MAC's zeroizing output.
+    mac(key, bytes).verify(expected.into()).is_ok()
 }
 
 pub fn hkdf_sha256(
@@ -50,13 +51,15 @@ pub fn hkdf_sha256(
     info: &[u8],
     output: &mut [u8],
 ) -> Result<(), Error> {
-    hkdf::Hkdf::<Sha256>::new(salt, input)
-        .expand(info, output)
-        .map_err(|_| Error::Bounds)
+    let (mut prk, expander) = hkdf::Hkdf::<Sha256>::extract(salt, input);
+    // The expander retains keyed HMAC state, so it no longer needs the raw PRK.
+    prk.as_mut_slice().zeroize();
+    expander.expand(info, output).map_err(|_| Error::Bounds)
 }
 
 /// Owns entropy availability for one network boot. The firmware must open it
 /// only after validating live RF entropy or a freshly seeded CSPRNG.
+/// A source with secret state must provide its own cleanup on drop.
 pub struct NetworkEntropy<R> {
     source: R,
     suspended: Option<Error>,
@@ -179,4 +182,22 @@ pub fn open_record(
         return Err(Error::Authentication);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hmac::digest::CtOutput;
+    use x25519_dalek::SharedSecret;
+    use zeroize::ZeroizeOnDrop;
+
+    #[test]
+    fn secret_types_zeroize_on_drop() {
+        fn requires_zeroizing_drop<T: ZeroizeOnDrop>() {}
+
+        requires_zeroizing_drop::<Sha256>();
+        requires_zeroizing_drop::<CtOutput<Hmac<Sha256>>>();
+        requires_zeroizing_drop::<StaticSecret>();
+        requires_zeroizing_drop::<SharedSecret>();
+    }
 }
