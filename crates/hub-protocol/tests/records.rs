@@ -1079,7 +1079,7 @@ fn a_hub_behind_this_reader_proves_no_absence() {
         .preload(&world.genesis, world.chain[..1].to_vec(), false);
     assert_eq!(
         world.b(&mut roster, 0).reconcile(&mut fresh(2), &book),
-        Err(Error::Behind)
+        Ok(Some(Settle::Unconfirmed))
     );
     assert_eq!(world.b(&mut roster, 0).journal(&book).unwrap(), journal);
     assert_eq!(
@@ -1332,4 +1332,125 @@ fn a_signed_drop_of_another_record_is_a_conflict() {
     let journal = world.b(&mut roster, 1).journal(&book).unwrap();
     let observed = journal.observed().map(|seen| (seen.revision, seen.digest));
     assert_eq!(observed, Some((1, seen)));
+}
+
+// SPEC-REPLAY-3 rule 4. B saved a first upload, then observed A's rev 1,
+// which a rotation drops at rev 2 while the Hub shows nothing. The drop of
+// another record stands as the live record: reader choice, no send.
+#[test]
+fn a_drop_of_another_record_under_a_first_upload_is_a_choice() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+    let journal = world.b(&mut roster, 0).journal(&book).unwrap();
+    world.write(book, &locator(1), 2);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    world.remove(C, &BOOKS, &[book]);
+    world.republish(Vec::new());
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+
+    let sent = world.sent().len();
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(3), &book),
+        Ok(Some(Settle::Choice))
+    );
+    assert_eq!(world.sent().len(), sent);
+    let settled = world.b(&mut roster, 1).journal(&book).unwrap();
+    assert_eq!(settled.intent(), journal.intent());
+}
+
+// SPEC-REPLAY-3 rule 1 before withholding. The reply to B's first upload
+// is lost, a rotation migrates it, and the Hub withholds the copy: the
+// signed edge from the saved digest confirms it, with no send.
+#[test]
+fn a_migrated_upload_confirms_while_the_hub_withholds_it() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 0, 4);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+    world.remove(C, &BOOKS, &[]);
+    let migrated = world.record(&book).unwrap();
+    world.withhold(&book, &BOOKS);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+
+    let sent = world.sent().len();
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(2), &book),
+        Ok(Some(Settle::Confirmed))
+    );
+    assert_eq!(world.sent().len(), sent);
+    let journal = world.b(&mut roster, 1).journal(&book).unwrap();
+    assert_eq!(journal.intent(), None);
+    let seen = journal.observed().map(|seen| (seen.revision, seen.digest));
+    assert_eq!(seen, Some((2, migrated.digest)));
+}
+
+// SPEC-REPLAY-3 rule 1, then SPEC-REPLAY-1. The reply to B's upload is
+// lost and a rotation drops it. The signed drop confirms the upload, which
+// is observed itself, so the next observe still reports the loss.
+#[test]
+fn a_dropped_upload_confirms_and_then_shows_the_loss() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 0, 4);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(0));
+    assert_eq!(upload, Err(Error::Pending));
+    let accepted = world.record(&book).unwrap().digest;
+    world.remove(C, &BOOKS, &[book]);
+    let drop = world.record(&book).unwrap();
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let observed = |world: &mut World, roster: &mut DurableRoster| {
+        let journal = world.b(roster, 1).journal(&book).unwrap();
+        journal.observed().map(|seen| (seen.revision, seen.digest))
+    };
+
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(2), &book),
+        Ok(Some(Settle::ConfirmedLost))
+    );
+    let journal = world.b(&mut roster, 1).journal(&book).unwrap();
+    assert_eq!(journal.intent(), None);
+    assert_eq!(observed(&mut world, &mut roster), Some((1, accepted)));
+    assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Dropped));
+    assert_eq!(observed(&mut world, &mut roster), Some((2, drop.digest)));
+}
+
+// A suffix reply with no successors ends at its own genesis, if it has
+// one, so a bare genesis does not reach a later pin. An empty suffix does.
+#[test]
+fn a_bare_genesis_does_not_reach_the_pin() {
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    assert_eq!(roster.verified().unwrap().checkpoint().version, 2);
+    let bare = cbor(|out| {
+        out.array(2)?;
+        out.raw(&world.genesis)?;
+        out.array(0)
+    });
+    let empty = cbor(|out| {
+        out.array(2)?;
+        out.null()?;
+        out.array(0)
+    });
+    world.net.forged = Some(bare);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Err(Error::Behind));
+    world.net.forged = Some(empty);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
 }

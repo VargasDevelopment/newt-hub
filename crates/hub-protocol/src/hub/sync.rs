@@ -16,7 +16,10 @@ use super::{
 };
 use crate::{
     crypto::{NetworkEntropy, TryCryptoRng, sha256},
-    record::{Evidence, Live, Observed, Settle, Upload, Verdict, Walk, judge, settle},
+    record::{
+        Current, Evidence, Journaled, Live, Observed, Settle, Upload, Verdict, Walk, decide, found,
+        judge, seen,
+    },
     roster::{
         Checkpoint,
         durable::{DurableRoster, Observation, StoreError},
@@ -75,19 +78,22 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     /// Hub that no longer serves this head sends its full chain instead, in
     /// which a valid alternate child proves a fork and freezes sync. A
     /// reply that does not end at the durable head, such as a shorter or
-    /// repeated chain, is a Hub behind this reader.
+    /// repeated chain, is a Hub behind this reader. The tip is the reply's
+    /// own: its last successor, else its genesis, else the suffix start.
     pub fn catch_up(&mut self) -> Result<()> {
         let head = self.head()?;
-        let (reply, start) = match self.read_roster(Some(&head.head)) {
-            Err(Error::Refused) => (self.read_roster(None)?, head.collection),
-            reply => (reply?, head.head),
+        let (reply, suffix) = match self.read_roster(Some(&head.head)) {
+            Err(Error::Refused) => (self.read_roster(None)?, false),
+            reply => (reply?, true),
         };
-        let successors = client::chain(&reply)?.successors;
-        let tip = match successors.last() {
-            Some(last) => client::successor_head(last)?,
-            None => start,
+        let chain = client::chain(&reply)?;
+        let tip = match (chain.successors.last(), chain.genesis) {
+            (Some(last), _) => client::successor_head(last)?,
+            (None, Some(genesis)) => sha256(genesis),
+            (None, None) if suffix => head.head,
+            (None, None) => return Err(Error::Behind),
         };
-        for successor in successors {
+        for successor in chain.successors {
             match self.roster.observe(successor).map_err(store)? {
                 Observation::Adopted | Observation::Known => {}
                 Observation::Frozen => return Err(Error::Frozen),
@@ -200,7 +206,9 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     /// Settle `book`'s saved upload by SPEC-REPLAY-3: confirm it, send its
     /// exact bytes again, or reseal its locator over a verified migrated
     /// base, journaling the new bytes before they are sent. Reader choice
-    /// and missing evidence keep the intent. None when nothing is saved.
+    /// and missing evidence keep the intent. A confirmed upload that a
+    /// signed drop removed is reported by the next `observe`. None when
+    /// nothing is saved.
     pub fn reconcile(
         &mut self,
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
@@ -228,19 +236,31 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         }
     }
 
+    /// Gather the evidence and look the upload up in `record::decide`.
     fn settle(&mut self, book: &Id) -> Result<Option<Settle>> {
         let mut journal = self.journal(book)?;
         let Some(intent) = &journal.intent else {
             return Ok(None);
         };
         let saved = Saved::parse(&intent.envelope)?;
-        // Missing edges mean something only on the complete chain.
-        self.catch_up()?;
+        // Missing edges and absence mean something only on the complete
+        // chain. A Hub behind this reader leaves the adopted edges to decide.
+        let behind = match self.catch_up() {
+            Err(Error::Behind) => true,
+            caught => {
+                caught?;
+                false
+            }
+        };
         let head = self.current()?;
-        let live = match self.live(book, journal.observed)? {
-            Read::Record(live, _) => Some(live),
-            Read::Absent => None,
-            Read::Withheld => return Ok(Some(Settle::Unconfirmed)),
+        let current = if behind {
+            Current::Behind
+        } else {
+            match self.live(book, journal.observed)? {
+                Read::Record(live, _) => Current::Record(live),
+                Read::Absent => Current::Absent,
+                Read::Withheld => Current::Withheld,
+            }
         };
         let observed = self
             .walk_observed(book, journal.observed)?
@@ -254,28 +274,41 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
             }
             None => None,
         };
-        let settled = settle(
-            upload,
-            &Evidence {
-                epoch: head.epoch,
-                live: live.as_ref(),
-                saved: &walk,
-                base: base.as_ref(),
-                observed: observed.as_ref(),
-            },
-        );
-        if settled == Settle::Confirmed {
-            // The confirmed record, or its migrated copy, raises the
-            // high-water mark in the same replacement that clears the
-            // intent. A later observation stays.
-            journal.observe(Observed {
-                revision: walk.revision,
-                digest: walk.digest,
-                binding: at,
-            });
-            journal.intent = None;
-            self.save(book, &journal)?;
-        }
+        let evidence = Evidence {
+            epoch: head.epoch,
+            current,
+            saved: &walk,
+            base: base.as_ref(),
+            observed: observed.as_ref(),
+        };
+        let Some(settled) = decide(
+            Journaled::of(upload),
+            seen(&evidence),
+            found(upload, &evidence),
+        ) else {
+            return Ok(None);
+        };
+        // The confirmed record, or its migrated copy, raises the high-water
+        // mark in the same replacement that clears the intent. A lost upload
+        // is observed itself, so the next observe walks on to its drop and
+        // reports the loss. A later observation stays.
+        let confirmed = match settled {
+            Settle::Confirmed => (walk.revision, walk.digest, at),
+            Settle::ConfirmedLost => {
+                let writer = self.roster.find(&saved.writer).map_err(store)?;
+                let writer = writer.ok_or(Error::Refused)?.checkpoint();
+                (upload.revision, upload.digest, writer)
+            }
+            _ => return Ok(Some(settled)),
+        };
+        let (revision, digest, binding) = confirmed;
+        journal.observe(Observed {
+            revision,
+            digest,
+            binding,
+        });
+        journal.intent = None;
+        self.save(book, &journal)?;
         Ok(Some(settled))
     }
 
@@ -359,17 +392,17 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
 
     /// The one rule for Hub absence (SPEC-REPLAY-1, SPEC-CUTOVER-2): it is
     /// evidence only once catch-up has verified that the Hub's chain ends
-    /// at the pinned head, and no adopted manifest lists `book` beyond the
-    /// observation `seen`. Otherwise the last signed entry decides: a drop
-    /// stands as the live record, and a replacement is being withheld.
+    /// at the pinned head, and the last adopted manifest entry for `book`
+    /// signs a source older than the durable observation `seen`. Otherwise
+    /// that entry decides: a drop stands as the live record, and a
+    /// replacement is being withheld.
     fn absence(&mut self, book: &Id, seen: Option<Observed>) -> Result<Read> {
         self.catch_up()?;
         self.current()?;
-        let walked = self.walk_observed(book, seen)?;
         let Some((entry, at)) = self.latest_entry(book)? else {
             return Ok(Read::Absent);
         };
-        if walked.is_some_and(|(walk, _)| walk.revision > entry.revision) {
+        if seen.is_some_and(|seen| seen.revision > entry.revision) {
             return Ok(Read::Absent);
         }
         Ok(match signed_drop(&entry)? {
