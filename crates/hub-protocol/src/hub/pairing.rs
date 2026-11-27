@@ -552,15 +552,13 @@ pub struct Active {
 impl Active {
     /// Remove the pending enrollment once the caller has durably saved its
     /// active state. Until then `resume` stays repeatable. Only this
-    /// activation's own record is removed.
+    /// activation's own record is removed. The directory is synced even when
+    /// the record is already gone, so an earlier unsynced delete is durable.
     pub fn finish(&self) -> Result<()> {
         let directory = self.roster.directory();
-        match PendingEnrollment::load(directory)? {
-            Some(pending) if sha256(&pending.start) == self.start => {
-                PendingEnrollment::clear(directory)
-            }
-            _ => Ok(()),
-        }
+        let own = PendingEnrollment::load(directory)?
+            .is_some_and(|pending| sha256(&pending.start) == self.start);
+        PendingEnrollment::clear(directory, own)
     }
 }
 
@@ -674,7 +672,7 @@ impl<'a, S: Signer> Joiner<'a, S> {
 
     /// Activate from the pending enrollment saved in this attempt's
     /// directory, as `resume` does after a cold restart.
-    pub fn activate(&self, chain: &[u8], wrap: &[u8]) -> Result<Active> {
+    pub fn activate(&self, chain: &[u8], wraps: Wraps<'_>) -> Result<Active> {
         if self.attempt.closed {
             return Err(Error::Closed);
         }
@@ -683,23 +681,33 @@ impl<'a, S: Signer> Joiner<'a, S> {
             self.identity.descriptor,
             self.wrap_secret,
             chain,
-            wrap,
+            wraps,
         )
     }
 }
 
+/// The joiner's wraps, read with wrap/read: the one its enrollment issued,
+/// and its current wrap at the head when later commits followed.
+#[derive(Clone, Copy)]
+pub struct Wraps<'a> {
+    pub enrollment: &'a [u8],
+    pub head: Option<&'a [u8]>,
+}
+
 /// Activate a joiner from durable state alone: its pending enrollment, its
 /// own descriptor and wrap secret. Verify a full roster/read reply from
-/// genesis through the compared checkpoint and the exact add, open the
-/// enrollment wrap, and only then save the chain in one write. A retry after
-/// a cut resumes from a chain an earlier activation saved. The record stays
+/// genesis through the compared checkpoint and the exact add, and only then
+/// save the chain in one write. The enrollment wrap must open, as proof of
+/// the exact enrollment; the keys come from the wrap at the head, which is
+/// required exactly when the head is past the enrolled state. A retry after a
+/// cut resumes from a chain an earlier activation saved. The record stays
 /// until the caller has saved its active state and calls `Active::finish`.
 pub fn resume(
     directory: &Path,
     descriptor: &[u8],
     wrap_secret: &[u8; 32],
     chain: &[u8],
-    wrap: &[u8],
+    wraps: Wraps<'_>,
 ) -> Result<Active> {
     let pending = PendingEnrollment::load(directory)?.ok_or(Error::Order)?;
     let start = codec().decode(Form::PairStart, &pending.start)?;
@@ -744,14 +752,32 @@ pub fn resume(
         pending.candidate.as_ref(),
     )?;
 
-    // Open the exact wrap the enrolled state issued to this joiner. Keys of
-    // any later epoch are adopted through record sync.
+    // The exact wrap the enrolled state issued must open. A later head
+    // pairs with this device's current wrap there, so the installed head and
+    // the returned key share an epoch. Both are verified before either opens.
     let id: [u8; 16] = fixed(codec().decode(Form::Device, descriptor)?.named(Name::Id)?)?;
-    let parsed = codec().decode(Form::Wrap, wrap)?;
-    enrolled
-        .verify_wrap(enrolled, &id, wrap)
-        .map_err(|_| Error::Mismatch)?;
-    let (id_key, content_key) = open_committed(wrap_secret, parsed)?;
+    let verify = |state: &VerifiedRoster, wrap: &[u8]| -> Result<()> {
+        let version = state.wrap_version(&id).ok_or(Error::Mismatch)?;
+        let issuing = usize::try_from(version)
+            .ok()
+            .and_then(|index| states.get(index))
+            .ok_or(Error::Mismatch)?;
+        state
+            .verify_wrap(issuing, &id, wrap)
+            .map_err(|_| Error::Mismatch)
+    };
+    verify(enrolled, wraps.enrollment)?;
+    let current = match (wraps.head, head.checkpoint() == enrolled.checkpoint()) {
+        (None, true) => None,
+        (Some(wrap), false) => verify(head, wrap).map(|()| Some(wrap))?,
+        _ => return Err(Error::Mismatch),
+    };
+    let open = |wrap| open_committed(wrap_secret, codec().decode(Form::Wrap, wrap)?);
+    let enrollment = open(wraps.enrollment)?;
+    let (id_key, content_key) = match current {
+        Some(wrap) => open(wrap)?,
+        None => enrollment,
+    };
 
     let roster = match DurableRoster::open(directory, &pinned.collection) {
         // An earlier activation saved its chain and then lost power or its
@@ -992,12 +1018,12 @@ impl PendingEnrollment {
         }))
     }
 
-    /// Remove the record and sync the directory.
-    fn clear(directory: &Path) -> Result<()> {
-        match fs::remove_file(directory.join(PENDING)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(Error::Store),
+    /// Remove the record when `remove`, then sync the directory either way.
+    fn clear(directory: &Path, remove: bool) -> Result<()> {
+        match remove.then(|| fs::remove_file(directory.join(PENDING))) {
+            None | Some(Ok(())) => {}
+            Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
+            Some(Err(_)) => return Err(Error::Store),
         }
         fs::File::open(directory)
             .and_then(|dir| dir.sync_all())

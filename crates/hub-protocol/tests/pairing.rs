@@ -15,7 +15,7 @@ use newt_hub_protocol::{
     hub::{
         Hash, Id, Operation, RELAY_TTL,
         client::{self, Client, Outcome, Signer},
-        pairing::{Endpoint, Error, Identity, Inviter, Joiner, approve, resume, sas_digits},
+        pairing::{Endpoint, Error, Identity, Inviter, Joiner, Wraps, approve, resume, sas_digits},
     },
     roster::{
         Checkpoint, VerifiedRoster,
@@ -65,6 +65,14 @@ fn chain(genesis: &[u8], successors: &[&[u8]]) -> Vec<u8> {
 fn flip_last(mut message: Vec<u8>) -> Vec<u8> {
     *message.last_mut().unwrap() ^= 1;
     message
+}
+
+/// The enrollment wrap alone, for a head that is the enrolled state.
+fn only(enrollment: &[u8]) -> Wraps<'_> {
+    Wraps {
+        enrollment,
+        head: None,
+    }
 }
 
 fn persisted(directory: &Path) -> bool {
@@ -328,7 +336,7 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
         let reply = client_a
             .call(&mut net, Operation::RosterRead, &client::roster_read(None))
             .unwrap();
-        assert_eq!(b.activate(&reply, &[]).err(), Some(Error::Pending));
+        assert_eq!(b.activate(&reply, only(&[])).err(), Some(Error::Pending));
         assert!(!persisted(&dir_b));
 
         let evidence = get(&mut net, &client_a, 11);
@@ -346,7 +354,7 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
 
         // The Hub now lists B, so B can hold a device grant and read its wrap.
         let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
-        let active = b.activate(&reply, &wrap).unwrap();
+        let active = b.activate(&reply, only(&wrap)).unwrap();
         assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
         assert_eq!(active.roster.verified().unwrap().checkpoint(), head);
     }
@@ -414,7 +422,7 @@ fn a_nonauthority_peer_relays_evidence_for_separate_authority_approval() {
     // C saved its pending enrollment before step 10, but the add is not on
     // the Hub yet.
     assert_eq!(
-        c.activate(&chain(&genesis, &[&first_add]), &[]).err(),
+        c.activate(&chain(&genesis, &[&first_add]), only(&[])).err(),
         Some(Error::Pending)
     );
     assert_eq!(c.receive(11, evidence, START), Ok(None));
@@ -431,7 +439,7 @@ fn a_nonauthority_peer_relays_evidence_for_separate_authority_approval() {
     };
 
     assert_eq!(
-        c.activate(&chain(&genesis, &[&first_add]), &[]).err(),
+        c.activate(&chain(&genesis, &[&first_add]), only(&[])).err(),
         Some(Error::Pending)
     );
     // B is no authority, so its signature cannot make the add.
@@ -476,11 +484,12 @@ fn a_nonauthority_peer_relays_evidence_for_separate_authority_approval() {
     let (reply, wrap) = fetch(&mut net, collection, C, 8, &head.head);
     let alternative = fixture("first-alternative");
     assert_eq!(
-        c.activate(&chain(&genesis, &[&alternative]), &wrap).err(),
+        c.activate(&chain(&genesis, &[&alternative]), only(&wrap))
+            .err(),
         Some(Error::Mismatch)
     );
     assert!(!persisted(&dir_c.0));
-    let active = c.activate(&reply, &wrap).unwrap();
+    let active = c.activate(&reply, only(&wrap)).unwrap();
     assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
     assert_eq!(
         active.roster.verified().unwrap().checkpoint(),
@@ -581,7 +590,7 @@ fn a_peer_that_pinned_another_history_cannot_enroll_the_joiner_on_this_one() {
     real.stage(|_| Ok(Package { successor, wraps })).unwrap();
     let head = publish(&mut net, &client_a, &mut real);
     let (reply, wrap) = fetch(&mut net, collection, C, 8, &head.head);
-    assert_eq!(c.activate(&reply, &wrap).err(), Some(Error::Mismatch));
+    assert_eq!(c.activate(&reply, only(&wrap)).err(), Some(Error::Mismatch));
     assert!(!persisted(&dir_c.0));
 }
 
@@ -609,7 +618,7 @@ fn an_unopenable_wrap_leaves_the_joiner_inactive() {
     let client_a = net.device(collection, A, 2);
     let head = publish(&mut net, &client_a, &mut roster);
     let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
-    assert_eq!(b.activate(&reply, &wrap).err(), Some(Error::Crypto));
+    assert_eq!(b.activate(&reply, only(&wrap)).err(), Some(Error::Crypto));
     assert!(!persisted(&cast.b_dir()));
 }
 
@@ -651,7 +660,7 @@ fn a_cold_restart_activates_from_the_durable_pending_enrollment() {
         let head = publish(&mut net, &client_a, &mut roster);
         let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
         let resume_in = |dir: &Path| {
-            resume(dir, &cast.b, &cast.b_wrap, &reply, &wrap)
+            resume(dir, &cast.b, &cast.b_wrap, &reply, only(&wrap))
                 .map(|active| active.roster.verified().unwrap().checkpoint())
         };
         let dir = cast.b_dir();
@@ -681,12 +690,19 @@ fn a_cold_restart_activates_from_the_durable_pending_enrollment() {
 
         // Until the caller has saved its active state and finished, resume
         // repeats with the same keys, even after a failed clear.
-        let resumed = || resume(&dir, &cast.b, &cast.b_wrap, &reply, &wrap).unwrap();
+        let resumed = || resume(&dir, &cast.b, &cast.b_wrap, &reply, only(&wrap)).unwrap();
         let active = resumed();
         assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
         let mode = |bits| fs::set_permissions(&dir, fs::Permissions::from_mode(bits)).unwrap();
         mode(0o555);
-        assert_eq!(active.finish(), Err(Error::Store));
+        // Root ignores directory permissions, so the failed delete cannot be
+        // staged this way; a probe write shows whether they hold.
+        let probe = dir.join("probe");
+        if fs::write(&probe, b"").is_ok() {
+            fs::remove_file(&probe).unwrap();
+        } else {
+            assert_eq!(active.finish(), Err(Error::Store));
+        }
         mode(0o755);
         drop(active);
         let active = resumed();
@@ -840,21 +856,19 @@ fn rotate(
     ([provision, off], later)
 }
 
-// TEST-S5-01. Activation opens the exact enrollment wrap. After a later
-// rotation issues B a fresh wrap, resume refuses that wrap and accepts the
-// enrollment wrap. An unopenable enrollment wrap is refused even when the
-// later wrap would open.
+// TEST-S5-01. After a later rotation, activation needs both wraps: the exact
+// enrollment wrap must open, and the keys come from B's wrap at the head, so
+// the installed head and the key share an epoch. The rotation wrap is no
+// enrollment wrap, and a missing or unopenable head wrap, or an unopenable
+// enrollment wrap, is refused with nothing saved.
 #[test]
-fn activation_opens_only_the_exact_enrollment_wrap() {
-    for openable in [true, false] {
+fn activation_after_a_rotation_opens_both_wraps_and_returns_the_head_keys() {
+    // (B holds C's wrap secret, the head wrap is sealed to C's key.)
+    for (holds_c, sealed_to_c) in [(false, false), (true, true), (false, true)] {
         let (mut cast, mut roster) = Cast::new();
-        let seal_to = if openable {
-            B_WRAP_PUBLIC
-        } else {
-            // B holds C's secret, so only a wrap sealed to C's key opens.
+        if holds_c {
             cast.b_wrap = secret(C_WRAP);
-            C_WRAP_PUBLIC
-        };
+        }
         let evidence = {
             let (mut a, hello, mut b) = cast.readers(&roster, 1);
             let run = exchange(&mut a, &mut b, hello, 11, false, |_, message| message).unwrap();
@@ -876,21 +890,42 @@ fn activation_opens_only_the_exact_enrollment_wrap() {
         let head = publish(&mut net, &client_a, &mut roster);
         let (reply, enrollment) = fetch(&mut net, collection, B, 4, &head.head);
         let add = client::chain(&reply).unwrap().successors[0].to_vec();
+        let seal_to = if sealed_to_c {
+            C_WRAP_PUBLIC
+        } else {
+            B_WRAP_PUBLIC
+        };
         let ([provision, off], later) =
             rotate(&cast, &roster.verified().unwrap(), &enrollment, seal_to);
         let full = chain(&cast.genesis, &[&add, &provision, &off]);
         let dir = cast.b_dir();
-        let resumed = |wrap: &[u8]| resume(&dir, &cast.b, &cast.b_wrap, &full, wrap);
+        let resumed = |enrollment: &[u8], head: Option<&[u8]>| {
+            resume(
+                &dir,
+                &cast.b,
+                &cast.b_wrap,
+                &full,
+                Wraps { enrollment, head },
+            )
+        };
 
-        assert_eq!(resumed(&later).err(), Some(Error::Mismatch));
-        if openable {
-            let active = resumed(&enrollment).unwrap();
-            assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
+        assert_eq!(resumed(&later, Some(&later)).err(), Some(Error::Mismatch));
+        assert_eq!(resumed(&enrollment, None).err(), Some(Error::Mismatch));
+        assert_eq!(
+            resumed(&enrollment, Some(&enrollment)).err(),
+            Some(Error::Mismatch)
+        );
+        if holds_c == sealed_to_c && !holds_c {
+            let active = resumed(&enrollment, Some(&later)).unwrap();
+            assert_eq!((*active.id_key, *active.content_key), ([5; 32], [6; 32]));
             assert_eq!(active.roster.verified().unwrap().checkpoint().version, 3);
         } else {
-            assert_eq!(resumed(&enrollment).err(), Some(Error::Crypto));
-            assert!(!persisted(&dir));
+            assert_eq!(
+                resumed(&enrollment, Some(&later)).err(),
+                Some(Error::Crypto)
+            );
         }
+        assert_eq!(persisted(&dir), holds_c == sealed_to_c && !holds_c);
     }
 }
 
