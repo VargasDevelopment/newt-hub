@@ -76,7 +76,7 @@ impl<'a> Value<'a> {
         View::new(form, self.0)
     }
 
-    pub(super) fn tag(self) -> Result<u64, Error> {
+    pub(crate) fn tag(self) -> Result<u64, Error> {
         self.items()?.next().ok_or(Error::Schema)??.uint()
     }
 }

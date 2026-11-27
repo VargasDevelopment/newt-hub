@@ -1,0 +1,668 @@
+//! Transport-independent Hub core. An adapter routes each POST body by its
+//! suffix and supplies the configured origin, trusted server time,
+//! transactional storage and entropy.
+
+mod request;
+pub mod storage;
+
+use std::{string::String, vec, vec::Vec};
+
+use crate::{
+    Encoder,
+    crypto::sha256,
+    roster::{P256, VerifiedRoster},
+    verify::{p256_point, p256_prehash},
+    wire::{Codec, Form, Name, V1Bounds, next_revision, origin_host},
+};
+
+use request::{Request, Signed};
+use storage::{
+    Challenge, Collection, Grant, Receipt, ReceiptKey, Record, Relay, Scope, Storage, Transaction,
+};
+
+pub type Id = [u8; 16];
+pub type Hash = [u8; 32];
+pub type Result<T> = core::result::Result<T, Error>;
+
+pub const MAX_BODY: usize = 64 * 1024;
+pub const CHALLENGE_TTL: u64 = 60;
+pub const RELAY_TTL: u64 = 10 * 60;
+const RECEIPT_TTL: u64 = 24 * 60 * 60;
+const MAX_RECORDS: usize = 200;
+const RELAY_STEPS: u64 = 11;
+pub const MAX_RELAY_MESSAGE: usize = 2048;
+const MAX_ORIGIN: usize = 267;
+
+/// Refused covers unknown, forbidden, expired and replayed requests alike, so
+/// a caller learns nothing about scopes it does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Refused,
+    Entropy,
+    Storage,
+}
+
+impl From<crate::Error> for Error {
+    fn from(_: crate::Error) -> Self {
+        Self::Invalid
+    }
+}
+
+pub trait Entropy {
+    /// Fill the whole buffer from a cryptographic RNG or fail.
+    fn fill(&mut self, output: &mut [u8]) -> Result<()>;
+}
+
+#[repr(u64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Challenge = 1,
+    Relay = 3,
+    RosterRead = 4,
+    RosterCommit = 5,
+    RecordRead = 7,
+    RecordCas = 8,
+    MutationStatus = 12,
+    RosterList = 17,
+}
+
+impl Operation {
+    pub fn from_suffix(suffix: &str) -> Option<Self> {
+        Some(match suffix {
+            "challenge" => Self::Challenge,
+            "pairing/relay" => Self::Relay,
+            "roster/read" => Self::RosterRead,
+            "roster/commit" => Self::RosterCommit,
+            "record/read" => Self::RecordRead,
+            "record/cas" => Self::RecordCas,
+            "mutation/status" => Self::MutationStatus,
+            "roster/list" => Self::RosterList,
+            _ => return None,
+        })
+    }
+}
+
+pub struct Hub<S, E> {
+    origin: String,
+    storage: S,
+    entropy: E,
+}
+
+impl<S: Storage, E: Entropy> Hub<S, E> {
+    pub fn new(origin: &str, storage: S, entropy: E) -> Result<Self> {
+        if origin.len() > MAX_ORIGIN || origin_host(origin).is_none() {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            origin: origin.into(),
+            storage,
+            entropy,
+        })
+    }
+
+    /// Trusted provisioning boundary until setup lands. Never route it.
+    pub fn install_collection(&mut self, genesis: &[u8]) -> Result<Hash> {
+        let collection = sha256(genesis);
+        VerifiedRoster::genesis(P256::HOST, &collection, genesis).map_err(|_| Error::Invalid)?;
+        self.storage.transaction(|tx| {
+            if tx.collection(&collection)?.is_some() {
+                return Err(Error::Refused);
+            }
+            tx.save_collection(
+                collection,
+                Collection {
+                    genesis: genesis.into(),
+                    successors: Vec::new(),
+                    fenced: false,
+                },
+            )?;
+            Ok(collection)
+        })
+    }
+
+    /// Trusted provisioning boundary until pairing lands. The service key
+    /// comes from the verified head roster.
+    pub fn issue_grant(&mut self, collection: Hash, device: Id) -> Result<Id> {
+        let entropy = &mut self.entropy;
+        self.storage.transaction(|tx| {
+            let scope = tx.collection(&collection)?.ok_or(Error::Refused)?;
+            let head = verify_chain(&collection, &scope)?
+                .pop()
+                .ok_or(Error::Storage)?;
+            let (service_key, _) = head.device_service(&device).ok_or(Error::Refused)?;
+            save_grant(tx, entropy, collection, service_key, Scope::Device(device))
+        })
+    }
+
+    /// Trusted provisioning boundary until pairing lands: a temporary grant
+    /// for the joiner's proposed service key, limited to one live attempt.
+    pub fn issue_pairing_grant(
+        &mut self,
+        collection: Hash,
+        attempt: Id,
+        service_key: [u8; 65],
+        now: u64,
+    ) -> Result<Id> {
+        if !p256_point(&service_key) {
+            return Err(Error::Invalid);
+        }
+        let entropy = &mut self.entropy;
+        self.storage.transaction(|tx| {
+            live_relay(tx, &collection, &attempt, now)?;
+            save_grant(
+                tx,
+                entropy,
+                collection,
+                service_key,
+                Scope::Pairing(attempt),
+            )
+        })
+    }
+
+    /// Serve one routed POST body at trusted server time `now` (seconds).
+    pub fn handle(&mut self, operation: Operation, body: &[u8], now: u64) -> Result<Vec<u8>> {
+        if body.len() > MAX_BODY {
+            return Err(Error::Invalid);
+        }
+        if operation == Operation::Challenge {
+            let id = request::challenge(body)?;
+            let entropy = &mut self.entropy;
+            return self.storage.transaction(|tx| {
+                let grant = tx.grant(&id)?.ok_or(Error::Refused)?;
+                access(tx, &grant, now)?;
+                let mut nonce = [0; 32];
+                entropy.fill(&mut nonce)?;
+                let expires = now.checked_add(CHALLENGE_TTL).ok_or(Error::Invalid)?;
+                tx.save_challenge(id, Some(Challenge { nonce, expires }))?;
+                encode(35, |out| {
+                    out.array(1)?;
+                    out.bytes(&nonce)
+                })
+            });
+        }
+        let signed = Signed::decode(operation, body)?;
+        let origin = self.origin.as_str();
+        self.storage.transaction(|tx| {
+            let grant = tx.grant(&signed.grant)?.ok_or(Error::Refused)?;
+            let challenge = tx.challenge(&signed.grant)?.ok_or(Error::Refused)?;
+            if challenge.expires <= now || challenge.nonce != signed.challenge {
+                return Err(Error::Refused);
+            }
+            let request = sha256(signed.request_bytes);
+            let proof = service_proof(
+                origin,
+                &signed.grant,
+                &grant.collection,
+                operation,
+                &signed.challenge,
+                &request,
+            )?;
+            if !p256_prehash(&grant.service_key, &sha256(&proof), &signed.signature) {
+                return Err(Error::Refused);
+            }
+            tx.save_challenge(signed.grant, None)?;
+            let key = ReceiptKey {
+                grant: signed.grant,
+                operation: operation as u64,
+                request,
+            };
+            // A refusal after a valid proof still commits the consumed challenge.
+            match serve(tx, origin, now, key, &grant, signed.request) {
+                Err(Error::Refused) => Ok(Err(Error::Refused)),
+                result => result.map(Ok),
+            }
+        })?
+    }
+}
+
+fn save_grant<E: Entropy>(
+    tx: &mut impl Transaction,
+    entropy: &mut E,
+    collection: Hash,
+    service_key: [u8; 65],
+    scope: Scope,
+) -> Result<Id> {
+    let mut id = [0; 16];
+    entropy.fill(&mut id)?;
+    tx.save_grant(
+        id,
+        Grant {
+            collection,
+            service_key,
+            scope,
+        },
+    )?;
+    Ok(id)
+}
+
+/// What an active grant may reach right now.
+enum Access {
+    Device {
+        device: Id,
+        authority: bool,
+        collection: Collection,
+        chain: Vec<VerifiedRoster>,
+    },
+    Pairing(Id),
+}
+
+fn access(tx: &mut impl Transaction, grant: &Grant, now: u64) -> Result<Access> {
+    match grant.scope {
+        Scope::Device(device) => {
+            let collection = tx.collection(&grant.collection)?.ok_or(Error::Refused)?;
+            let chain = verify_chain(&grant.collection, &collection)?;
+            let head = chain.last().ok_or(Error::Storage)?;
+            let authority = match head.device_service(&device) {
+                Some((key, authority)) if key == grant.service_key => authority,
+                _ => return Err(Error::Refused),
+            };
+            Ok(Access::Device {
+                device,
+                authority,
+                collection,
+                chain,
+            })
+        }
+        Scope::Pairing(attempt) => {
+            live_relay(tx, &grant.collection, &attempt, now)?;
+            Ok(Access::Pairing(attempt))
+        }
+    }
+}
+
+fn serve(
+    tx: &mut impl Transaction,
+    origin: &str,
+    now: u64,
+    key: ReceiptKey,
+    grant: &Grant,
+    request: Request<'_>,
+) -> Result<Vec<u8>> {
+    match (access(tx, grant, now)?, request) {
+        (
+            Access::Pairing(granted),
+            Request::Relay {
+                attempt,
+                step,
+                message,
+            },
+        ) if granted == attempt => relay(tx, grant.collection, true, attempt, step, message, now),
+        (Access::Pairing(_), _) => Err(Error::Refused),
+        (
+            Access::Device { .. },
+            Request::Relay {
+                attempt,
+                step,
+                message,
+            },
+        ) => relay(tx, grant.collection, false, attempt, step, message, now),
+        (
+            Access::Device {
+                device,
+                authority,
+                collection,
+                chain,
+            },
+            request,
+        ) => Context {
+            origin,
+            now,
+            key,
+            scope: grant.collection,
+            service_key: grant.service_key,
+            device,
+            authority,
+            collection: &collection,
+            chain: &chain,
+        }
+        .dispatch(tx, request),
+    }
+}
+
+fn live_relay(
+    tx: &mut impl Transaction,
+    collection: &Hash,
+    attempt: &Id,
+    now: u64,
+) -> Result<Relay> {
+    tx.relay(collection)?
+        .filter(|relay| relay.expires > now && &relay.attempt == attempt)
+        .ok_or(Error::Refused)
+}
+
+/// The enrolled peer (A) writes odd steps and opens an attempt with step 1;
+/// the joiner (B) writes even steps. Steps are written once and in order, and
+/// an exact duplicate write is accepted again. A read returns the step's
+/// message or null.
+fn relay(
+    tx: &mut impl Transaction,
+    collection: Hash,
+    joiner: bool,
+    attempt: Id,
+    step: usize,
+    message: Option<&[u8]>,
+    now: u64,
+) -> Result<Vec<u8>> {
+    let Some(message) = message else {
+        let relay = live_relay(tx, &collection, &attempt, now)?;
+        return match relay.messages.get(step - 1) {
+            Some(saved) => encode(saved.len() + 3, |out| out.bytes(saved)),
+            None => Ok(vec![0xf6]),
+        };
+    };
+    if step.is_multiple_of(2) != joiner {
+        return Err(Error::Refused);
+    }
+    let mut relay = match tx.relay(&collection)?.filter(|relay| relay.expires > now) {
+        Some(relay) if relay.attempt == attempt => relay,
+        None if step == 1 => Relay {
+            attempt,
+            expires: now.checked_add(RELAY_TTL).ok_or(Error::Invalid)?,
+            messages: Vec::new(),
+        },
+        _ => return Err(Error::Refused),
+    };
+    match relay.messages.get(step - 1) {
+        Some(saved) if saved.as_slice() == message => {}
+        None if relay.messages.len() + 1 == step => {
+            relay.messages.push(message.into());
+            tx.save_relay(collection, relay)?;
+        }
+        _ => return Err(Error::Refused),
+    }
+    Ok(vec![0xf6])
+}
+
+struct Context<'a> {
+    origin: &'a str,
+    now: u64,
+    key: ReceiptKey,
+    scope: Hash,
+    service_key: [u8; 65],
+    device: Id,
+    authority: bool,
+    collection: &'a Collection,
+    chain: &'a [VerifiedRoster],
+}
+
+impl Context<'_> {
+    fn dispatch(&self, tx: &mut impl Transaction, request: Request<'_>) -> Result<Vec<u8>> {
+        let head = self.chain.last().ok_or(Error::Storage)?;
+        let current = head.checkpoint();
+        match request {
+            Request::Relay { .. } => Err(Error::Refused),
+            Request::RosterRead(after) => {
+                let from = match after {
+                    None => 0,
+                    Some(hash) => self
+                        .chain
+                        .iter()
+                        .position(|state| state.checkpoint().head == hash)
+                        .ok_or(Error::Refused)?,
+                };
+                let successors = &self.collection.successors[from..];
+                let mut out = vec![0x82];
+                out.extend_from_slice(if after.is_none() {
+                    &self.collection.genesis
+                } else {
+                    &[0xf6]
+                });
+                out.extend_from_slice(&encode(3, |out| out.array(successors.len()))?);
+                for successor in successors {
+                    out.extend_from_slice(successor);
+                }
+                Ok(out)
+            }
+            Request::RosterList => Ok(self
+                .collection
+                .successors
+                .last()
+                .unwrap_or(&self.collection.genesis)
+                .clone()),
+            Request::RecordRead(book) => Ok(tx
+                .record(&self.scope, &book)?
+                .map_or_else(|| vec![0xf6], |record| record.envelope)),
+            Request::RosterCommit(signed) => {
+                if self.collection.fenced {
+                    return Err(Error::Refused);
+                }
+                if let Some(receipt) = self.receipt(tx, &self.key, current.epoch)? {
+                    return self.encode_receipt(&self.key, receipt);
+                }
+                if !self.authority {
+                    return Err(Error::Refused);
+                }
+                // Rotations change the epoch and go through cutover instead.
+                let next = head
+                    .advance(signed)
+                    .map_err(|_| Error::Refused)?
+                    .checkpoint();
+                if next.epoch != current.epoch {
+                    return Err(Error::Refused);
+                }
+                let mut collection = self.collection.clone();
+                collection.successors.push(signed.into());
+                tx.save_collection(self.scope, collection)?;
+                self.remember(tx, current.epoch, Some(next.head))
+            }
+            Request::RecordCas(base, envelope) => {
+                self.record_cas(tx, current.epoch, base, envelope)
+            }
+            // Status is a read, so a fence does not stop reconciliation.
+            Request::MutationStatus(operation, request) => {
+                let key = ReceiptKey {
+                    grant: self.key.grant,
+                    operation,
+                    request,
+                };
+                let receipt = self.receipt(tx, &key, current.epoch)?.unwrap_or(Receipt {
+                    collection: self.scope,
+                    epoch: current.epoch,
+                    outcome: 3,
+                    identity: None,
+                    expires: self.now,
+                });
+                self.encode_receipt(&key, receipt)
+            }
+        }
+    }
+
+    /// SPEC-REPLAY-1: fence, current epoch, a same-epoch writer head in the
+    /// verified chain that lists this grant's device, then the predecessor
+    /// revision and digest (or initial absence) and the next revision.
+    fn record_cas(
+        &self,
+        tx: &mut impl Transaction,
+        epoch: u64,
+        base: Option<u32>,
+        envelope: crate::wire::View<'_>,
+    ) -> Result<Vec<u8>> {
+        let header = envelope.field(0)?.view(Form::RecordHeader);
+        let collection = fixed(header.field(2)?)?;
+        let book = fixed(header.field(3)?)?;
+        let revision = u32::try_from(header.field(4)?.uint()?).map_err(|_| Error::Invalid)?;
+        let binding = header.named(Name::Binding)?;
+        if self.collection.fenced
+            || collection != self.scope
+            || header.field(5)?.uint()? != epoch
+            || Some(binding.tag()?) != Form::OrdinaryBinding.tag()
+        {
+            return Err(Error::Refused);
+        }
+        let binding = binding.view(Form::OrdinaryBinding);
+        let writer_version = binding.field(0)?.uint()?;
+        let writer_head: Hash = fixed(binding.field(1)?)?;
+        let writer = self
+            .chain
+            .iter()
+            .find(|state| {
+                let at = state.checkpoint();
+                at.version == writer_version && at.head == writer_head && at.epoch == epoch
+            })
+            .ok_or(Error::Refused)?;
+        if writer
+            .device_service(&self.device)
+            .is_none_or(|(key, _)| key != self.service_key)
+        {
+            return Err(Error::Refused);
+        }
+        if let Some(receipt) = self.receipt(tx, &self.key, epoch)? {
+            return self.encode_receipt(&self.key, receipt);
+        }
+        let predecessor = header.named(Name::Predecessor)?;
+        let digest = sha256(envelope.encoded());
+        let current = tx.record(&collection, &book)?;
+        // The exact envelope is already live: a lost reply after its receipt expired.
+        if current
+            .as_ref()
+            .is_some_and(|record| record.digest == digest)
+        {
+            return self.remember(tx, epoch, Some(digest));
+        }
+        let matches = match current {
+            Some(record) => {
+                base == Some(record.revision)
+                    && !predecessor.is_null()
+                    && predecessor.bytes()? == record.digest
+                    && next_revision(record.revision) == Ok(revision)
+            }
+            None => {
+                base.is_none()
+                    && predecessor.is_null()
+                    && revision == 1
+                    && tx.record_count(&collection)? < MAX_RECORDS
+            }
+        };
+        if !matches {
+            return self.remember(tx, epoch, None);
+        }
+        tx.save_record(
+            collection,
+            book,
+            Record {
+                revision,
+                digest,
+                envelope: envelope.encoded().into(),
+            },
+        )?;
+        self.remember(tx, epoch, Some(digest))
+    }
+
+    /// A receipt counts only in this grant's collection and current epoch.
+    fn receipt(
+        &self,
+        tx: &mut impl Transaction,
+        key: &ReceiptKey,
+        epoch: u64,
+    ) -> Result<Option<Receipt>> {
+        Ok(tx.receipt(key)?.filter(|row| {
+            row.collection == self.scope && row.epoch == epoch && row.expires > self.now
+        }))
+    }
+
+    fn remember(
+        &self,
+        tx: &mut impl Transaction,
+        epoch: u64,
+        identity: Option<Hash>,
+    ) -> Result<Vec<u8>> {
+        let receipt = Receipt {
+            collection: self.scope,
+            epoch,
+            outcome: if identity.is_some() { 1 } else { 2 },
+            identity,
+            expires: self.now.checked_add(RECEIPT_TTL).ok_or(Error::Invalid)?,
+        };
+        let encoded = self.encode_receipt(&self.key, receipt)?;
+        tx.save_receipt(self.key, receipt, self.now)?;
+        Ok(encoded)
+    }
+
+    fn encode_receipt(&self, key: &ReceiptKey, receipt: Receipt) -> Result<Vec<u8>> {
+        encode_form(Form::Receipt, 512, |out| {
+            out.array(10)?;
+            out.uint(32)?;
+            out.uint(1)?;
+            out.uint(1)?;
+            out.text(self.origin)?;
+            out.bytes(&key.grant)?;
+            out.bytes(&receipt.collection)?;
+            out.uint(key.operation)?;
+            out.bytes(&key.request)?;
+            out.uint(receipt.outcome)?;
+            match receipt.identity {
+                Some(digest) => out.bytes(&digest),
+                None => out.null(),
+            }
+        })
+    }
+}
+
+/// Canonical service-proof preimage. The request digest covers the exact
+/// inner request array.
+pub fn service_proof(
+    origin: &str,
+    grant: &Id,
+    collection: &Hash,
+    operation: Operation,
+    challenge: &Hash,
+    request_digest: &Hash,
+) -> Result<Vec<u8>> {
+    encode_form(Form::ServiceProof, 512, |out| {
+        out.array(9)?;
+        out.uint(31)?;
+        out.uint(1)?;
+        out.uint(1)?;
+        out.text(origin)?;
+        out.bytes(grant)?;
+        out.bytes(collection)?;
+        out.uint(operation as u64)?;
+        out.bytes(challenge)?;
+        out.bytes(request_digest)
+    })
+}
+
+/// States after genesis and after each stored successor, in order.
+fn verify_chain(id: &Hash, collection: &Collection) -> Result<Vec<VerifiedRoster>> {
+    let mut state =
+        VerifiedRoster::genesis(P256::HOST, id, &collection.genesis).map_err(|_| Error::Storage)?;
+    let mut states = Vec::with_capacity(collection.successors.len() + 1);
+    for signed in &collection.successors {
+        let next = state.advance(signed).map_err(|_| Error::Storage)?;
+        states.push(state);
+        state = next;
+    }
+    states.push(state);
+    Ok(states)
+}
+
+fn codec() -> Codec<'static> {
+    Codec::new(&V1Bounds, p256_point)
+}
+
+fn fixed<const N: usize>(value: crate::wire::Value<'_>) -> Result<[u8; N]> {
+    value.bytes()?.try_into().map_err(|_| Error::Invalid)
+}
+
+fn encode(
+    capacity: usize,
+    write: impl FnOnce(&mut Encoder<'_>) -> core::result::Result<(), crate::Error>,
+) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; capacity];
+    let mut out = Encoder::new(&mut bytes);
+    write(&mut out)?;
+    let len = out.finish().len();
+    bytes.truncate(len);
+    Ok(bytes)
+}
+
+fn encode_form(
+    form: Form,
+    capacity: usize,
+    write: impl FnOnce(&mut Encoder<'_>) -> core::result::Result<(), crate::Error>,
+) -> Result<Vec<u8>> {
+    let bytes = encode(capacity, write)?;
+    codec().validate(form, &bytes)?;
+    Ok(bytes)
+}

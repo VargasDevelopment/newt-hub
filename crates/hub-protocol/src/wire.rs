@@ -1,4 +1,12 @@
 mod origin;
+#[cfg(all(
+    feature = "client-crypto",
+    feature = "host-verify",
+    not(target_os = "none")
+))]
+pub(crate) fn origin_host(value: &str) -> Option<&str> {
+    origin::host(value)
+}
 mod schema;
 mod view;
 
@@ -101,6 +109,30 @@ impl<'a> Codec<'a> {
         encoder.bytes(source.named(Name::Digest)?.bytes()?)?;
         encoder.uint(reason.uint()?)?;
         self.validate(Form::Drop, encoder.finish()).map(Some)
+    }
+
+    #[cfg(all(
+        feature = "client-crypto",
+        feature = "host-verify",
+        not(target_os = "none")
+    ))]
+    pub(crate) fn take<'b>(&self, form: Form, input: &mut Decoder<'b>) -> Result<View<'b>, Error> {
+        let original = input.remaining();
+        self.form(form, input)?;
+        Ok(View::new(
+            form,
+            &original[..original.len() - input.remaining().len()],
+        ))
+    }
+
+    /// Validate a standalone trust descriptor and check that it names
+    /// `origin`: a CA descriptor by hostname, a pin by the exact origin.
+    pub fn trust_names(&self, origin: &str, trust: &[u8]) -> Result<bool, Error> {
+        let pin = match self.decode(Form::CaTrust, trust) {
+            Ok(ca) => return Ok(origin::host(origin) == Some(ca.named(Name::Host)?.text()?)),
+            Err(_) => self.decode(Form::PinTrust, trust)?,
+        };
+        Ok(origin == pin.named(Name::Origin)?.text()?)
     }
 
     pub fn unpad_locator<'b>(&self, bucket: &'b [u8]) -> Result<&'b [u8], Error> {

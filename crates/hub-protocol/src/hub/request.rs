@@ -1,0 +1,128 @@
+use crate::{
+    Decoder,
+    wire::{Form, View},
+};
+
+use super::{Error, Hash, Id, MAX_RELAY_MESSAGE, Operation, RELAY_STEPS, Result, codec};
+
+pub(super) struct Signed<'a> {
+    pub grant: Id,
+    pub challenge: Hash,
+    pub signature: [u8; 64],
+    pub request_bytes: &'a [u8],
+    pub request: Request<'a>,
+}
+
+pub(super) enum Request<'a> {
+    Relay {
+        attempt: Id,
+        step: usize,
+        message: Option<&'a [u8]>,
+    },
+    RosterRead(Option<Hash>),
+    RosterCommit(&'a [u8]),
+    RosterList,
+    RecordRead(Id),
+    RecordCas(Option<u32>, View<'a>),
+    MutationStatus(u64, Hash),
+}
+
+impl<'a> Signed<'a> {
+    pub fn decode(operation: Operation, bytes: &'a [u8]) -> Result<Self> {
+        let mut input = Decoder::new(bytes);
+        array(&mut input, 4)?;
+        let grant = *input.fixed()?;
+        let challenge = *input.fixed()?;
+        let start = input.remaining();
+        let request = Request::decode(operation, &mut input)?;
+        let request_bytes = &start[..start.len() - input.remaining().len()];
+        let signature = *input.fixed()?;
+        end(&input)?;
+        Ok(Self {
+            grant,
+            challenge,
+            signature,
+            request_bytes,
+            request,
+        })
+    }
+}
+
+impl<'a> Request<'a> {
+    fn decode(operation: Operation, input: &mut Decoder<'a>) -> Result<Self> {
+        use Operation::*;
+        let count = match operation {
+            RosterList => 0,
+            RecordCas | MutationStatus => 2,
+            Relay => 3,
+            Challenge => return Err(Error::Invalid),
+            _ => 1,
+        };
+        array(input, count)?;
+        Ok(match operation {
+            RosterList => Self::RosterList,
+            Relay => Self::Relay {
+                attempt: *input.fixed()?,
+                step: match input.uint()? {
+                    step @ 1..=RELAY_STEPS => step as usize,
+                    _ => return Err(Error::Invalid),
+                },
+                message: optional(input, |input| Ok(input.bytes(MAX_RELAY_MESSAGE)?))?,
+            },
+            RosterRead => Self::RosterRead(optional(input, |input| Ok(*input.fixed()?))?),
+            RosterCommit => {
+                Self::RosterCommit(codec().take(Form::SignedSuccessor, input)?.encoded())
+            }
+            RecordRead => Self::RecordRead(*input.fixed()?),
+            RecordCas => Self::RecordCas(
+                optional(input, |input| match u32::try_from(input.uint()?) {
+                    Ok(value) if value != 0 => Ok(value),
+                    _ => Err(Error::Invalid),
+                })?,
+                codec().take(Form::Envelope, input)?,
+            ),
+            MutationStatus => {
+                let original = input.uint()?;
+                if original != RosterCommit as u64 && original != RecordCas as u64 {
+                    return Err(Error::Invalid);
+                }
+                Self::MutationStatus(original, *input.fixed()?)
+            }
+            Challenge => return Err(Error::Invalid),
+        })
+    }
+}
+
+pub(super) fn challenge(bytes: &[u8]) -> Result<Id> {
+    let mut input = Decoder::new(bytes);
+    array(&mut input, 1)?;
+    let id = *input.fixed()?;
+    end(&input)?;
+    Ok(id)
+}
+
+fn array(input: &mut Decoder<'_>, count: usize) -> Result<()> {
+    if input.array(count)? != count {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn end(input: &Decoder<'_>) -> Result<()> {
+    if !input.remaining().is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn optional<'a, T>(
+    input: &mut Decoder<'a>,
+    read: impl FnOnce(&mut Decoder<'a>) -> Result<T>,
+) -> Result<Option<T>> {
+    if input.next()? == 0xf6 {
+        input.null()?;
+        Ok(None)
+    } else {
+        read(input).map(Some)
+    }
+}
