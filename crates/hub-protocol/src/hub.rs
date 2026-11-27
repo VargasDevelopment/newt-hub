@@ -448,13 +448,22 @@ impl Context<'_> {
                     return self.encode_receipt(&self.key, receipt);
                 }
                 // An exact retry after its receipt expired, even once this
-                // device has handed over authority, reports the commit.
+                // device has handed over authority, reports the commit. Only
+                // the device that was authority over its parent could have
+                // sent it, and only within this epoch, so a replay by another
+                // member, of an older epoch or of a rotation is refused.
                 if let Some(index) = self
                     .collection
                     .successors
                     .iter()
                     .position(|stored| stored.as_slice() == signed)
                 {
+                    let parent = &self.chain[index];
+                    if parent.checkpoint().epoch != current.epoch
+                        || parent.device_service(&self.device) != Some((self.service_key, true))
+                    {
+                        return Err(Error::Refused);
+                    }
                     let head = self.chain[index + 1].checkpoint().head;
                     return self.remember(tx, current.epoch, Some(head));
                 }

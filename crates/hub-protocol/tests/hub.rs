@@ -1019,6 +1019,44 @@ fn roster_retries_reconcile_after_receipts_expire_and_a_transfer() {
     );
 }
 
+// TEST-S4-02. A stored successor answers an exact retry only for the device
+// that was authority over its parent, within the current epoch: a replay by
+// another member, of an older epoch's successor or of a rotation is refused.
+#[test]
+fn roster_replays_by_others_or_from_older_epochs_are_refused() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, named(&["first-add"]), false);
+    let b = net.device(collection, B, 4);
+    let replay = |net: &mut Net, client: &Client<Key>, name| {
+        client.mutate(
+            net,
+            Operation::RosterCommit,
+            &client::roster_commit(&fixture(name)),
+        )
+    };
+    assert_eq!(
+        replay(&mut net, &b, "first-add"),
+        Err(client::Error::Refused),
+        "not the authority over the parent"
+    );
+
+    let chain = ["first-add", "transfer", "provision", "replace", "remove"];
+    let collection = net.preload(&genesis, named(&chain), false);
+    assert_ne!(
+        state(&genesis, &chain[..4]).epoch,
+        state(&genesis, &chain).epoch
+    );
+    let b = net.device(collection, B, 4);
+    for name in ["provision", "remove"] {
+        assert_eq!(
+            replay(&mut net, &b, name),
+            Err(client::Error::Refused),
+            "{name} is from before this epoch"
+        );
+    }
+}
+
 // TEST-S4-02. Two writers race from one base: revision and digest CAS commits
 // one and reports a conflict to the other, which rebases. Lost replies
 // reconcile through the exact retry and mutation status without a second write.
