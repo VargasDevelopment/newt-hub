@@ -1,3 +1,5 @@
+pub mod durable;
+
 use crate::{
     crypto::sha256,
     verify::{p256_point, p256_prehash},

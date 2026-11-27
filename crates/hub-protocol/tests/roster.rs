@@ -99,3 +99,131 @@ fn verifies_each_transition_with_its_parent_signer_epoch_and_commitments() {
         assert_eq!(state.checkpoint().epoch, epoch);
     }
 }
+
+use newt_hub_protocol::roster::durable::{DurableRoster, Observation, StoreError};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "newt-roster-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn adoption_requires_a_durable_checkpoint_and_rejects_rollback() {
+    let dir = Scratch::new();
+    let genesis = fixture("genesis");
+    let collection = sha256(&genesis);
+    let first = fixture("first-add");
+    let mut roster = DurableRoster::initialize(&dir.0, &collection, &genesis).unwrap();
+    let previous = roster.verified().unwrap().checkpoint();
+
+    // Block the replacement before it can be synced or installed.
+    fs::create_dir(dir.0.join("roster.next")).unwrap();
+    assert!(matches!(roster.observe(&first), Err(StoreError::Io(_))));
+    assert!(roster.verified().is_err());
+    drop(roster);
+    fs::remove_dir(dir.0.join("roster.next")).unwrap();
+
+    let mut roster = DurableRoster::open(&dir.0, &collection).unwrap();
+    assert_eq!(roster.verified().unwrap().checkpoint(), previous);
+    assert_eq!(roster.observe(&first).unwrap(), Observation::Adopted);
+    let current = roster.verified().unwrap().checkpoint();
+    assert_eq!(current.version, 1);
+    drop(roster);
+
+    let mut roster = DurableRoster::open(&dir.0, &collection).unwrap();
+    assert_eq!(roster.verified().unwrap().checkpoint(), current);
+    assert_eq!(roster.observe(&first).unwrap(), Observation::Known);
+    assert_eq!(roster.status(&previous.head).unwrap(), Observation::Known);
+    assert_eq!(roster.verified().unwrap().checkpoint(), current);
+    drop(roster);
+
+    fs::remove_file(dir.0.join("roster.state")).unwrap();
+    assert!(DurableRoster::open(&dir.0, &collection).is_err());
+}
+
+#[test]
+fn a_lost_reply_retries_only_the_exact_durable_successor_after_reboot() {
+    let dir = Scratch::new();
+    let genesis = fixture("genesis");
+    let collection = sha256(&genesis);
+    let first = fixture("first-add");
+    let mut roster = DurableRoster::initialize(&dir.0, &collection, &genesis).unwrap();
+    assert!(DurableRoster::open(&dir.0, &collection).is_err());
+    roster
+        .stage(|checkpoint| {
+            assert_eq!(checkpoint.head, collection);
+            Ok(first.clone())
+        })
+        .unwrap();
+    assert_eq!(roster.verified().unwrap().checkpoint().version, 0);
+    drop(roster);
+
+    let mut roster = DurableRoster::open(&dir.0, &collection).unwrap();
+    assert_eq!(roster.retry().unwrap(), Some(first.as_slice()));
+    assert!(matches!(
+        roster.stage(|_| panic!("signed a competing child while pending")),
+        Err(StoreError::Uncertain)
+    ));
+    assert_eq!(roster.retry().unwrap(), Some(first.as_slice()));
+    assert_eq!(roster.observe(&first).unwrap(), Observation::Adopted);
+    assert_eq!(roster.retry().unwrap(), None);
+    drop(roster);
+    let roster = DurableRoster::open(&dir.0, &collection).unwrap();
+    assert_eq!(roster.retry().unwrap(), None);
+    assert_eq!(roster.verified().unwrap().checkpoint().version, 1);
+}
+
+#[test]
+fn unknown_and_forged_heads_stay_pending_but_a_proven_fork_survives_reboot() {
+    let dir = Scratch::new();
+    let genesis = fixture("genesis");
+    let collection = sha256(&genesis);
+    let first = fixture("first-add");
+    let mut roster = DurableRoster::initialize(&dir.0, &collection, &genesis).unwrap();
+    roster.observe(&first).unwrap();
+    roster.observe(&fixture("transfer")).unwrap();
+
+    assert_eq!(roster.status(&[88; 32]).unwrap(), Observation::Pending);
+    for label in ["wrong-parent", "wrong-signer"] {
+        assert_eq!(
+            roster.observe(&fixture(label)).unwrap(),
+            Observation::Pending
+        );
+    }
+    assert_eq!(roster.verified().unwrap().checkpoint().version, 2);
+    assert_eq!(
+        roster.observe(&fixture("first-alternative")).unwrap(),
+        Observation::Frozen
+    );
+    drop(roster);
+
+    let mut roster = DurableRoster::open(&dir.0, &collection).unwrap();
+    assert!(matches!(roster.verified(), Err(StoreError::Frozen)));
+    assert!(matches!(roster.retry(), Err(StoreError::Frozen)));
+    assert!(matches!(
+        roster.stage(|_| panic!("signed while frozen")),
+        Err(StoreError::Frozen)
+    ));
+    assert_eq!(roster.observe(&first).unwrap(), Observation::Frozen);
+}

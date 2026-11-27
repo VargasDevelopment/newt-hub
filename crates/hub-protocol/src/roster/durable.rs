@@ -1,0 +1,356 @@
+//! Host persistence for a single enrolled collection on a local filesystem.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    vec::Vec,
+};
+
+use super::{Checkpoint, Error, Hash, VerifiedRoster, codec, fixed};
+use crate::{
+    crypto::sha256,
+    wire::{Form, MAX_SUCCESSORS},
+};
+
+const MAGIC: &[u8] = b"NHR1";
+const MAX_OBJECT: usize = 64 * 1024;
+const MAX_SNAPSHOT: usize = (MAX_OBJECT + 4) * (MAX_SUCCESSORS as usize + 3) + 64;
+const STATE: &str = "roster.state";
+const NEXT: &str = "roster.next";
+
+#[derive(Debug)]
+pub enum StoreError {
+    Io(io::Error),
+    Protocol(Error),
+    Corrupt,
+    AlreadyExists,
+    Uncertain,
+    Frozen,
+}
+
+impl From<io::Error> for StoreError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<Error> for StoreError {
+    fn from(error: Error) -> Self {
+        Self::Protocol(error)
+    }
+}
+
+type Result<T> = core::result::Result<T, StoreError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observation {
+    Adopted,
+    Known,
+    Pending,
+    Frozen,
+}
+
+/// Owns an exclusive writer lock on the dedicated collection directory.
+/// A failed save disables this handle until the caller reopens and reconciles it.
+pub struct DurableRoster {
+    directory: PathBuf,
+    _lock: File,
+    snapshot: Snapshot,
+    uncertain: bool,
+}
+
+struct Snapshot {
+    genesis: Vec<u8>,
+    chain: Vec<Vec<u8>>,
+    pending: Option<Vec<u8>>,
+    fork: Option<Vec<u8>>,
+}
+
+impl DurableRoster {
+    pub fn initialize(directory: &Path, collection: &Hash, genesis: &[u8]) -> Result<Self> {
+        let lock = lock(directory)?;
+        if directory.join(STATE).try_exists()? {
+            return Err(StoreError::AlreadyExists);
+        }
+        VerifiedRoster::genesis(collection, genesis)?;
+        let mut store = Self {
+            directory: directory.into(),
+            _lock: lock,
+            snapshot: Snapshot {
+                genesis: genesis.into(),
+                chain: Vec::new(),
+                pending: None,
+                fork: None,
+            },
+            uncertain: false,
+        };
+        store.persist()?;
+        Ok(store)
+    }
+
+    pub fn open(directory: &Path, collection: &Hash) -> Result<Self> {
+        let lock = lock(directory)?;
+        // A predecessor may have renamed its snapshot and failed the directory sync.
+        File::open(directory)?.sync_all()?;
+        let path = directory.join(STATE);
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take((MAX_SNAPSHOT + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        let snapshot = Snapshot::decode(&bytes)?;
+        snapshot.validate(collection)?;
+        Ok(Self {
+            directory: directory.into(),
+            _lock: lock,
+            snapshot,
+            uncertain: false,
+        })
+    }
+
+    pub fn verified(&self) -> Result<VerifiedRoster<'_>> {
+        self.active()?;
+        Ok(self.snapshot.head()?)
+    }
+
+    /// Sign only after checking that the parent is resolved, then save the exact
+    /// signed child before making it available through retry().
+    pub fn stage(&mut self, sign: impl FnOnce(Checkpoint) -> Result<Vec<u8>>) -> Result<()> {
+        self.active()?;
+        if self.snapshot.pending.is_some() {
+            return Err(StoreError::Uncertain);
+        }
+        let head = self.snapshot.head()?;
+        let signed = sign(head.checkpoint())?;
+        head.advance(&signed)?;
+        self.snapshot.pending = Some(signed);
+        self.persist()
+    }
+
+    pub fn retry(&self) -> Result<Option<&[u8]>> {
+        self.active()?;
+        Ok(self.snapshot.pending.as_deref())
+    }
+
+    pub fn status(&self, head: &Hash) -> Result<Observation> {
+        if self.frozen()? {
+            return Ok(Observation::Frozen);
+        }
+        Ok(if self.snapshot.find(head)?.is_some() {
+            Observation::Known
+        } else {
+            Observation::Pending
+        })
+    }
+
+    /// Observe a successor retrieved from the Hub. Unknown ancestry or invalid
+    /// bytes leave the head pending. Only two valid children prove a fork.
+    pub fn observe(&mut self, signed: &[u8]) -> Result<Observation> {
+        if self.frozen()? {
+            return Ok(Observation::Frozen);
+        }
+        let outcome = self.snapshot.verify_observation(signed)?;
+        match outcome {
+            Observation::Adopted => {
+                self.snapshot.chain.push(signed.into());
+                self.snapshot.pending = None;
+                self.persist()?;
+            }
+            Observation::Frozen => {
+                self.snapshot.fork = Some(signed.into());
+                self.persist()?;
+            }
+            Observation::Known | Observation::Pending => {}
+        }
+        Ok(outcome)
+    }
+
+    fn frozen(&self) -> Result<bool> {
+        if self.uncertain {
+            return Err(StoreError::Uncertain);
+        }
+        Ok(self.snapshot.fork.is_some())
+    }
+
+    fn active(&self) -> Result<()> {
+        if self.frozen()? {
+            return Err(StoreError::Frozen);
+        }
+        Ok(())
+    }
+
+    fn persist(&mut self) -> Result<()> {
+        self.uncertain = true;
+        let bytes = self.snapshot.encode()?;
+        let next = self.directory.join(NEXT);
+        let state = self.directory.join(STATE);
+        let mut file = File::create(&next)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(next, &state)?;
+        File::open(&self.directory)?.sync_all()?;
+        let mut installed = Vec::new();
+        File::open(state)?
+            .take((bytes.len() + 1) as u64)
+            .read_to_end(&mut installed)?;
+        if bytes != installed {
+            return Err(StoreError::Corrupt);
+        }
+        self.uncertain = false;
+        Ok(())
+    }
+}
+
+impl Snapshot {
+    fn anchor(&self) -> super::Result<VerifiedRoster<'_>> {
+        VerifiedRoster::genesis(&sha256(&self.genesis), &self.genesis)
+    }
+
+    fn head(&self) -> super::Result<VerifiedRoster<'_>> {
+        self.chain
+            .iter()
+            .try_fold(self.anchor()?, |head, signed| head.advance(signed))
+    }
+
+    fn find(&self, wanted: &Hash) -> super::Result<Option<VerifiedRoster<'_>>> {
+        let mut head = self.anchor()?;
+        for signed in &self.chain {
+            if &head.checkpoint().head == wanted {
+                return Ok(Some(head));
+            }
+            head = head.advance(signed)?;
+        }
+        Ok((&head.checkpoint().head == wanted).then_some(head))
+    }
+
+    fn verify_observation(&self, signed: &[u8]) -> Result<Observation> {
+        let Ok(parent) = parent_hash(signed) else {
+            return Ok(Observation::Pending);
+        };
+        let Some(parent) = self.find(&parent)? else {
+            return Ok(Observation::Pending);
+        };
+        let Ok(candidate) = parent.advance(signed) else {
+            return Ok(Observation::Pending);
+        };
+        let checkpoint = candidate.checkpoint();
+        if let Some(existing) = self.chain.get(parent.checkpoint().version as usize) {
+            let existing = parent.advance(existing)?;
+            return Ok(if checkpoint == existing.checkpoint() {
+                Observation::Known
+            } else {
+                Observation::Frozen
+            });
+        }
+        if let Some(saved) = &self.pending {
+            let expected = parent.advance(saved)?;
+            if checkpoint != expected.checkpoint() {
+                return Ok(Observation::Frozen);
+            }
+            if signed != saved {
+                return Ok(Observation::Pending);
+            }
+        }
+        Ok(Observation::Adopted)
+    }
+
+    fn validate(&self, collection: &Hash) -> Result<()> {
+        VerifiedRoster::genesis(collection, &self.genesis)?;
+        let head = self.head()?;
+        if let Some(signed) = &self.pending {
+            head.advance(signed)?;
+        }
+        if let Some(fork) = &self.fork
+            && self.verify_observation(fork)? != Observation::Frozen
+        {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(())
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.push(
+            self.chain
+                .len()
+                .try_into()
+                .map_err(|_| StoreError::Corrupt)?,
+        );
+        let items = core::iter::once(self.genesis.as_slice())
+            .chain(self.chain.iter().map(Vec::as_slice))
+            .chain([
+                self.pending.as_deref().unwrap_or_default(),
+                self.fork.as_deref().unwrap_or_default(),
+            ]);
+        for item in items {
+            if item.len() > MAX_OBJECT {
+                return Err(StoreError::Corrupt);
+            }
+            out.extend_from_slice(&(item.len() as u32).to_be_bytes());
+            out.extend_from_slice(item);
+        }
+        let digest = sha256(&out);
+        out.extend_from_slice(&digest);
+        Ok(out)
+    }
+
+    fn decode(encoded: &[u8]) -> Result<Self> {
+        if encoded.len() < 32 || encoded.len() > MAX_SNAPSHOT {
+            return Err(StoreError::Corrupt);
+        }
+        let (body, digest) = encoded.split_at(encoded.len() - 32);
+        let (&count, mut items) = body
+            .strip_prefix(MAGIC)
+            .and_then(|body| body.split_first())
+            .ok_or(StoreError::Corrupt)?;
+        if sha256(body) != digest || u64::from(count) > MAX_SUCCESSORS {
+            return Err(StoreError::Corrupt);
+        }
+        let genesis = object(&mut items)?.into();
+        let mut chain = Vec::with_capacity(count.into());
+        for _ in 0..count {
+            chain.push(object(&mut items)?.into());
+        }
+        let pending = object(&mut items)?;
+        let fork = object(&mut items)?;
+        if !items.is_empty() {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(Self {
+            genesis,
+            chain,
+            pending: (!pending.is_empty()).then(|| pending.into()),
+            fork: (!fork.is_empty()).then(|| fork.into()),
+        })
+    }
+}
+
+fn object<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let (length, rest) = input.split_first_chunk().ok_or(StoreError::Corrupt)?;
+    let length = u32::from_be_bytes(*length) as usize;
+    if length > MAX_OBJECT {
+        return Err(StoreError::Corrupt);
+    }
+    let (object, rest) = rest.split_at_checked(length).ok_or(StoreError::Corrupt)?;
+    *input = rest;
+    Ok(object)
+}
+
+fn parent_hash(signed: &[u8]) -> super::Result<Hash> {
+    let signed = codec().decode(Form::SignedSuccessor, signed)?;
+    let body = signed.field(0)?.view(Form::SignedBody);
+    let core = body.field(0)?.view(Form::Core);
+    fixed(&core.field(3)?)
+}
+
+fn lock(directory: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("roster.lock"))?;
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
+}

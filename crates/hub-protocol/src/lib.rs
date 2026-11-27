@@ -19,3 +19,9 @@ pub mod verify;
     not(target_os = "none")
 ))]
 pub mod roster;
+#[cfg(all(
+    feature = "client-crypto",
+    feature = "host-verify",
+    not(target_os = "none")
+))]
+extern crate std;

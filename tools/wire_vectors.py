@@ -229,6 +229,9 @@ def run():
     aa, zz = [a[0], 2, *a[2:]], [z[0], 1, *z[2:]]
     r2 = [b(4, 16), point(7), point(8), b(32)]
     n = [b(5, 16), 1, point(9), point(10), b(33)]
+    alternative_core = [*core[:5], 4, 1, 0, [a], recovery]
+    alternative_body = [3, alternative_core, [commit(recovery[0], 1)], None]
+    alternative = [4, alternative_body, signature(alternative_body, 1)]
     carry_provision = step(successor, 4, 2, 0, [a, z], recovery,
                            [commitment, commit(recovery[0], 2)], 1)
     carry_changed = step(successor, 4, 2, 0, [a, z], recovery,
@@ -253,7 +256,7 @@ def run():
         return [4, body, signature(body, signer)]
 
     roster = [
-        ("genesis", genesis), ("first-add", successor), ("first-wrap", wrap),
+        ("genesis", genesis), ("first-add", successor), ("first-alternative", alternative), ("first-wrap", wrap),
         ("carry-provision", carry_provision), ("carry-changed", carry_changed),
         ("transfer", rotation), ("provision", provision), ("replace", replace),
         ("remove", remove), ("recover", recover), ("off", off),
