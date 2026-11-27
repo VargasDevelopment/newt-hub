@@ -14,6 +14,11 @@ impl<'a> View<'a> {
         Self { form, encoded }
     }
 
+    #[cfg(feature = "client-crypto")]
+    pub(crate) fn form(self) -> Form {
+        self.form
+    }
+
     pub fn encoded(self) -> &'a [u8] {
         self.encoded
     }
@@ -67,7 +72,7 @@ impl<'a> Value<'a> {
         Ok((0..count).map(move |_| decoder.item().map(Value)))
     }
 
-    pub(super) fn view(self, form: Form) -> View<'a> {
+    pub(crate) fn view(self, form: Form) -> View<'a> {
         View::new(form, self.0)
     }
 

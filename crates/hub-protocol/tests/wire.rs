@@ -6,42 +6,14 @@ use support::entropy;
 
 use newt_hub_protocol::{
     Encoder, Error,
-    crypto::{hkdf_sha256, hmac_sha256, open_wrap, seal_wrap, sha256, verify_hmac_sha256},
-    verify::p256_point,
-    wire::{Bounds, Codec, Form, Name, encode, next_revision},
+    crypto::{
+        hkdf_sha256, hmac_sha256, open_record, open_wrap, seal_wrap, sha256, verify_hmac_sha256,
+    },
+    verify::{p256_point, p256_prehash},
+    wire::{Bounds, Codec, Form, Name, V1Bounds, encode, next_revision},
 };
 
 use Form::*;
-
-struct Limits;
-
-static WRAP_PAYLOAD_SIZE: std::sync::LazyLock<usize> =
-    std::sync::LazyLock::new(|| vector("WrapPayload", 0).len() + 16);
-
-impl Bounds for Limits {
-    fn maximum(&self, form: Form, field: usize) -> Option<usize> {
-        let (name, max) = match form {
-            Core => (Name::Devices, 8),
-            SignedBody => (Name::Commitments, 9),
-            RotationManifest | Inventory => (Name::Rows, 200),
-            LocalSealedRecord => (Name::Sealed, 512),
-            Wrap => (Name::Sealed, *WRAP_PAYLOAD_SIZE),
-            Locator if form.position(Name::Href) == Some(field) => (Name::Href, 128),
-            Locator => (Name::Quote, 128),
-            Drop => (Name::Reason, 128),
-            CaTrust => (Name::Host, 96),
-            PairStart | BackupAnchor | DeviceCredentials | PinTrust | ServiceProof | Receipt => {
-                (Name::Origin, 96)
-            }
-            _ => return None,
-        };
-        (form.position(name) == Some(field)).then_some(max)
-    }
-
-    fn record_bucket(&self) -> usize {
-        512
-    }
-}
 
 fn hex(s: &str) -> Vec<u8> {
     s.as_bytes()
@@ -160,7 +132,7 @@ fn reencode(mut input: &[u8], out: &mut Encoder<'_>) -> Result<(), Error> {
 
 #[test]
 fn independent_cbor_and_sha256_vectors() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     let mut out = [0; 2048];
     for (name, expected, digest) in vectors() {
         let result = encode(&codec, form(name), &mut out, |out| reencode(&expected, out));
@@ -208,8 +180,147 @@ fn independent_book_id_sas_and_confirmation_domains() {
 }
 
 #[test]
+fn independent_low_s_signatures_cover_the_validated_preimages() {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let mut out = [0; 2048];
+    for line in include_str!("fixtures/signatures.txt").lines() {
+        let mut parts = line.split_ascii_whitespace();
+        let form = form(parts.next().unwrap());
+        let expected = hex(parts.next().unwrap());
+        let public = hex(parts.next().unwrap()).try_into().unwrap();
+        let signature = hex(parts.next().unwrap()).try_into().unwrap();
+        let bytes = encode(&codec, form, &mut out, |out| reencode(&expected, out)).unwrap();
+        assert_eq!(bytes, expected);
+        let digest = sha256(bytes);
+        assert!(p256_prehash(&public, &digest, &signature), "{form:?}");
+        let mut changed = digest;
+        changed[0] ^= 1;
+        assert!(!p256_prehash(&public, &changed, &signature), "{form:?}");
+    }
+}
+
+#[test]
+fn independent_record_and_local_sealing_vectors() {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let collection = sha256(&vector("Genesis", 0));
+    let expected: Vec<_> = include_str!("fixtures/derivations.txt")
+        .lines()
+        .map(|line| hex(line.split_once(' ').unwrap().1))
+        .collect();
+
+    for (index, form) in ["ContentDerivationInfo", "IdDerivationInfo"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut key = [0; 32];
+        hkdf_sha256(Some(&collection), &[23; 32], &vector(form, 0), &mut key).unwrap();
+        assert_eq!(key.as_slice(), expected[7 + index]);
+    }
+    let mut bucket = [0; 512];
+    codec
+        .pad_locator(&vector("Locator", 0), &mut bucket)
+        .unwrap();
+    for (index, key) in [[7; 32], [21; 32]].iter().enumerate() {
+        check_seal(Envelope, index, key, &bucket);
+    }
+    for (index, plain) in ["DeviceCredentials", "CutoverKey"].into_iter().enumerate() {
+        let mut key = [0; 32];
+        hkdf_sha256(
+            None,
+            &[22; 32],
+            &vector("LocalSealingInfo", index),
+            &mut key,
+        )
+        .unwrap();
+        assert_eq!(key.as_slice(), expected[9 + index]);
+        check_seal(LocalSealedRecord, index, &key, &vector(plain, 0));
+    }
+}
+
+fn check_seal(form: Form, index: usize, key: &[u8; 32], plain: &[u8]) {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let bytes = vector(&format!("{form:?}"), index);
+    let view = codec.decode(form, &bytes).unwrap();
+    let aad = view.field(0).unwrap().encoded();
+    let nonce = view.field(1).unwrap().bytes().unwrap().try_into().unwrap();
+    let mut ciphertext = view.field(2).unwrap().bytes().unwrap().to_vec();
+    let mut bad_aad_ciphertext = ciphertext.clone();
+    let tag = view.field(3).unwrap().bytes().unwrap().try_into().unwrap();
+    open_record(key, nonce, aad, tag, &mut ciphertext).unwrap();
+    assert_eq!(ciphertext, plain);
+    let mut changed = aad.to_vec();
+    changed[0] ^= 1;
+    assert!(open_record(key, nonce, &changed, tag, &mut bad_aad_ciphertext).is_err());
+}
+
+#[test]
+fn recovery_backup_matches_the_independent_entry_and_authenticates_the_anchor() {
+    use newt_hub_protocol::backup::{Backup, Error};
+
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let anchor = vector("BackupAnchor", 0);
+    let digest = sha256(&anchor);
+    let expected = include_str!("fixtures/derivations.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix("backup-entry "))
+        .map(hex)
+        .unwrap();
+    let backup = Backup::new(&[24; 32], digest.first_chunk().unwrap());
+    assert_eq!(backup.encode().as_slice(), expected);
+    let decoded = Backup::decode(&expected).unwrap();
+    assert_eq!(decoded.secret(), &[24; 32]);
+    assert!(decoded.matches_anchor(&codec, &anchor));
+    let mut substitution = anchor.clone();
+    *substitution.last_mut().unwrap() ^= 1;
+    assert!(!decoded.matches_anchor(&codec, &substitution));
+
+    let mut entered: Vec<_> = expected
+        .iter()
+        .map(|&byte| {
+            if byte == b'-' {
+                b' '
+            } else {
+                byte.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    assert_eq!(
+        Backup::decode(&entered).unwrap().anchor_digest(),
+        decoded.anchor_digest()
+    );
+    // Separators are optional per boundary, but never doubled or at the ends.
+    let compact: Vec<_> = entered.iter().copied().filter(|&b| b != b' ').collect();
+    let mixed: Vec<_> = expected
+        .iter()
+        .enumerate()
+        .filter(|&(index, &byte)| byte != b'-' || index % 4 == 0)
+        .map(|(_, &byte)| byte)
+        .collect();
+    assert!(mixed.len() > compact.len() && mixed.len() < expected.len());
+    for accepted in [&compact, &mixed] {
+        assert_eq!(
+            Backup::decode(accepted).unwrap().anchor_digest(),
+            decoded.anchor_digest()
+        );
+    }
+    let doubled = [&expected[..6], b"-", &expected[6..]].concat();
+    let leading = [b"-", &expected[..]].concat();
+    let trailing = [&expected[..], b" "].concat();
+    for rejected in [&doubled, &leading, &trailing] {
+        assert_eq!(Backup::decode(rejected).err(), Some(Error::Format));
+    }
+    entered[5] = if entered[5] == b'a' { b'b' } else { b'a' };
+    assert_eq!(Backup::decode(&entered).err(), Some(Error::Check));
+    let mut spare = expected;
+    let index = spare.len() - 2;
+    // A valid last data symbol has an alphabet index divisible by 8.
+    spare[index] += 1;
+    assert_eq!(Backup::decode(&spare).err(), Some(Error::Format));
+}
+
+#[test]
 fn rejects_noncanonical_types_fields_and_lengths() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     for nonminimal in [&[0x83, 0x18, 17, 1, 1][..], &[0x98, 3, 17, 1, 1]] {
         assert_eq!(
             codec.validate(ContentDerivationInfo, nonminimal),
@@ -247,29 +358,31 @@ fn rejects_noncanonical_types_fields_and_lengths() {
 
 #[test]
 fn limits_are_applied_before_consuming_each_variable_kind() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     // The over-bound declarations are deliberately followed by no payload.
     assert_eq!(
-        codec.validate(CaTrust, &[0x82, 0x18, 26, 0x78, 97]),
+        codec.validate(CaTrust, &[0x82, 0x18, 26, 0x78, 254]),
         Err(Error::Bound)
     );
     assert_eq!(
         codec.validate(RotationManifest, &[0x82, 0x18, 24, 0x98, 201]),
         Err(Error::Bound)
     );
-    let mut wrap = vector("Wrap", 0);
-    let max = Limits
-        .maximum(Wrap, Wrap.position(Name::Sealed).unwrap())
-        .unwrap();
-    let header = wrap.len() - max - 2;
-    wrap[header + 1] = (max + 1).try_into().unwrap();
-    wrap.truncate(header + 2);
-    assert_eq!(codec.validate(Wrap, &wrap), Err(Error::Bound));
+    // The encoded local record ends with the ciphertext length and tag.
+    let sealed = vector("LocalSealedRecord", 0);
+    let view = codec.decode(LocalSealedRecord, &sealed).unwrap();
+    let start = find(&sealed, view.named(Name::Sealed).unwrap().encoded());
+    let mut oversized = sealed[..start].to_vec();
+    oversized.extend_from_slice(&[0x59, 0x03, 0x6b]); // 875, without payload
+    assert_eq!(
+        codec.validate(LocalSealedRecord, &oversized),
+        Err(Error::Bound)
+    );
 }
 
 #[test]
 fn preserves_unicode_and_checks_padding_and_revision_overflow() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     let composed = vector("Locator", 0);
     let decomposed = vector("Locator", 1);
     let mut out = [0; 512];
@@ -310,7 +423,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> usize {
 
 #[test]
 fn rejects_invalid_points_and_noncanonical_x25519_encodings() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     let device = vector("Device", 0);
     let offset = find(&device, &[0x58, 65]) + 2;
     let mut off_curve = device.clone();
@@ -335,7 +448,7 @@ fn rejects_invalid_points_and_noncanonical_x25519_encodings() {
 
 #[test]
 fn rejects_duplicate_ids_and_keys_across_roles_and_slots() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     let a = vector("Device", 0);
     let core = vector("Core", 0);
     let first = find(&core, &a);
@@ -374,7 +487,7 @@ fn rejects_duplicate_ids_and_keys_across_roles_and_slots() {
 
 #[test]
 fn rejects_reordered_or_duplicate_commitments_manifests_and_inventory() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     for (form, fixture, list) in [
         (SignedBody, "Commitment", vector("SignedBody", 0)),
         (
@@ -396,17 +509,13 @@ fn rejects_reordered_or_duplicate_commitments_manifests_and_inventory() {
         let id_offset = find(&row, &[0x50]) + 1;
         let second_id = position + row.len() + id_offset;
         invalid[second_id..second_id + 16].fill(0);
-        if form == RotationManifest {
-            let drop_start = position + row.len() + find(&row, &[0x85, 0x18, 25]);
-            invalid[drop_start + 4..drop_start + 20].fill(0);
-        }
         assert_eq!(codec.validate(form, &invalid), Err(Error::Order));
     }
 }
 
 #[test]
 fn origin_and_trust_bytes_must_match() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     let mut out = [0; 128];
     let origin = "https://example.com";
     for invalid in [
@@ -444,7 +553,7 @@ fn origin_and_trust_bytes_must_match() {
 
 #[test]
 fn rejects_invalid_wire_relationships() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     for line in include_str!("fixtures/wire-invalid.txt").lines() {
         let mut parts = line.split_ascii_whitespace();
         let label = parts.next().unwrap();
@@ -456,7 +565,7 @@ fn rejects_invalid_wire_relationships() {
 
 #[test]
 fn rejects_noncanonical_ipv6_and_ip_ca_trust() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     let mut out = [0; 128];
     let address = std::net::Ipv6Addr::LOCALHOST;
     let canonical = format!("https://[{address}]");
@@ -489,7 +598,7 @@ fn rejects_noncanonical_ipv6_and_ip_ca_trust() {
 
 #[test]
 fn real_wrap_seals_at_codec_limit_and_opens_from_validated_fields() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     let header = vector("WrapHeader", 0);
     let info = vector("WrapInfo", 0);
     let payload = vector("WrapPayload", 0);
@@ -505,7 +614,7 @@ fn real_wrap_seals_at_codec_limit_and_opens_from_validated_fields() {
     )
     .unwrap();
     body.extend_from_slice(&seal.tag);
-    assert_eq!(body.len(), *WRAP_PAYLOAD_SIZE);
+    assert_eq!(body.len(), 86);
     let mut encoded = [0; 512];
     let wrapped = encode(&codec, Wrap, &mut encoded, |out| {
         out.array(4)?;
@@ -533,32 +642,30 @@ fn real_wrap_seals_at_codec_limit_and_opens_from_validated_fields() {
 }
 
 #[test]
-fn every_provisional_bound_fits_its_encoded_payload() {
+fn every_variable_bound_is_applied_by_the_codec() {
     struct Exact(Form, usize, usize);
     impl Bounds for Exact {
         fn maximum(&self, form: Form, index: usize) -> Option<usize> {
             if form == self.0 && index == self.1 {
                 Some(self.2)
             } else {
-                Limits.maximum(form, index)
+                V1Bounds.maximum(form, index)
             }
         }
         fn record_bucket(&self) -> usize {
-            Limits.record_bucket()
+            V1Bounds.record_bucket()
         }
     }
 
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     for (form, field) in [
         (Core, Name::Devices),
         (SignedBody, Name::Commitments),
         (RotationManifest, Name::Rows),
         (Inventory, Name::Rows),
         (LocalSealedRecord, Name::Sealed),
-        (Wrap, Name::Sealed),
         (Locator, Name::Href),
         (Locator, Name::Quote),
-        (Drop, Name::Reason),
         (CaTrust, Name::Host),
         (PairStart, Name::Origin),
         (BackupAnchor, Name::Origin),
@@ -576,7 +683,7 @@ fn every_provisional_bound_fits_its_encoded_payload() {
             Name::Sealed => value.bytes().unwrap().len(),
             _ => value.text().unwrap().len(),
         };
-        assert!(Limits.maximum(form, index).unwrap() >= length);
+        assert!(V1Bounds.maximum(form, index).unwrap() >= length);
         assert!(
             Codec::new(&Exact(form, index, length), p256_point)
                 .validate(form, &bytes)
@@ -590,6 +697,84 @@ fn every_provisional_bound_fits_its_encoded_payload() {
     }
 }
 
+// Each row pins a published v1 limit. The independent fixtures carry the field
+// at that exact size and one unit past it, with every other field valid.
+#[test]
+fn every_frozen_v1_bound_accepts_its_limit_and_refuses_one_more() {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let fixtures = include_str!("fixtures/bounds.txt");
+    let fixture = |label: &str| {
+        let mut parts = fixtures
+            .lines()
+            .find_map(|line| line.strip_prefix(label)?.strip_prefix(' '))
+            .unwrap()
+            .split(' ');
+        (hex(parts.next().unwrap()), parts.next().unwrap())
+    };
+    let origin = 267;
+    // Fixed widths have no caller bound.
+    for (form, index, limit, variable) in [
+        (Core, 7, 8, true),
+        (SignedBody, 1, 9, true),
+        (RotationManifest, 0, 200, true),
+        (Inventory, 0, 200, true),
+        (LocalSealedRecord, 2, 874, true),
+        (Locator, 3, 384, true),
+        (Locator, 6, 82, true),
+        (CaTrust, 0, 253, true),
+        (PairStart, 6, origin, true),
+        (BackupAnchor, 1, origin, true),
+        (DeviceCredentials, 1, origin, true),
+        (PinTrust, 0, origin, true),
+        (ServiceProof, 2, origin, true),
+        (Receipt, 2, origin, true),
+        (Wrap, 2, 86, false),
+        (Envelope, 2, 512, false),
+    ] {
+        let label = format!("{form:?}.{index}");
+        let (at, over) = fixture(&label);
+        let field = codec.decode(form, &at).unwrap().field(index).unwrap();
+        let length = match form {
+            Core | SignedBody | RotationManifest | Inventory => field.items().unwrap().count(),
+            Locator | CaTrust | PairStart | BackupAnchor | DeviceCredentials | PinTrust
+            | ServiceProof | Receipt => field.text().unwrap().len(),
+            _ => field.bytes().unwrap().len(),
+        };
+        assert_eq!(length, limit, "{label}");
+        assert_eq!(
+            V1Bounds.maximum(form, index),
+            variable.then_some(limit),
+            "{label}"
+        );
+        assert_eq!(
+            codec.validate(form, &hex(over)),
+            Err(Error::Bound),
+            "{label}"
+        );
+    }
+}
+
+// A drop row carries only its reason code. Rebuilding its drop from the source
+// row must give the independent bytes and digest for each code.
+#[test]
+fn drop_rows_rebuild_the_independent_drop_for_each_reason() {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let drops: Vec<_> = vectors().filter(|(form, ..)| *form == "Drop").collect();
+    let rows: Vec<_> = vectors()
+        .filter(|(form, ..)| *form == "ManifestRow")
+        .map(|(_, bytes, _)| bytes)
+        .collect();
+    let mut out = [0; 64];
+    for (row, (_, drop, digest)) in rows.iter().zip(&drops) {
+        let rebuilt = codec.rebuild_drop(row, &mut out).unwrap().unwrap();
+        assert_eq!(rebuilt, drop.as_slice());
+        assert_eq!(sha256(rebuilt).as_slice(), digest.as_slice());
+    }
+    assert_eq!(drops.len(), 2);
+    assert_ne!(drops[0].1, drops[1].1);
+    assert_eq!(codec.rebuild_drop(&rows[2], &mut out), Ok(None));
+}
+
 #[test]
 fn dns_label_and_name_size_boundaries() {
     struct DnsLimits;
@@ -598,7 +783,7 @@ fn dns_label_and_name_size_boundaries() {
             (form == CaTrust && form.position(Name::Host) == Some(field)).then_some(256)
         }
         fn record_bucket(&self) -> usize {
-            Limits.record_bucket()
+            V1Bounds.record_bucket()
         }
     }
     let codec = Codec::new(&DnsLimits, p256_point);
@@ -626,8 +811,46 @@ fn dns_label_and_name_size_boundaries() {
 }
 
 #[test]
+fn v1_accepts_the_longest_dns_origin_and_matching_ca_descriptor() {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let label = "a".repeat(63);
+    let host = [
+        label.as_str(),
+        &label,
+        &label,
+        &"a".repeat(49),
+        "example",
+        "com",
+    ]
+    .join(".");
+    let origin = format!("https://{host}:65535");
+    assert_eq!(host.len(), 253);
+    assert_eq!(origin.len(), 267);
+    let mut out = [0; 600];
+    let encoded = encode(&codec, BackupAnchor, &mut out, |out| {
+        out.array(4)?;
+        out.uint(BackupAnchor.tag().unwrap())?;
+        out.bytes(&[1; 32])?;
+        out.text(&origin)?;
+        out.array(2)?;
+        out.uint(CaTrust.tag().unwrap())?;
+        out.text(&host)
+    })
+    .unwrap();
+    assert_eq!(
+        codec
+            .decode(BackupAnchor, encoded)
+            .unwrap()
+            .named(Name::Origin)
+            .unwrap()
+            .text(),
+        Ok(origin.as_str())
+    );
+}
+
+#[test]
 fn origins_reject_numeric_and_hexadecimal_final_labels() {
-    let codec = Codec::new(&Limits, p256_point);
+    let codec = Codec::new(&V1Bounds, p256_point);
     let mut bytes = [0; 128];
     for (label, accepted) in [
         ("123", false),

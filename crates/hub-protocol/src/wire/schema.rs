@@ -87,7 +87,6 @@ pub enum Name {
     Digest,
     Source,
     Replacement,
-    Drop,
     Predecessor,
     Binding,
     Host,
@@ -143,6 +142,8 @@ const TRUST: Field = Choice(CaTrust, PinTrust);
 const ORIGIN: Field = Text(Origin);
 const TEXT: Field = Text(Exact);
 const OPERATION: Field = Uint(1, 18);
+// Drop loss reasons: 1 missing, 2 corrupt.
+const REASON: Field = Uint(1, 2);
 
 impl Form {
     pub fn tag(self) -> Option<u64> {
@@ -177,7 +178,7 @@ impl Form {
             ],
             SignedSuccessor => &[Nested(SignedBody), SIG],
             WrapHeader | WrapInfo => &[HASH, COUNT, COUNT, HASH, ONE, ID, Uint(1, 3), X25519],
-            Wrap => &[Nested(WrapHeader), X25519, Named(Name::Sealed, &Bytes)],
+            Wrap => &[Nested(WrapHeader), X25519, Named(Name::Sealed, &Fixed(86))],
             WrapPayload => &[HASH, HASH],
             PairStart => &[
                 ONE,
@@ -229,7 +230,7 @@ impl Form {
                 Named(Name::Id, &ID),
                 Named(Name::Revision, &BEFORE_OVERFLOW),
                 Named(Name::Digest, &HASH),
-                Named(Name::Reason, &TEXT),
+                Named(Name::Reason, &REASON),
             ],
             CaTrust => &[Named(Name::Host, &Text(Hostname))],
             PinTrust => &[Named(Name::Origin, &ORIGIN), HASH],
@@ -311,7 +312,7 @@ impl Form {
             ManifestRow => &[
                 Named(Name::Source, &Nested(InventoryRow)),
                 Named(Name::Replacement, &MAYBE_HASH),
-                Named(Name::Drop, &Nullable(&Nested(Drop))),
+                Named(Name::Reason, &Nullable(&REASON)),
             ],
         }
     }

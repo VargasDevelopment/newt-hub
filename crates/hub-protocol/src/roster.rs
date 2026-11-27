@@ -1,0 +1,389 @@
+#[cfg(all(feature = "host-verify", not(target_os = "none")))]
+pub mod durable;
+
+use crate::{
+    crypto::sha256,
+    wire::{
+        Codec, Form, MAX_DEVICES, MAX_SUCCESSORS, Name, P256PointCheck, P256PrehashVerify,
+        V1Bounds, Value, View,
+    },
+};
+
+type Hash = [u8; 32];
+type Id = [u8; 16];
+type Result<T> = core::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Wire(crate::Error),
+    Anchor,
+    Parent,
+    Counter,
+    Transition,
+    Signature,
+    Commitment,
+    Manifest,
+    Wrap,
+}
+
+impl From<crate::Error> for Error {
+    fn from(error: crate::Error) -> Self {
+        Self::Wire(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub collection: Hash,
+    pub head: Hash,
+    pub version: u64,
+    pub epoch: u64,
+}
+
+/// Platform P-256 operations, so the host and the device run the same verifier.
+/// The firmware supplies its SDK point check and prehash verifier.
+#[derive(Clone, Copy)]
+pub struct P256 {
+    pub point: P256PointCheck,
+    pub prehash: P256PrehashVerify,
+}
+
+#[cfg(all(feature = "host-verify", not(target_os = "none")))]
+impl P256 {
+    pub const HOST: Self = Self {
+        point: crate::verify::p256_point,
+        prehash: crate::verify::p256_prehash,
+    };
+}
+
+// The P-256 group order n and floor(n / 2). Checking 1 <= r < n and
+// 1 <= s <= n / 2 here keeps every platform port inside the signature profile.
+const ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+const HALF_ORDER: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
+];
+
+fn in_profile(signature: &[u8; 64]) -> bool {
+    let (r, s) = signature.split_at(32);
+    let zero = [0; 32];
+    r != zero && r < &ORDER[..] && s != zero && s <= &HALF_ORDER[..]
+}
+
+/// A roster recipient. Recovery has role 3.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Member {
+    id: Id,
+    role: u8,
+    signing: [u8; 65],
+    service: [u8; 65],
+    wrap: [u8; 32],
+}
+
+impl Member {
+    const EMPTY: Self = Self {
+        id: [0; 16],
+        role: 0,
+        signing: [0; 65],
+        service: [0; 65],
+        wrap: [0; 32],
+    };
+
+    fn decode(view: View<'_>) -> Result<Self> {
+        let role = match view.form() {
+            Form::Recovery => 3,
+            _ => u8::try_from(view.named(Name::Role)?.uint()?)
+                .map_err(|_| Error::Wire(crate::Error::Schema))?,
+        };
+        Ok(Self {
+            id: fixed(&view.named(Name::Id)?)?,
+            role,
+            signing: fixed(&view.named(Name::Signing)?)?,
+            service: fixed(&view.named(Name::Service)?)?,
+            wrap: fixed(&view.named(Name::WrapKey)?)?,
+        })
+    }
+
+    fn keys(&self) -> [&[u8]; 3] {
+        [&self.signing, &self.service, &self.wrap]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Commitment {
+    id: Id,
+    version: u64,
+    digest: Hash,
+}
+
+impl Commitment {
+    const EMPTY: Self = Self {
+        id: [0; 16],
+        version: 0,
+        digest: [0; 32],
+    };
+}
+
+/// Public roster state verified from an authenticated genesis. It owns a
+/// fixed-capacity copy of the verified roster, so the caller can reuse one
+/// input buffer for each successor. The caller owns durable checkpoints and
+/// must persist a verified successor before key use.
+#[derive(Clone)]
+pub struct VerifiedRoster {
+    p256: P256,
+    checkpoint: Checkpoint,
+    core_hash: Option<Hash>,
+    devices: [Member; MAX_DEVICES],
+    device_count: usize,
+    recovery: Option<Member>,
+    commitments: [Commitment; MAX_DEVICES + 1],
+    commitment_count: usize,
+}
+
+impl VerifiedRoster {
+    pub fn genesis(p256: P256, expected_collection: &Hash, bytes: &[u8]) -> Result<Self> {
+        let genesis = codec(p256).decode(Form::Genesis, bytes)?;
+        let collection = sha256(genesis.encoded());
+        if &collection != expected_collection {
+            return Err(Error::Anchor);
+        }
+        let mut devices = [Member::EMPTY; MAX_DEVICES];
+        devices[0] = Member::decode(genesis.named(Name::Initial)?.view(Form::Device))?;
+        Ok(Self {
+            p256,
+            checkpoint: Checkpoint {
+                collection,
+                head: collection,
+                version: 0,
+                epoch: 0,
+            },
+            core_hash: None,
+            devices,
+            device_count: 1,
+            recovery: None,
+            commitments: [Commitment::EMPTY; MAX_DEVICES + 1],
+            commitment_count: 0,
+        })
+    }
+
+    pub fn checkpoint(&self) -> Checkpoint {
+        self.checkpoint
+    }
+
+    /// Verify a signed successor of this state. The result does not borrow
+    /// `bytes`.
+    pub fn advance(&self, bytes: &[u8]) -> Result<Self> {
+        let successor = codec(self.p256).decode(Form::SignedSuccessor, bytes)?;
+        let body = successor.field(0)?.view(Form::SignedBody);
+        let core = body.field(0)?.view(Form::Core);
+        let parent = self.checkpoint;
+        if fixed(&core.field(2)?)? != parent.collection || fixed(&core.field(3)?)? != parent.head {
+            return Err(Error::Parent);
+        }
+        let kind = core.field(4)?.uint()?;
+        let version = core.field(5)?.uint()?;
+        let epoch = core.field(6)?.uint()?;
+        let rotates = matches!(kind, 2 | 5 | 6 | 7);
+        if version > MAX_SUCCESSORS
+            || parent.version.checked_add(1) != Some(version)
+            || parent.epoch.checked_add(u64::from(rotates)) != Some(epoch)
+        {
+            return Err(Error::Counter);
+        }
+        let head = sha256(body.encoded());
+        let signer = if kind == 7 {
+            self.recovery.as_ref().ok_or(Error::Transition)?
+        } else {
+            self.authority()?
+        };
+        let signature = fixed(&successor.field(1)?)?;
+        if !in_profile(&signature) || !(self.p256.prehash)(&signer.signing, &head, &signature) {
+            return Err(Error::Signature);
+        }
+        let mut next = Self {
+            p256: self.p256,
+            checkpoint: Checkpoint {
+                collection: parent.collection,
+                head,
+                version,
+                epoch,
+            },
+            core_hash: Some(sha256(core.encoded())),
+            devices: [Member::EMPTY; MAX_DEVICES],
+            device_count: 0,
+            recovery: None,
+            commitments: [Commitment::EMPTY; MAX_DEVICES + 1],
+            commitment_count: 0,
+        };
+        // The codec has already bounded both lists to these capacities.
+        for (slot, row) in next
+            .devices
+            .iter_mut()
+            .zip(core.named(Name::Devices)?.items()?)
+        {
+            *slot = Member::decode(row?.view(Form::Device))?;
+            next.device_count += 1;
+        }
+        let recovery = core.named(Name::Recovery)?;
+        if !recovery.is_null() {
+            next.recovery = Some(Member::decode(recovery.view(Form::Recovery))?);
+        }
+        let rows = body.named(Name::Commitments)?.items()?;
+        for (slot, row) in next.commitments.iter_mut().zip(rows) {
+            let row = row?.view(Form::Commitment);
+            *slot = Commitment {
+                id: fixed(&row.named(Name::Id)?)?,
+                version: row.field(1)?.uint()?,
+                digest: fixed(&row.field(2)?)?,
+            };
+            next.commitment_count += 1;
+        }
+        self.check_transition(&next, kind)?;
+        if rotates == body.field(2)?.is_null() {
+            return Err(Error::Manifest);
+        }
+        self.check_commitments(&next, rotates)?;
+        Ok(next)
+    }
+
+    fn devices(&self) -> &[Member] {
+        &self.devices[..self.device_count]
+    }
+
+    fn recipients(&self) -> impl Iterator<Item = &Member> {
+        self.devices().iter().chain(&self.recovery)
+    }
+
+    fn recipient(&self, wanted: &Id) -> Option<&Member> {
+        self.recipients().find(|member| &member.id == wanted)
+    }
+
+    fn commitment(&self, recipient: &Id) -> Option<&Commitment> {
+        self.commitments[..self.commitment_count]
+            .iter()
+            .find(|row| &row.id == recipient)
+    }
+
+    fn authority(&self) -> Result<&Member> {
+        self.devices()
+            .iter()
+            .find(|member| member.role == 1)
+            .ok_or(Error::Transition)
+    }
+
+    fn is_fresh(&self, member: &Member) -> bool {
+        !self.recipients().any(|old| {
+            old.id == member.id || old.keys().iter().any(|key| member.keys().contains(key))
+        })
+    }
+
+    fn check_transition(&self, next: &Self, kind: u64) -> Result<()> {
+        let old_count = self.device_count;
+        let new_count = next.device_count;
+        let old_authority = self.authority()?;
+        let new_authority = next.authority()?;
+        let same_authority = old_authority.id == new_authority.id;
+        let same_recovery = self.recovery == next.recovery;
+        let mut unchanged = 0;
+        let mut same_keys = 0;
+        for device in next.devices() {
+            if let Some(old) = self.devices().iter().find(|old| old.id == device.id)
+                && old.keys() == device.keys()
+            {
+                same_keys += 1;
+                unchanged += usize::from(old == device);
+            }
+        }
+        let same_devices = unchanged == old_count && unchanged == new_count;
+        let valid = match kind {
+            1 => same_recovery && unchanged == old_count && new_count == old_count + 1,
+            2 => same_recovery && same_authority && unchanged == new_count && new_count < old_count,
+            3 => {
+                same_recovery && !same_authority && same_keys == old_count && same_keys == new_count
+            }
+            4 => same_devices && self.recovery.is_none() && next.recovery.is_some(),
+            5 => {
+                same_devices
+                    && self.recovery.is_some()
+                    && next.recovery.is_some_and(|member| self.is_fresh(&member))
+            }
+            6 => same_devices && self.recovery.is_some() && next.recovery.is_none(),
+            7 => {
+                same_recovery
+                    && unchanged + 1 == new_count
+                    && next.recipient(&old_authority.id).is_none()
+                    && self.is_fresh(new_authority)
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(Error::Transition);
+        }
+        Ok(())
+    }
+
+    fn check_commitments(&self, next: &Self, rotates: bool) -> Result<()> {
+        let mut checked = 0;
+        for member in next.recipients() {
+            let new = next.commitment(&member.id);
+            let fresh = rotates || self.recipient(&member.id) != Some(member);
+            if fresh {
+                if new.ok_or(Error::Commitment)?.version != next.checkpoint.version {
+                    return Err(Error::Commitment);
+                }
+            } else if new != self.commitment(&member.id) {
+                return Err(Error::Commitment);
+            }
+            checked += usize::from(new.is_some());
+        }
+        if next.commitment_count != checked {
+            return Err(Error::Commitment);
+        }
+        Ok(())
+    }
+
+    /// Validate a wrap against this head and its separately verified issuing
+    /// state. The caller supplies the issuing state from this head's ancestry.
+    pub fn verify_wrap(&self, issuing: &Self, recipient: &Id, bytes: &[u8]) -> Result<()> {
+        let wrap = codec(self.p256).decode(Form::Wrap, bytes)?;
+        let row = self.commitment(recipient).ok_or(Error::Commitment)?;
+        let context = issuing.checkpoint;
+        if row.version != context.version
+            || context.epoch != self.checkpoint.epoch
+            || context.collection != self.checkpoint.collection
+            || sha256(bytes) != row.digest
+        {
+            return Err(Error::Wrap);
+        }
+        let member = issuing.recipient(recipient).ok_or(Error::Wrap)?;
+        if self.recipient(recipient) != Some(member) || issuing.commitment(recipient) != Some(row) {
+            return Err(Error::Wrap);
+        }
+        let header = wrap.field(0)?.view(Form::WrapHeader);
+        if Some(fixed(&header.field(0)?)?) != issuing.core_hash
+            || header.field(1)?.uint()? != context.version
+            || header.field(2)?.uint()? != context.epoch
+            || fixed(&header.field(3)?)? != context.collection
+            || &fixed(&header.field(5)?)? != recipient
+            || header.field(6)?.uint()? != u64::from(member.role)
+            || header.field(7)?.bytes()? != member.wrap
+        {
+            return Err(Error::Wrap);
+        }
+        Ok(())
+    }
+}
+
+fn codec(p256: P256) -> Codec<'static> {
+    Codec::new(&V1Bounds, p256.point)
+}
+
+fn fixed<const N: usize>(value: &Value<'_>) -> Result<[u8; N]> {
+    value
+        .bytes()?
+        .try_into()
+        .map_err(|_| Error::Wire(crate::Error::Schema))
+}

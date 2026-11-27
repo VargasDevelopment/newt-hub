@@ -15,8 +15,43 @@ pub trait Bounds {
     fn record_bucket(&self) -> usize;
 }
 
+/// Published limits for the version 1 profile.
+pub struct V1Bounds;
+
+pub const MAX_SUCCESSORS: u64 = 64;
+pub const MAX_DEVICES: usize = 8;
+
+impl Bounds for V1Bounds {
+    fn maximum(&self, form: Form, field: usize) -> Option<usize> {
+        use Form::*;
+
+        let (name, max) = match form {
+            Core => (Name::Devices, MAX_DEVICES),
+            SignedBody => (Name::Commitments, MAX_DEVICES + 1),
+            RotationManifest | Inventory => (Name::Rows, 200),
+            LocalSealedRecord => (Name::Sealed, 874),
+            Locator if form.position(Name::Href) == Some(field) => (Name::Href, 384),
+            Locator => (Name::Quote, 82),
+            CaTrust => (Name::Host, 253),
+            PairStart | BackupAnchor | DeviceCredentials | PinTrust | ServiceProof | Receipt => {
+                (Name::Origin, 267)
+            }
+            _ => return None,
+        };
+        (form.position(name) == Some(field)).then_some(max)
+    }
+
+    fn record_bucket(&self) -> usize {
+        512
+    }
+}
+
 /// Use the platform's point validator. The firmware supplies its SDK port.
 pub type P256PointCheck = fn(&[u8; 65]) -> bool;
+
+/// Verify a P-256/SHA-256 signature (r || s) over a 32-byte digest with an
+/// uncompressed SEC1 key. The firmware supplies its SDK prehash port.
+pub type P256PrehashVerify = fn(&[u8; 65], &[u8; 32], &[u8; 64]) -> bool;
 
 pub struct Codec<'a> {
     bounds: &'a dyn Bounds,
@@ -43,6 +78,29 @@ impl<'a> Codec<'a> {
     pub fn decode<'b>(&self, form: Form, bytes: &'b [u8]) -> Result<View<'b>, Error> {
         self.validate(form, bytes)
             .map(|bytes| View::new(form, bytes))
+    }
+
+    /// Rebuild the canonical drop that a manifest row with a loss reason
+    /// stands for. Return None for a replacement row.
+    pub fn rebuild_drop<'b>(
+        &self,
+        row: &[u8],
+        output: &'b mut [u8],
+    ) -> Result<Option<&'b [u8]>, Error> {
+        let row = self.decode(Form::ManifestRow, row)?;
+        let reason = row.named(Name::Reason)?;
+        if reason.is_null() {
+            return Ok(None);
+        }
+        let source = row.named(Name::Source)?.view(Form::InventoryRow);
+        let mut encoder = Encoder::new(output);
+        encoder.array(5)?;
+        encoder.uint(Form::Drop.tag().ok_or(Error::Schema)?)?;
+        encoder.bytes(source.named(Name::Id)?.bytes()?)?;
+        encoder.uint(source.named(Name::Revision)?.uint()?)?;
+        encoder.bytes(source.named(Name::Digest)?.bytes()?)?;
+        encoder.uint(reason.uint()?)?;
+        self.validate(Form::Drop, encoder.finish()).map(Some)
     }
 
     pub fn unpad_locator<'b>(&self, bucket: &'b [u8]) -> Result<&'b [u8], Error> {
@@ -120,6 +178,17 @@ impl<'a> Codec<'a> {
                 match_trust(view)
             }
             Form::BackupAnchor | Form::DeviceCredentials => match_trust(view),
+            Form::LocalSealedRecord => {
+                let purpose = view
+                    .field(0)?
+                    .view(Form::LocalSealingHeader)
+                    .field(3)?
+                    .uint()?;
+                if purpose == 2 && view.named(Name::Sealed)?.bytes()?.len() != 106 {
+                    return Err(Error::Schema);
+                }
+                Ok(())
+            }
             Form::ManifestRow => check_manifest_row(view),
             Form::RecordHeader => match_migration_source(view),
             _ => Ok(()),
@@ -308,20 +377,17 @@ fn match_trust(view: View<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+// Both outcomes are the source's next revision, so the source needs one.
 fn check_manifest_row(view: View<'_>) -> Result<(), Error> {
     let replacement = view.named(Name::Replacement)?;
-    let drop = view.named(Name::Drop)?;
-    if replacement.is_null() == drop.is_null() {
+    let reason = view.named(Name::Reason)?;
+    let revision = view
+        .named(Name::Source)?
+        .view(Form::InventoryRow)
+        .named(Name::Revision)?
+        .uint()?;
+    if replacement.is_null() == reason.is_null() || revision >= u64::from(u32::MAX) {
         return Err(Error::Schema);
-    }
-    if !drop.is_null() {
-        let source = view.named(Name::Source)?.view(Form::InventoryRow);
-        let drop = drop.view(Form::Drop);
-        for field in [Name::Id, Name::Revision, Name::Digest] {
-            if source.named(field)?.encoded() != drop.named(field)?.encoded() {
-                return Err(Error::Schema);
-            }
-        }
     }
     Ok(())
 }

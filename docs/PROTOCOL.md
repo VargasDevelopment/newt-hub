@@ -1,0 +1,302 @@
+# Newt Hub protocol specification
+
+Canonical protocol contract. Imperative statements are normative. [Acceptance tests](ACCEPTANCE-TESTS.md) define its verification. See SPEC-FREEZE-1 for the remaining qualification work.
+
+## SPEC-SCOPE-1 · Handoff boundary
+
+The protocol supports end-to-end encrypted handoff of reading positions between readers against independently configured Hub instances. The endpoint and trust configuration are explicit. The transport MUST be independent of the trigger. Reading and durable local progress MUST work without an account, network or Hub, through incomplete sync, migration and recovery. The local reader owns its reading position and MUST approve any remote move, including a backward move.
+
+## SPEC-CODEC-1 · Canonical bytes
+
+Use RFC 8949 §4.2.1 core deterministic CBOR with exact positional arrays, shortest unsigned integers, definite lengths, fixed-width opaque byte strings and explicit nulls where specified. The registry MUST assign distinct numeric purpose tags and explicit wire versions and suites. Reject maps, floats, negative integers, CBOR tags, trailing bytes, extra or missing fields, duplicate roster IDs or keys and unsorted lists. Specify a single order for each list, UTF-8 fields and encoded-byte limits. Signing MUST preserve validated text bytes. Decode within bounds for depth, size and count, then re-encode and compare before trusting the value. Endpoints MUST reject unsupported versions and inputs outside the published bounds before allocating from untrusted lengths. Origins are canonical HTTPS origins fixed at enrollment and compared by exact canonical bytes.
+
+**Key encodings and uniqueness.** An X25519 public key is a 32-byte little-endian u-coordinate. Reject it if the most significant bit of the last byte is set or if u ≥ 2^255 − 19; encoders MUST emit only canonical values. Reject an all-zero X25519 shared secret. A P-256 public key is uncompressed SEC1 (b65, prefix 0x04) and MUST be a valid point on the curve, not the point at infinity. Within one roster, every device ID and recovery ID MUST be distinct, and every public key byte string MUST be distinct across all members and all key slots (signing, service and wrap); a member MUST NOT reuse one key in two slots. Reject a roster, pair start or descriptor that violates this.
+
+**Bounds.** Every `bytes`, `text` and `list<T>` field has a published maximum encoded length or count. Codecs MUST take these bounds as explicit per-schema parameters and enforce them before reading or allocating. Use the version 1 limits in SPEC-WIRE-1. Fixed-width fields require their exact lengths irrespective of the bounds supplied by the caller.
+
+## SPEC-CRYPTO-1 · Entropy, derivation and signatures
+
+Generate keys, nonces and encapsulations under live RF entropy or a freshly seeded nonpersistent CSPRNG in an entropy-ready network boot. Fail closed on known entropy-source failure. Never restore generator state. Suspend fresh seals on evidence of cloned state, re-enroll with fresh secrets and rotate.
+
+Generate a 32-byte setup root after genesis. HKDF-SHA256 extracts with the genesis hash as public salt and expands separate versioned canonical info domains for initial content and ID keys. Dispose of the setup root. The ID key stays stable through rotations. Subsequent content keys MUST be sampled independently. Signing, service authentication, recovery, wrap and device-sealing secrets MUST stay separate and scoped to their purpose.
+
+The reviewed signature profile is deterministic ECDSA P-256/SHA-256 with a blinding RNG. Sign the canonical roster-body digest with the prehashed API. Encode signatures as fixed-width 32-byte r followed by 32-byte s. Check scalar ranges, normalize low-s on signing and reject high-s on verification. Validate public-key encodings and points. Use separate keys for roster and service proofs and separate purpose labels for every signed message. Pin the implementation at freeze.
+
+## SPEC-PAIR-1 · Start, commitment and confirmation
+
+Both readers MUST start locally. Assign fixed roles A (existing peer) and B (joiner). Exchange fresh 32-byte challenges and proposed public descriptors. Freeze a canonical start array containing challenges, roles, origin, trust descriptor, genesis, head hash, roster version, key epoch, device identities, signing/authentication/wrap public keys, protocol and suite. Each side verifies its own values. A verifies its durable checkpoint. B treats the offered checkpoint as provisional. Lock one attempt, peer and transcript.
+
+A samples an ephemeral X25519 key before start and withholds its public share. B samples its ephemeral key and sends SHA-256 of the canonical array [commitment purpose, complete start, B share]. A accepts one commitment and sends A's share. B accepts one A share then reveals B's share. A checks the commitment before display. Both sides validate encodings and reject all-zero DH, changed messages, invalid order, timeouts and restart before completed confirmation. A reconnect MAY resume the same bound attempt. An exact duplicate may only replay the saved step response.
+
+Let T be [start, commitment, A share, B share] in canonical bytes. HKDF-Extract uses ephemeral DH and the default zero salt. HKDF-Expand takes [SAS purpose, SHA-256(T)] as canonical info and returns five bytes. Read the first 39 bits MSB-first as three 13-bit integers and add 1000 to each. Display all three four-digit groups after closing TLS and returning the frame. Both readers MUST locally confirm a match. Each sends a role-specific confirmation MAC over T and its approval under a separate labeled HKDF key. Reject missing, reflected and premature confirmations. No further peer input may affect the digits. This adapts the Matrix commitment order and decimal display. Under a sound commitment, one independently started attempt and accurate comparison, the substitution chance is about 2^-39 per attempt. Repeated attempts and comparison errors raise risk.
+
+## SPEC-PAIR-2 · Enrollment and activation
+
+Each peer MUST prove possession of the claimed signing and service-authentication keys with role- and purpose-bound signatures over T. Bind both confirmations and proofs to the exact enrollment before issuing the wrap. An existing peer without authority MUST relay a signed attestation of that enrollment for separate authority approval of the exact joiner and checkpoint. Invites or browser approvals route enrollment and grant service access only.
+
+The joiner MUST verify the genesis chain against the physically authenticated checkpoint and pin it before accepting a Hub successor. It MUST verify the signed enrollment and open its own committed wrap as the wrap-key possession check. Apply the three durable fences in SPEC-NET-2 before activation. Pairing offers a trusted starting checkpoint. Latestness beyond that checkpoint depends on what the joiner can verify.
+
+## SPEC-ROSTER-1 · Genesis and signed chain
+
+Genesis is a distinct public initial-roster array with purpose, version, suite and initial authority descriptor. Both counters start at zero. No collection self-hash or wraps occur in genesis. The SHA-256 of canonical genesis is the collection ID and trust anchor. The initial reader keeps its derived keys locally. Recovery provisioning uses a successor.
+
+A transition core is the canonical array of purpose, version, suite, collection, exact parent head, transition kind, successor roster_version, successor key_epoch, and complete sorted roster with device IDs, roles and public keys and an optional recovery descriptor (null when absent). The signed body contains the core, a complete sorted recipient commitment list and the rotation manifest or null. The head is SHA-256 of the canonical signed body excluding the signature. Check the full anchored chain and signer powers against the parent. Reject overflow and any illegal combination. Persist a verified head before using its keys. Enrollment verification and confirmation of recovery survivors are required before the relevant successor is signed. Chain verification checks the signed public state and signer powers. The authority MUST durably save the exact signed successor before publication and retry that successor only. Uncertain parent state MUST prevent signing another child.
+
+## SPEC-ROSTER-2 · Legal transitions
+
+Every successor MUST increment roster_version by one and have exactly one main Sync reader. Increment key_epoch exactly when any device or recovery wrap recipient leaves the set, including replacement of its wrap key. Compare recipients by identity and wrap public key. Role-only changes keep the epoch. A replacement of the lost authority through recovery always removes that authority and rotates. Apply the exact deltas below. Unlisted combinations MUST fail.
+
+| Kind | Allowed roster delta | Parent signer | Epoch delta | Commitments |
+|---|---|---|---|---|
+| Add device | Add the exact authenticated joiner as an ordinary member | Authority | 0 | Carry existing and issue joiner's wrap |
+| Remove device(s) | Remove identified ordinary members and preserve authority and recovery | Authority | +1 | Fresh wraps for the successor recipients |
+| Transfer authority | Transfer the role to a verified existing member, keeping both members and keys | Authority | 0 | Issue fresh current-key wraps to both role-changed members, including genesis at epoch zero. Carry other commitments. |
+| Provision Recovery Backup | Add one recovery descriptor from null | Authority | 0 | Carry existing and issue recovery wrap |
+| Replace Recovery Backup | Replace the recovery recipient with a new ID and fresh keys | Authority | +1 | Fresh wraps for the successor recipients |
+| Turn off Recovery Backup | Remove the recovery descriptor | Authority | +1 | Fresh wraps for the successor recipients |
+| Replace lost authority | Remove the lost authority, install one freshly proven authority, keep only explicitly confirmed verified surviving members and preserve the recovery descriptor | Current recovery signer | +1 | Fresh wraps for the successor recipients |
+
+A fresh replacement descriptor MUST use an ID and keys absent from the immediate parent roster. An ordinary device wrap-key replacement MUST exclude the old recipient through the removal path, then use authenticated enrollment for the new key. Transfer followed by removal covers a departing ordinary authority. At epoch zero the genesis device initially has no commitment because it derives the keys locally. Transfer adds its commitment if its bound role changes. Further successors carry that commitment under the same rules as for other devices. A signed transition MUST carry eligible commitments for every unchanged descriptor with a current-epoch commitment. A rotation MUST issue wraps for all and only the successor recipients. Retire superseded service grants through SPEC-HUB-2. An intact signature from a stolen authority can still enroll a new member after pairing. Show every adopted roster change. Warn before Forget on a sole authority and offer transfer.
+
+## SPEC-WRAP-1 · Recipient commitments
+
+Use RFC 9180 Base mode with DHKEM(X25519, HKDF-SHA256) 0x0020, HKDF-SHA256 0x0001 and AES-128-GCM 0x0001. Use one fresh encapsulation per recipient and one seal per context. Never serialize sender state. Persist an immutable package for publication and retry identical bytes. Use live entropy even though record AEAD is misuse-resistant.
+
+Hash the canonical core before sealing. The canonical wrap header and HPKE info each bind the issuing core hash, issuing roster_version, key_epoch, collection, suite, recipient ID, role and exact wrap public key, under separate purpose domains. Use the header as AAD. The payload holds the scoped ID key and current content key. Each commitment identifies the recipient, issuing roster_version and SHA-256 of the complete canonical wrap. Verify the exact commitment set, descriptor, epoch and wrap digest before opening. A carried wrap uses its original verified issuing context in the same epoch. The commitment list in the signed body is the source for wrap verification. The rotation manifest covers records only.
+
+## SPEC-RECORD-1 · Identity and locator
+
+Hash the complete local book file with streaming SHA-256; keep that raw digest local. The book ID is the first 16 bytes of HMAC-SHA256(ID key, canonical [book-ID purpose, version, collection, raw 32-byte digest]). Renamed identical files match. Edited or re-zipped files can miss. Keep each collection's ID scope independent.
+
+Use a versioned, layout-independent locator containing text model version, spine index and full href, normalized Unicode code point offset and chapter length, and a bounded quote. It MUST fit the measured plaintext bucket. Refuse oversized required fields. Local counters and separate bibliographic fields stay local. On ordinary reader restore, check book, spine, text model, length and anchor. In the identified chapter a bounded unique quote match MAY recover drift. An approximation based on the chapter fraction requires a clear label and explicit choice. Invalid or unresolved locators MUST preserve local progress.
+
+## SPEC-RECORD-2 · Envelope and usage
+
+Use RFC 8452 AES-256-GCM-SIV with a fresh random 96-bit nonce and a full 128-bit tag. Pad plaintext to the fixed measured bucket. Use the canonical header as AAD.
+
+- Header fields, in order, are purpose, wire version, suite, collection, book ID, revision, key_epoch, predecessor digest or null, and tagged writer binding.
+- Ordinary writer binding carries verified roster_version and head hash. Migration binding carries verified parent roster_version and head, target roster_version, rotation core hash and source envelope digest. The source digest equals the predecessor.
+- Envelope fields are header, nonce, ciphertext and tag. Its digest is SHA-256 over the complete canonical envelope. Match a migrated envelope to the verified adopting transition by core and exact replacement digest in its rotation manifest.
+
+Use at most 1 KiB AAD and document the limit of 2^32 fresh seals per content key for the 512 B plaintext profile, including failed and staged seals, without adding a persisted seal counter. Retry uses saved bytes. A changed input needs a fresh seal. Accidental nonce repetition reveals equality of identical authenticated inputs for that key and nonce.
+
+## SPEC-CUTOVER-1 · Freeze, stage and publish
+
+Keep the key and live set on add. On rotation the Hub MUST verify signed intent, fence writes and enrollment, deny identified service grants and freeze source book IDs, revisions and digests. The authority or authorized recovery client MUST check this inventory against durable observations and authenticate available sources under the old epoch. A Hub listing alone cannot establish completeness.
+
+Persist the sealed new content key in the staging journal and verify its durability before the first staged seal. Stream one record at a time into bounded durable staging. On resume, use the saved key and rebuild any staged record that fails authentication under that key while staging is still unsigned. Before signing, verify each staged replacement opens under the same new key issued in the wraps. Seal the original locator at the next revision with the migration binding in SPEC-RECORD-2. The rotation manifest is signed as part of the successor body. It lists every frozen source and its exact replacement digest or drop, plus any verified drop for a known missing source. Keep signed migration edges available within the supported chain bound.
+
+The Hub MUST verify the exact frozen inventory, signed manifest coverage, valid drops and matching staged replacements before atomically activating the new roster, wraps and live set under the same fence. Persist staged work and the exact signed successor before publication. After signing, retry only saved work. Manual resume MUST keep the same fence. An unknown outcome keeps writes and enrollment fenced, with offline reading available. Use the same bounded implementation for empty, single and multiple record sets. Pairing may occur before or after any sync outside the cutover fence.
+
+## SPEC-CUTOVER-2 · Missing records, old copies and pre-fence writes
+
+For missing or corrupt known sources require repair or explicit reader-confirmed loss. A signed drop names the book ID, authenticated source revision and digest and a registered loss reason code. Verify it against frozen entries and trusted known sources. It is the logical successor at the next revision with its own canonical digest. Keep it as a valid base through the retained signed chain until verified re-upload supersedes it. Show loss on every adopting reader. Leave local progress available for re-upload. Reject unexplained omissions and substitutions.
+
+The shared content key authenticates membership in a key epoch. It cannot prove which reader authored a record. A newly seen pre-fence position, including an authorized write by the removed member, still requires reader choice after migration. A retired recipient cannot open the new epoch, but can still use retained old keys on old ciphertext. A Hub that withholds a removal can expose old-branch writes to a removed member. Retained ID keys and accessible metadata can allow file guessing.
+
+## SPEC-REPLAY-1 · Compare and swap, freshness and reader state
+
+The Hub MUST derive collection from the active grant. In one transaction it checks fence, current key_epoch, writer head in the same epoch at or ancestral to the current head, active grant device authorized by that cited roster, expected predecessor revision and digest (or initial absence), and the next revision of an ordinary write. A drop is a predecessor. A successful receipt binds the exact committed request/envelope and outcome within that scope. Retry MUST NOT double-apply or let an old receipt bypass grant or epoch checks.
+
+On cold boot load the durable roster checkpoint and per-book verified revision, key_epoch, roster binding and digest. If a record cites a newer writer head or a newer adopting rotation by target version and core hash, fetch and verify the chain through that transition and durably adopt the verified successor state before judging the record. An unavailable or unverifiable cited transition stays pending. A verified competing successor freezes sync and enrollment, including authority/recovery forks, and follows the disposition under Milestone scope. Never roll back a pinned head. Accept a live record only in the current epoch and with a verified same-epoch writer or adopting rotation at or ancestral to the verified head. Validate the rotation manifest binding where applicable.
+
+A direct successor MUST name the authenticated base. Stop automatic action on same revision/different digest across verified observations, regression or unexplained absence after observation. An authenticated higher revision across a gap may be offered with explicit review and no continuity claim. An upload proposal alone is not an observation. Retained observations can reveal rollback or a fork when histories meet. Lost checkpoints, full snapshot rollback and withholding limit detection.
+
+## SPEC-REPLAY-2 · Local apply
+
+Persist verified observation and candidate or resumable reference before offering the position. Persist acceptance, locator and local progress identity before reboot. Preserve accepted work through unrelated observations and supersede it only by reader decision. Changed local progress or ambiguity requires a new choice. Validate passage in the ordinary reader boot and commit apply identity atomically with local progress. On cold restart retire staged work only after a matching apply identity. An interrupted or unconfirmed commit MUST NOT be shown as applied. Verify durable SD saves through sync and read-back. Read-back alone cannot confirm durability. An uncertain save stays unconfirmed after bounded reconciliation.
+
+## SPEC-REPLAY-3 · Saved uploads
+
+Before send, durably journal the exact envelope, its base revision/digest or null and the authorized plaintext locator as local reading state. Reconciliation MUST work after retiring the old content key. Verify membership, the fetched record and signed migration evidence. Apply these rules:
+
+1. A verified exact envelope match or authenticated migration path from the saved digest confirms the upload. A signed migration source naming the exact accepted upload confirms it even after an unrelated live edit. Reconcile that live edit separately through reader choice.
+2. In the same epoch, including after an add, retry exact bytes only if the authenticated base still matches.
+3. With verified epoch advance, if the current source path is only a migration of the saved base, reseal the same locator at the next revision over the verified migrated base without another prompt. For a null base, reseal at the first revision only on verified absence with no conflicting revision or drop in signed manifests or durable observations.
+4. A verified competing edit or signed drop requires reader choice. Missing evidence leaves the intent unconfirmed. A Hub rejection alone MUST NOT authorize reseal. Never retry an old-epoch upload once a new epoch is verified.
+
+Walk authenticated same-book revision and digest edges through consecutive rotation manifests. Stop at any edit, drop or gap. A Hub receipt alone is no signed migration evidence. An already confirmed or applied record MUST NOT prompt or apply again just because it migrated. Durably record confirmation and its high-water state before clearing intent. Atomically replace the journal with exact reseal bytes and verified base before send. After power loss replay only the surviving verified intent.
+
+## SPEC-RECOVERY-1 · Offline backup and limited authority
+
+Recovery Backup is optional. Its high-entropy offline secret recovers separate private signing and wrap keys and anchors the canonical origin, approved endpoint trust and genesis hash. Confirm the complete backup locally and clear it from display. Entry and secret handling MUST stay local. Never send the backup secret to a served page or Hub or store it in logs or a persistent plaintext import.
+
+Verify the chain from the backup anchor and use only the current-epoch recovery wrap committed by the signed body's commitment list at the verified head. Verify its original issuing context if carried forward after an add. Recovery service access uses a distinct proof and limited routes. Follow SPEC-ROSTER-2 and SPEC-CUTOVER-1 for a limited replacement of a lost main Sync reader. Remove all prior members by default on total loss. Recovery cannot add arbitrary members, change its own descriptor, export via management routes or delete. Warn of uncertain freshness before proceeding. An observed fork stops recovery into the existing collection. Without an authority or authorized backup, start a new collection for cryptographic removal or continued membership. Use distinct names, surfaces and credentials for Recovery Backup (restore positions and replace a lost authority) and Hub Management (service access, encrypted download and delete). Identify the authority as the main Sync reader in Sync settings on every reader. During accountless setup with Recovery Backup enabled, present both credentials once as part of the same setup, each on its own surface, and explain their distinct uses. Display the Recovery Backup on the reader and the management credential on the Hub. Explain on the Block Hub access action that it stops access to this Hub, and that removing the device on the main Sync reader is the action that excludes it from future encryption keys. Keep the backup secret local throughout.
+
+## SPEC-NET-1 · Network mode and endpoint trust
+
+Default to off. Enter a dedicated network boot when triggered by client policy. Ordinary reader boots MUST hold no Hub keys or network work. Use configured HTTPS with hostname-checked CA validation or an independently provisioned origin-bound pin. Fail closed on mismatch and require explicit approval for replacement. Do not bootstrap certificate trust from server-supplied HTTP time or accept a pin learned only from an untrusted connection. Use a tagged trust descriptor for CA with hostname, or for an origin-bound SHA-256 SPKI pin. Bind it into the pairing start and Recovery Backup anchor. Measure effective CA/date behavior. If trusted time is unavailable, accepting a CA certificate without checking expiry requires a reviewed exception. The exception exposes service authentication and metadata to TLS impersonation if an otherwise trusted expired certificate and its key can be used. Record encryption and signed roster verification remain independent of TLS. Close TLS and return the frame before drawing. Schedule SDK protocol ECDSA/HKDF after TLS close and allocator restoration. Remeasure any operation retained during TLS.
+
+## SPEC-NET-2 · Local credentials and durability
+
+The existing Wi-Fi credential is for the reader's own Wi-Fi features. The Hub exception is limited to scoped device sync material, sealed on SD with a dedicated 32-byte NVS key and separate purpose-derived subkeys. It requires measured fit and verified durability. No browser, operator or unrelated credential workflow belongs on the reader. Keep protected device settings and capacity refusal intact. Seal the canonical local credential payload using the versioned AEAD record in SPEC-WIRE-1 and a purpose-derived subkey of the dedicated NVS key. Verify SD writes as specified in SPEC-REPLAY-2. The sealed state is authoritative after a cold boot. Dispose of unsealed secrets before leaving network mode. Never fall back to plaintext SD or to the Wi-Fi sealing key.
+
+Enrollment MUST verify radio stop and the NVS fence before writing and verifying sealed pending state. Reconnect to commit the exact confirmed transition. Stop the radio again before writing and verifying active status. After a cut, reconcile the pending attempt with the exact signed outcome and saved wrap. Never reuse a code to start a new attempt or change the pending wrap. Unresolved state stays unconfirmed. Surface orphaned grants for cleanup and fresh join.
+
+Persist explicit Off durably, including across stale RTC or full loss of RAM. Missing or corrupt state defaults to off. Forget MUST durably disable sync, clear staging and erase the sealing key with verification. An unconfirmed erase may leave an older copied SD record usable with the retained key. Verified erase makes that sealed copy unusable locally. Forget grants no remote revocation or physical wipe guarantee.
+
+## SPEC-HUB-1 · Scoped service and data minimization
+
+The Hub MUST keep one current opaque record per collection and book ID, with revisions scoped to that record. Record revisions start at one and are unsigned integers up to 2^32−1. Reject overflow before sealing, staging or storing a successor, including drops; a manifest row whose source revision is 2^32−1 is invalid. A future change feed would need a distinct collection cursor. Expose bounded operations for setup and grant challenge/proof, pairing relay, roster and committed wrap retrieval, scoped record fetch and CAS, signed cutover intent/stage/commit and status reconciliation, recovery, scoped export and lifecycle management. Derive collection and role from scoped active grants, check freshness and bind device proofs to the origin, operation and exact request. Apply uniform unknown/forbidden refusals for read, list and existence. Bound bodies, relay lifetime, concurrent work, export and storage before processing. Relay only bounded expiring public messages and never compute the pairing code. The Hub and browser MUST hold no content, recovery, signing or ID secrets belonging to clients. Client keys MUST be scoped to collection and endpoint.
+
+The Hub can observe collection and optional account linkage, public keys and grant state, operations, device and book pseudonym equality, misses, counts, revisions and epochs, padded sizes, pairing and cutover timing/activity, IP and client protocol or version clues. Disclose those fields and retain only what access, sync and lifecycle require. Keep positions, hrefs and quotes inside ciphertext. Send no raw file hash, full book, separate title/author fields or local reading counters. Use coarse retained timestamps, generic labels and aggregate operations counters without collection, device or book IDs. Separate sync and operational access and storage. The sync protocol MUST NOT collect device telemetry or forward sync or operational data to other collection systems. Omit bodies, secrets and routing IDs from service, proxy and access logs. Disable security/IP logs where possible and keep necessary ones short-lived. Define actual expiry for retained copies and exports.
+
+## SPEC-HUB-2 · Management, suppression and supervised restore
+
+Use a separate Hub Management grant for service denial/rotation, bounded scoped encrypted export and live hard delete. It confers no roster, recovery or decryption power. Serialize lifecycle changes. Fence affected routes and exports, durably journal intent, apply live denial or deletion, append suppression and advance a separately retained trusted latest checkpoint (sequence and hash) by CAS before acknowledging. Retain the local ledger and trusted checkpoint on a dedicated volume excluded from all database snapshots and restores. Scope the ledger and checkpoint to a single Hub installation, across all its collections and grants. A checkpoint commits the whole ordered ledger from sequence zero. The write fence MUST remain in effect across any gap between the SQLite commit and checkpoint advance. Reconcile interrupted work before serving. Suppress deleted data and indexes and retired device, recovery and management grants. Retain suppression while any eligible copy could revive the state.
+
+## Reference Hub
+
+### SPEC-REF-1 · Storage and supervised restore
+
+The reference Hub MUST use one SQLite WAL database at synchronous FULL on a durable volume and configurable TLS. Support supervised offline database-only restore. Keep traffic and export disabled until all of the following hold.
+
+1. The operator confirms the separately retained ledger volume was not itself restored.
+2. The trusted retained checkpoint exactly matches the retained ledger tail by sequence and hash. Verify the full ledger through that checkpoint.
+3. The ledger sequence is at least the highest suppression sequence applied in the restored snapshot.
+4. Reapply all denials and verify surviving authorization and cutover state against retained evidence.
+
+Missing, stale, divergent or uncertain evidence keeps affected service offline. A consistent rollback of both local stores may be undetectable. Suspected shared rollback or whole-host loss leaves this restore path offline. A malicious operator can retain copies.
+
+## Milestone scope
+
+### SPEC-MILESTONE-1 · Qualification boundaries
+
+H1 proves manual handoff on two physical readers against portable private Hub configurations. Its client enters network mode only on explicit Sync or setup. In H1, a verified fork requires a fresh collection. Public self-hosting qualification additionally requires a separately retained off-host checkpoint, supported host-loss recovery, provisioning and expiry drills. The default self-hoster trust provisioning policy is a separate public-release decision. H1 exercises both trust modes. Official deployment adds operating and incident duties without changing the client protocol.
+
+### SPEC-FREEZE-1 · Evidence and limits
+
+Use the frozen host wire schema and limits below. Firmware qualification requires pinned physical feasibility and review of substantive findings. Use established reviewed constructions, pin versions and features with licence/provenance, advisory and target-backend evidence. If software GCM-SIV misses fit, qualify a supported AES block adapter within the same construction against RFC vectors. A failed SAS design may use only a reviewed independently authenticated full-length key and checkpoint transfer after usability and approval. Revisit architecture only on measured feasibility or a substantive security finding.
+
+Use one generic protocol path at every supported size. The initial physical runs exercised 512 B plaintext, nine wraps, 64 transition signature checks and 200 record seals outside the endpoint journey. These establish the host limits below. A 64-transition pairing has 29.080 s of measured boot and crypto work against a 30 s journey target. Qualify the remaining association, TLS and Hub work on the integrated candidate. The [acceptance tests](ACCEPTANCE-TESTS.md) define initial feasibility targets and required evidence. Reading MUST add 0 B incremental RAM with sync off and after return from sync, including cold boot and deep restore. Preserve existing floors and scoped exceptions and record measured resource growth. Sync-off resident memory requires separate explicit approval.
+
+Check the signed and authenticated inputs against the independent synthetic fixtures in the protocol crate. Randomized RV32 multiply timing and the missing POLYVAL measurement can reopen backend qualification. The exact-parent reading-RAM A/B can reopen firmware fit. Preserve the wire construction when changing a backend.
+
+The approved protocol crate pins below disable direct default features. Cargo.lock fixes the resolved versions and checksums. The S1/S2 dependency metadata records target features, licenses, provenance and advisory evidence. Future Hub service dependencies need the existing separate approval.
+
+| Exact crate pin | Direct features |
+|---|---|
+| aes-gcm-siv 0.12.1 | aes, zeroize |
+| hpke 0.15.1 | aes, x25519 |
+| x25519-dalek 3.0.0 | static_secrets, zeroize |
+| sha2 0.11.1 | zeroize |
+| hmac 0.13.0 | zeroize |
+| hkdf 0.13.0 | none |
+| zeroize 1.9.1 | none |
+| subtle 2.6.1 | none |
+| aes 0.9.4 | zeroize |
+| aes-gcm 0.11.1 | zeroize |
+| polyval 0.7.3 | none |
+| p256 0.14.0 | ecdsa, host only |
+
+Host tools use Rust 1.93.1. Device P-256 uses the pinned SDK prehashed deterministic ECDSA and blinding path. Host and device run the same roster verifier with their own P-256 point check and prehash verifier. The verifier requires 1 ≤ r < n and 1 ≤ s ≤ ⌊n/2⌋ before it calls the prehash verifier, so a platform port cannot admit high-s. A verified roster state is a fixed-capacity copy that holds no reference to the successor buffer, so one buffer serves every step. A decision on the proposed Mbed TLS upgrade to at least 3.6.8 is required before device freeze. Record effective TLS validation for both trust modes, including CA date behavior. Backup entry timing and errors qualify the entry format before shipping it.
+
+## SPEC-WIRE-1 · Version 1 registry and schemas
+
+All forms below are positional arrays. Names in the first slot stand for the unsigned registry value. `bN` means a byte string of exactly N bytes, `bytes` a bounded byte string, `text` exact UTF-8, `uint` a CBOR unsigned integer, and `list<T>` a definite array. Every version field in this profile is 1. Suite 1 is the construction set in SPEC-CRYPTO-1, SPEC-WRAP-1 and SPEC-RECORD-2. Hashes and keys are b32 unless specified. IDs are opaque b16, except the collection ID (b32). X25519 keys are b32, P-256 keys are uncompressed SEC1 b65, and signatures are b64. Use raw unsigned byte-order for IDs in sorted lists. Manifest and inventory rows sort by book ID, rosters and commitments by recipient ID. Reject duplicates. Epoch and roster counters use uint64 with overflow rejection. A v1 chain contains at most 64 successors after genesis. Refuse further transitions at this bound without dropping ancestry or weakening a fence.
+
+Variable limits are counted in payload bytes (UTF-8 for text) or list entries, excluding the CBOR header. Each fixed-width field uses the width given in its schema.
+
+| Fields | v1 bound |
+|---|---:|
+| Origin in all forms (pair start, pin trust, backup anchor, service proof, receipt and device credentials) | 267 B |
+| CA hostname | 253 B |
+| Wrap sealed payload including tag | exactly 86 B |
+| Record ciphertext and padded locator | exactly 512 B |
+| Locator href | 384 B |
+| Locator quote | 82 B |
+| Local sealed ciphertext excluding tag | 874 B for credentials, exactly 106 B for the cutover key journal |
+| Core devices, including the authority | 8 |
+| Signed-body commitments | 9 |
+| Frozen inventory and rotation manifest, each | 200 rows |
+| Relay step message | 2,048 B |
+| Setup and replacement management authorization, each | 256 B |
+
+A 267-byte origin fits a 253-byte DNS name plus the scheme and an explicit five-digit port. The largest valid signed successor, with eight devices, a recovery descriptor, nine commitments and 200 replacement rows at the largest reachable integer widths, is 20,922 B. A drop row is shorter than a replacement row. The maximum locator field sizes fit simultaneously with four nine-byte uint fields and the two-byte padding prefix. The local credential limit fits the longest pin-origin pair and maximum checkpoint counters.
+
+Use these service and staging limits per collection. Accept at most 200 live envelopes, 200 staged replacements, one active cutover, one active pairing relay, and one outstanding challenge per grant. A manifest covers the union of frozen and verified missing sources within its row bound. If the union exceeds the bound, require repair and preserve any active fence. Before staging, reserve space for one bounded successor, nine fresh wraps and 200 replacement envelopes. Each POST body is at most 64 KiB including its authentication wrapper. Each export is at most 4 MiB, with up to 64 successors, 200 live envelopes and nine wraps referenced by the head. A roster response is at most 4 MiB, with each signed successor at most 64 KiB. Verify successive objects from the response against the last verified head, using a bounded buffer per object.
+
+Challenges expire after 60 s and are consumed once. A pairing relay and its temporary grants expire after 10 min from creation, including reconnects. Automatic retries wait 1, 2 and 4 s after consecutive retryable failures, then leave the operation pending for manual reconciliation. A retry uses a new challenge and the identical saved body. Retain completed mutation receipts for at most 24 h, with at most 256 per collection, expiring oldest first; expiry leaves the client to reconcile from verified state. An unresolved cutover, its journal and fence have no automatic expiry. Release obsolete staging and superseded wraps after durable commit; keep the full bounded signed chain, current wraps (including carried wraps), and current live records while the collection exists. Private H1 retains no server-side export artifacts or IP logs. Eligible database snapshots expire within 30 days. Retain suppressions at least as long as any eligible snapshot can revive their objects, and preserve sequence/hash continuity for the separately retained ledger.
+
+The origin is ASCII `https://host[:port]` with lowercase ASCII hostname (IDNs in A-label form), no path, query, fragment or userinfo, and default port omitted. Use canonical IPv4 spelling and bracketed canonical IPv6 spelling when a pin is provisioned for an IP origin. Use DNS labels of at most 63 ASCII bytes and a DNS name of at most 253 ASCII bytes, and reject final DNS labels consisting of decimal digits or an ASCII `0x` prefix followed by zero or more hexadecimal digits. Reject port zero and ports with leading zeros. CA trust requires a DNS hostname origin and the descriptor hostname MUST match it. Pin validation MUST match the exact origin and leaf SPKI digest.
+
+| Tag | Name | Array fields following the tag |
+|---|---|---|
+| 1 | genesis | version, suite, initial device descriptor |
+| 2 | core | version, suite, collection, parent head, kind, roster version, epoch, list<device descriptor>, recovery descriptor or null |
+| 3 | signed body | core, list<commitment>, rotation manifest or null |
+| 4 | signed successor | signed body, signature |
+| 5 | wrap header | core hash, issuing roster version, epoch, collection, suite, recipient ID, role, wrap key |
+| 6 | wrap info | same fields as wrap header, with this tag |
+| 7 | wrap | wrap header, HPKE encapsulation b32, sealed payload bytes with HPKE tag |
+| 8 | wrap payload | ID key, content key |
+| 9 | pair start | version, suite, challenge A, challenge B, role A (1), role B (2), origin text, trust descriptor, genesis hash, head hash, roster version, epoch, descriptor A, proposed descriptor B |
+| 10 | pair commitment | pair start, B share b32 |
+| 11 | SAS info | SHA-256(T) |
+| 12 | confirmation info | role, SHA-256(T) |
+| 13 | confirmation input | role, T, approval (1) |
+| 14 | signing possession | role, T |
+| 15 | service possession | role, T |
+| 16 | enrollment attestation | T, confirmation A b32, confirmation B b32, signing proofs A and B (b64 each), service proofs A and B (b64 each) |
+| 17 | content derivation info | version, suite |
+| 18 | ID derivation info | version, suite |
+| 19 | book ID | version, collection, raw file digest |
+| 20 | record header | version, suite, collection, book ID, revision, epoch, predecessor digest or null, writer binding |
+| 21 | ordinary binding | roster version, head |
+| 22 | migration binding | parent roster version, parent head, target roster version, rotation core hash, source digest |
+| 23 | locator | locator version (1), text model version uint, spine index uint, href text, offset uint, chapter length uint, quote text |
+| 24 | rotation manifest | list<manifest row> |
+| 25 | drop | book ID, source revision, source digest, loss reason code uint |
+| 26 | CA trust | hostname text |
+| 27 | pin trust | canonical origin text, leaf SPKI SHA-256 |
+| 28 | backup anchor | genesis hash, canonical origin text, trust descriptor |
+| 29 | roster checkpoint | genesis hash, head, roster version, epoch |
+| 30 | cutover intent | version, suite, collection, parent head, rotation core hash |
+| 31 | service proof | version, suite, origin text, grant ID b16, collection or null at initial setup, operation uint, challenge b32, SHA-256(canonical request bytes) |
+| 32 | receipt | version, suite, origin text, grant ID, collection, operation, request digest, outcome, committed identity or null |
+| 33 | local sealing info | version, suite, local record purpose uint |
+| 34 | local sealing header | version, suite, collection, local record purpose uint |
+| 35 | local sealed record | sealing header, nonce b12, ciphertext bytes, tag b16 |
+| 36 | device credentials | version, origin text, trust descriptor, device ID, service grant ID, signing secret b32, service secret b32, wrap secret b32, ID key, content key, roster checkpoint |
+| 37 | cutover key | version, intent digest, rotation core hash, new content key |
+| 38 | pairing hello | role, challenge b32, device descriptor |
+| 39 | enroll approval | enrollment attestation, candidate core hash |
+| 40 | suppression entry | sequence uint, previous hash or null, collection, denial kind, target ID or null |
+
+Positional nested arrays are as follows.
+
+- Device descriptor = [device ID, role, signing key b65, service key b65, wrap key b32]. Recovery descriptor = [recovery ID, signing key b65, service key b65, wrap key b32]. Roles are 1 authority, 2 ordinary, and 3 recovery. Pairing roles are distinct from roster roles. Kinds 1–7 follow the order of the SPEC-ROSTER-2 table.
+- Commitment = [recipient ID, issuing roster version, wrap digest]. T = [pair start, commitment digest, A share b32, B share b32]. Derive each 32-byte confirmation key using confirmation info, and MAC the canonical confirmation input with HMAC-SHA256. Possession, enroll approval and cutover intent signatures sign SHA-256 of their respective canonical arrays. The enrollment attestation packages the two confirmation MACs followed by signing proofs A and B and service proofs A and B.
+- Record envelope = [record header, nonce b12, ciphertext bytes, tag b16]. Locator padding is an unsigned two-byte big-endian encoded length followed by exactly that many canonical locator bytes and zeros through the fixed bucket. Reject out-of-range lengths and any nonzero padding.
+- Source inventory row = [book ID, source revision, source digest]. Manifest row = [source inventory row, replacement digest or null, loss reason code or null]. Exactly one of replacement and reason is present. Both outcomes are the source's next revision, so reject a row whose source revision is 2^32−1. Loss reason codes are 1 missing and 2 corrupt; reject any other value. A row with a reason stands for the drop [25, book ID, source revision, source digest, reason code], rebuilt from the row and never sent separately. Its canonical bytes are `85 18 19 50` ‖ book ID (16 B) ‖ source revision as a shortest-form CBOR uint ‖ `58 20` ‖ source digest (32 B) ‖ the one-byte code `01` or `02`. The drop digest is SHA-256 of those bytes, and its logical revision is source revision plus one.
+- Local sealing uses HKDF-SHA256 from the dedicated NVS key with zero salt and canonical local sealing info for a 32-byte subkey. Use the record AEAD with a fresh nonce and the local sealing header as AAD. Use local record purpose 1 for device credentials and 2 for the cutover key journal. Include the local purpose as the last field in the local sealing info, so each purpose derives a different subkey. Pending versus active status belongs to the verified local journal in SPEC-NET-2.
+- Recovery Backup v1 entry bytes are 0x01, a uniformly sampled b32 offline secret and the first 16 bytes of SHA-256(canonical backup anchor), in that order. Encode the 49 bytes in RFC 4648 uppercase Base32 without padding, using alphabet ABCDEFGHIJKLMNOPQRSTUVWXYZ234567. Split the 79 symbols into 15 five-symbol groups and one four-symbol group. Append one check symbol to each group. Its zero-based alphabet index is the sum of the one-based group number and each payload symbol index multiplied by its one-based position times two minus one, modulo 32. Use a hyphen between groups on display. Accept ASCII lowercase as its uppercase equivalent. Group separators are optional: allow at most one hyphen or ASCII space at each group boundary and none elsewhere. Require the exact payload length, zero spare bits, supported version and all check symbols before using it. These checks detect entry mistakes. Authentication still uses the anchor digest. Use the reader-entered endpoint to obtain the full origin, genesis and trust descriptor as provisional data, verify the digest before trusting any of them, and validate the endpoint with the verified descriptor before recovery proofs or wrap use. Measure this format locally before approving the recovery entry UX. Any measured change of entry or pairing UX returns for approval.
+
+### Service routes
+
+Use HTTPS POST with `application/cbor` on `/v1/<suffix>`. Requests contain the operation-specific array below. Except for the challenge request and provisional recovery anchor lookup, the authenticated outer body is [grant ID, challenge, request array, signature over SHA-256(service proof)] for device or recovery proofs. Management authorizes its routes through a separately authenticated management grant scoped to the same collection; it cannot use a device proof as management authorization. Validate the challenge against its issued grant, origin and expiry and consume it atomically on use. Exact retries use a fresh challenge and the same operation body. Collection in a proof is derived from the grant (null only before initial setup). The challenge request is [grant ID] and returns [fresh challenge b32]. Setup, pairing and recovery can use temporary grants restricted to their respective ceremony and bound to the appropriate proposed or enrolled service key. A temporary grant conveys service routing and proof scope only. Reject a proof over a changed route, scope or request.
+
+| Operation | Route suffix | Request fields |
+|---|---|---|
+| 1 | challenge | grant ID |
+| 2 | setup | genesis, setup authorization bytes |
+| 3 | pairing/relay | attempt ID b16, step uint, canonical step-message bytes or null to read |
+| 4 | roster/read | after-head hash or null |
+| 5 | roster/commit | exact signed successor |
+| 6 | wrap/read | head, recipient ID |
+| 7 | record/read | book ID |
+| 8 | record/cas | predecessor revision or null, exact envelope |
+| 9 | cutover/begin | cutover intent, signature |
+| 10 | cutover/stage | intent digest, exact replacement envelope |
+| 11 | cutover/commit | intent digest, exact signed successor |
+| 12 | mutation/status | original operation, original request digest |
+| 13 | recovery/anchor | 16-byte backup anchor digest |
+| 14 | management/export | empty array |
+| 15 | management/retire | grant ID |
+| 16 | management/delete | empty array |
+| 17 | roster/list | empty array |
+| 18 | management/rotate | retired grant ID, replacement management authorization bytes |
+
+Pairing relay steps 1–11 are hello A, hello B, start, commitment, share A, share B, confirmation A, confirmation B, possession A, possession B and enrollment approval evidence. Hello and start carry their tagged arrays. Commitment, shares and confirmations carry the corresponding b32. Each possession message is [signing proof, service proof]. The nonauthority peer relays [enroll approval, peer signature] for the exact proposed core. The enroll approval contains the complete enrollment attestation. The authority verifies the attestation before committing that core.
+
+Pre-authorization anchor lookup returns provisional anchor data only. Retrieval returns the requested scoped canonical object: a chain [genesis or null, list<signed successor>], with genesis and all successors for a null after-head, or null genesis and only the ordered suffix after a known head, wrap, record envelope, signed drop proof [signed successor, book ID], null for absence, bounded relay message, or backup anchor. Roster list returns the verified-head roster object scoped to the same collection. Management export returns [list<signed successor>, list<record envelope>, list<wrap>], bounded by the export limit. A suppression checkpoint is [sequence, SHA-256(canonical ledger tail entry)] with a null hash at the empty ledger. Denial kinds are 1 collection deletion, 2 device, 3 recovery and 4 management retirement. A collection deletion has a null target ID. Cutover begin returns a receipt and the exact frozen inventory. Mutations and status respond with the receipt array. Outcome is 1 committed, 2 conflict, 3 pending or 4 refused. Committed identity is the exact committed envelope/head digest or a lifecycle checkpoint hash as appropriate. The receipt grant identifies the original scoped grant. Status preserves the original request and operation context and is independently authorized on every lookup. Receipts are transport-authenticated observations and carry no membership or migration authority. Use uniform refusal on forbidden or unknown cross-scope requests.

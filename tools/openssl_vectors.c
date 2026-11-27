@@ -34,13 +34,22 @@ static void record(struct bytes key, struct bytes nonce, struct bytes aad,
     unsigned char output[1024];
     int size, final;
     CHECK(cipher && ctx && key.len == 32 && nonce.len == 12);
-    CHECK(plain.len > 0 && aad.len > 0 && combined.len == plain.len + 16);
+    CHECK(plain.len > 0 && aad.len > 0);
     CHECK(EVP_EncryptInit_ex2(ctx, cipher, key.data, nonce.data, NULL) == 1);
     CHECK(EVP_EncryptUpdate(ctx, NULL, &size, aad.data, (int)aad.len) == 1);
     CHECK(EVP_EncryptUpdate(ctx, output, &size, plain.data, (int)plain.len) == 1);
     CHECK(EVP_EncryptFinal_ex(ctx, output + size, &final) == 1);
     CHECK((size_t)(size + final) == plain.len);
     CHECK(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, output + plain.len) == 1);
+    if (combined.len == 0) {
+        for (size_t i = 0; i < plain.len + 16; i++)
+            printf("%02x", output[i]);
+        putchar('\n');
+        EVP_CIPHER_CTX_free(ctx);
+        EVP_CIPHER_free(cipher);
+        return;
+    }
+    CHECK(combined.len == plain.len + 16);
     CHECK(memcmp(output, combined.data, combined.len) == 0);
 
     for (int changed = 0; changed < 2; changed++) {
@@ -118,6 +127,9 @@ int main(int argc, char **argv)
     if (argc == 7 && strcmp(argv[1], "record") == 0) {
         record(from_hex(argv[2]), from_hex(argv[3]), from_hex(argv[4]),
                from_hex(argv[5]), from_hex(argv[6]));
+    } else if (argc == 6 && strcmp(argv[1], "record-fixture") == 0) {
+        record(from_hex(argv[2]), from_hex(argv[3]), from_hex(argv[4]),
+               from_hex(argv[5]), (struct bytes){0});
     } else if (argc == 7 && strcmp(argv[1], "wrap-fixture") == 0) {
         wrap(from_hex(argv[2]), from_hex(argv[3]), from_hex(argv[4]), from_hex(argv[5]),
              from_hex(argv[6]), (struct bytes){0}, (struct bytes){0});
