@@ -871,6 +871,7 @@ fn routes_proof_and_receipt_match_the_independent_vectors() {
         ("roster/list", Operation::RosterList),
     ] {
         assert_eq!(Operation::from_suffix(suffix), Some(operation));
+        assert_eq!(operation.suffix(), suffix);
     }
     assert_eq!(Operation::from_suffix("setup"), None);
 

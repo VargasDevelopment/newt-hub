@@ -1,0 +1,357 @@
+use std::{
+    fmt,
+    future::Future,
+    io,
+    net::SocketAddr,
+    path::Path,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, FromRequest, Path as Suffix, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use newt_hub_protocol::hub::{self, Hub, MAX_BODY, Operation, valid_origin};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpListener,
+    runtime::Runtime,
+    sync::{Semaphore, mpsc, oneshot},
+    time::{Sleep, sleep, timeout},
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        crypto::ring,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    },
+};
+
+use crate::{
+    Config, Deadlines, SystemEntropy,
+    sqlite::{OpenError, SqliteStorage},
+};
+
+const CBOR: HeaderValue = HeaderValue::from_static("application/cbor");
+const MAX_CONNECTIONS: usize = 64;
+// Requests waiting for the single SQLite worker; more get 503 at once.
+const MAX_QUEUED: usize = 32;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+pub enum StartError {
+    Origin,
+    Database(OpenError),
+    Tls(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Origin => f.write_str("the origin is not a canonical https://host[:port]"),
+            Self::Database(error) => write!(f, "database: {error}"),
+            Self::Tls(message) => write!(f, "TLS: {message}"),
+            Self::Io(error) => write!(f, "listener: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+#[derive(Clone)]
+struct Routes {
+    queue: mpsc::Sender<Job>,
+    body: Duration,
+}
+
+struct Job {
+    operation: Operation,
+    body: Bytes,
+    reply: oneshot::Sender<hub::Result<Vec<u8>>>,
+}
+
+/// A running Hub: an HTTPS accept loop on its own runtime and one thread that
+/// owns the SQLite connection and runs each request's transaction in turn.
+pub struct Instance {
+    address: SocketAddr,
+    runtime: Option<Runtime>,
+    accept: Option<tokio::task::JoinHandle<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Instance {
+    /// Every check that can fail runs before the database is opened, so a
+    /// bad origin, certificate or address never creates or changes a file.
+    pub fn start(config: &Config) -> Result<Self, StartError> {
+        if !valid_origin(&config.origin) {
+            return Err(StartError::Origin);
+        }
+        let acceptor = TlsAcceptor::from(Arc::new(tls(config)?));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(StartError::Io)?;
+        let listener = runtime
+            .block_on(TcpListener::bind(config.bind))
+            .map_err(StartError::Io)?;
+        let address = listener.local_addr().map_err(StartError::Io)?;
+        let storage =
+            SqliteStorage::open(&config.database, &config.origin).map_err(StartError::Database)?;
+        let hub =
+            Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?;
+        let (queue, worker) = worker(hub).map_err(StartError::Io)?;
+        let routes = Routes {
+            queue,
+            body: config.deadlines.body,
+        };
+        let accept = runtime.spawn(accept(listener, acceptor, app(routes), config.deadlines));
+        Ok(Self {
+            address,
+            runtime: Some(runtime),
+            accept: Some(accept),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Serve until the process stops. Returns only if the accept loop panicked.
+    pub fn wait(mut self) {
+        if let (Some(runtime), Some(accept)) = (&self.runtime, self.accept.take()) {
+            let _ = runtime.block_on(accept);
+        }
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // Stopping the runtime drops every queue sender, which ends the worker
+        // after its current transaction and closes the database.
+        drop(self.runtime.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn tls(config: &Config) -> Result<ServerConfig, StartError> {
+    let failed = |path: &Path, error: &dyn fmt::Display| {
+        StartError::Tls(format!("{}: {error}", path.display()))
+    };
+    let chain = CertificateDer::pem_file_iter(&config.certificate)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|error| failed(&config.certificate, &error))?;
+    let key = PrivateKeyDer::from_pem_file(&config.private_key)
+        .map_err(|error| failed(&config.private_key, &error))?;
+    let mut server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .and_then(|builder| builder.with_no_client_auth().with_single_cert(chain, key))
+        .map_err(|error| failed(&config.certificate, &error))?;
+    server.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(server)
+}
+
+fn worker(
+    mut hub: Hub<SqliteStorage, SystemEntropy>,
+) -> io::Result<(mpsc::Sender<Job>, thread::JoinHandle<()>)> {
+    let (queue, mut jobs) = mpsc::channel::<Job>(MAX_QUEUED);
+    let worker = thread::Builder::new()
+        .name("newt-hub-sqlite".into())
+        .spawn(move || {
+            while let Some(job) = jobs.blocking_recv() {
+                let result = match SystemTime::now().duration_since(UNIX_EPOCH) {
+                    Ok(now) => hub.handle(job.operation, &job.body, now.as_secs()),
+                    Err(_) => Err(hub::Error::Storage),
+                };
+                let _ = job.reply.send(result);
+            }
+        })?;
+    Ok((queue, worker))
+}
+
+fn app(routes: Routes) -> Router {
+    Router::new()
+        .route("/v1/{*suffix}", post(route))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(routes)
+}
+
+async fn accept(listener: TcpListener, acceptor: TlsAcceptor, app: Router, deadlines: Deadlines) {
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            // Running out of descriptors is transient; keep serving.
+            Err(_) => {
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
+        // At the connection bound, close new connections at once.
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            continue;
+        };
+        let (acceptor, app) = (acceptor.clone(), app.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            connection(stream, acceptor, app, deadlines).await;
+        });
+    }
+}
+
+/// One connection from its TLS handshake on. Generic over the socket so
+/// tests can drive it through an in-memory one on paused time.
+async fn connection<S>(socket: S, acceptor: TlsAcceptor, app: Router, deadlines: Deadlines)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // Write progress is measured at the socket, below TLS: a TLS flush can
+    // stay pending for a whole buffer while its ciphertext still drains.
+    let socket = WriteIdle::new(socket, deadlines.write_idle);
+    let Ok(Ok(tls)) = timeout(deadlines.handshake, acceptor.accept(socket)).await else {
+        return;
+    };
+    let _ = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(deadlines.header)
+        .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
+        .await;
+}
+
+/// Fails a write that makes no progress for `idle`, so a client that stops
+/// reading cannot hold a connection while a slow one can finish.
+struct WriteIdle<T> {
+    inner: T,
+    idle: Duration,
+    stalled: Option<Pin<Box<Sleep>>>,
+}
+
+impl<T> WriteIdle<T> {
+    fn new(inner: T, idle: Duration) -> Self {
+        Self {
+            inner,
+            idle,
+            stalled: None,
+        }
+    }
+
+    fn progress<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<io::Result<R>>,
+    ) -> Poll<io::Result<R>> {
+        if poll.is_ready() {
+            self.stalled = None;
+            return poll;
+        }
+        let idle = self.idle;
+        let stalled = self.stalled.get_or_insert_with(|| Box::pin(sleep(idle)));
+        ready!(stalled.as_mut().poll(cx));
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for WriteIdle<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for WriteIdle<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.progress(cx, poll)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        self.progress(cx, poll)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.progress(cx, poll)
+    }
+}
+
+/// One `application/cbor` media type, compared case-insensitively with any
+/// parameters ignored. Conflicting repeated headers are refused.
+fn cbor(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    let is_cbor = first.to_str().is_ok_and(|value| {
+        let media = value.split(';').next().unwrap_or_default().trim();
+        media.eq_ignore_ascii_case("application/cbor")
+    });
+    is_cbor && values.all(|value| value == first)
+}
+
+/// Map each core outcome to one status code. Refused stays 403 for every
+/// unknown, forbidden, expired or replayed request.
+async fn route(
+    State(Routes { queue, body }): State<Routes>,
+    Suffix(suffix): Suffix<String>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    let Some(operation) = Operation::from_suffix(&suffix) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !cbor(&headers) {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    // The body limit layer still applies: an oversized body gets 413.
+    let body = match timeout(body, Bytes::from_request(request, &())).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(rejection)) => return rejection.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    let (reply, result) = oneshot::channel();
+    let job = Job {
+        operation,
+        body,
+        reply,
+    };
+    if queue.try_send(job).is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    match result.await {
+        Ok(Ok(body)) => ([(header::CONTENT_TYPE, CBOR)], body).into_response(),
+        Ok(Err(hub::Error::Invalid)) => StatusCode::BAD_REQUEST.into_response(),
+        Ok(Err(hub::Error::Refused)) => StatusCode::FORBIDDEN.into_response(),
+        Ok(Err(hub::Error::Entropy | hub::Error::Storage)) | Err(_) => {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

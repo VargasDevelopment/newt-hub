@@ -68,20 +68,36 @@ pub enum Operation {
     RosterList = 17,
 }
 
+const ROUTES: [(Operation, &str); 8] = [
+    (Operation::Challenge, "challenge"),
+    (Operation::Relay, "pairing/relay"),
+    (Operation::RosterRead, "roster/read"),
+    (Operation::RosterCommit, "roster/commit"),
+    (Operation::RecordRead, "record/read"),
+    (Operation::RecordCas, "record/cas"),
+    (Operation::MutationStatus, "mutation/status"),
+    (Operation::RosterList, "roster/list"),
+];
+
 impl Operation {
-    pub fn from_suffix(suffix: &str) -> Option<Self> {
-        Some(match suffix {
-            "challenge" => Self::Challenge,
-            "pairing/relay" => Self::Relay,
-            "roster/read" => Self::RosterRead,
-            "roster/commit" => Self::RosterCommit,
-            "record/read" => Self::RecordRead,
-            "record/cas" => Self::RecordCas,
-            "mutation/status" => Self::MutationStatus,
-            "roster/list" => Self::RosterList,
-            _ => return None,
-        })
+    /// The route under `/v1/`.
+    pub fn suffix(self) -> &'static str {
+        ROUTES
+            .iter()
+            .find_map(|&(operation, suffix)| (operation == self).then_some(suffix))
+            .unwrap_or_default()
     }
+
+    pub fn from_suffix(suffix: &str) -> Option<Self> {
+        ROUTES
+            .iter()
+            .find_map(|&(operation, route)| (route == suffix).then_some(operation))
+    }
+}
+
+/// Whether a Hub can serve `origin`: a canonical `https://host[:port]`.
+pub fn valid_origin(origin: &str) -> bool {
+    origin.len() <= MAX_ORIGIN && origin_host(origin).is_some()
 }
 
 pub struct Hub<S, E> {
@@ -92,7 +108,7 @@ pub struct Hub<S, E> {
 
 impl<S: Storage, E: Entropy> Hub<S, E> {
     pub fn new(origin: &str, storage: S, entropy: E) -> Result<Self> {
-        if origin.len() > MAX_ORIGIN || origin_host(origin).is_none() {
+        if !valid_origin(origin) {
             return Err(Error::Invalid);
         }
         Ok(Self {

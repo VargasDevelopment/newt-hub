@@ -1,0 +1,387 @@
+//! Connection deadlines with short injected values. An in-memory socket on
+//! paused time makes the phase and pacing checks exact; one loopback
+//! transfer checks the real socket path end to end.
+
+use std::{
+    collections::VecDeque,
+    fs,
+    future::poll_fn,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::Waker,
+};
+
+use axum::routing::get;
+use tokio::{
+    net::{TcpSocket, TcpStream},
+    time::Instant,
+};
+use tokio_rustls::{
+    TlsConnector,
+    client::TlsStream,
+    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
+};
+
+use super::*;
+
+const DEADLINE: Duration = Duration::from_millis(200);
+const HOST: &str = "hub.example.com";
+const BIG: usize = 4 << 20;
+const GET_BIG: &[u8] = b"GET /big HTTP/1.1\r\nHost: hub.example.com\r\nConnection: close\r\n\r\n";
+// What each direction of the in-memory socket holds, far below TLS's own
+// 64 KiB send buffer.
+const PIPE: usize = 4 << 10;
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A synthetic CA, a server certificate for `HOST` and both TLS ends.
+struct Tls {
+    acceptor: TlsAcceptor,
+    connector: TlsConnector,
+    _dir: Scratch,
+}
+
+fn tls_pair() -> Tls {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = Scratch(std::env::temp_dir().join(format!(
+        "newt-hub-serve-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    fs::create_dir(&dir.0).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/dev-tls.sh");
+    let made = Command::new("sh")
+        .arg(script)
+        .arg(&dir.0)
+        .arg(HOST)
+        .status();
+    assert!(
+        made.unwrap().success(),
+        "tools/dev-tls.sh needs the openssl CLI"
+    );
+    let config = Config {
+        origin: format!("https://{HOST}"),
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        certificate: dir.0.join(format!("{HOST}.pem")),
+        private_key: dir.0.join(format!("{HOST}.key")),
+        database: dir.0.join("unused.sqlite"),
+        deadlines: Deadlines::default(),
+    };
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_file_iter(dir.0.join("ca.pem")).unwrap() {
+        roots.add(certificate.unwrap()).unwrap();
+    }
+    let client = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Tls {
+        acceptor: TlsAcceptor::from(Arc::new(tls(&config).unwrap())),
+        connector: TlsConnector::from(Arc::new(client)),
+        _dir: dir,
+    }
+}
+
+impl Tls {
+    async fn connect<S: AsyncRead + AsyncWrite + Unpin>(&self, socket: S) -> TlsStream<S> {
+        let name = ServerName::try_from(HOST).unwrap();
+        self.connector.connect(name, socket).await.unwrap()
+    }
+}
+
+fn every(deadline: Duration) -> Deadlines {
+    Deadlines {
+        handshake: deadline,
+        header: deadline,
+        body: deadline,
+        write_idle: deadline,
+    }
+}
+
+/// The production app plus a 4 MiB route. No job is ever taken from the
+/// queue: these requests end before it.
+fn big_app(deadlines: Deadlines) -> Router {
+    let (queue, _) = mpsc::channel(1);
+    let routes = Routes {
+        queue,
+        body: deadlines.body,
+    };
+    app(routes).route("/big", get(|| async { vec![7u8; BIG] }))
+}
+
+/// One direction of the in-memory socket.
+#[derive(Default)]
+struct Lane {
+    bytes: VecDeque<u8>,
+    closed: bool,
+    reader: Option<Waker>,
+    writer: Option<Waker>,
+}
+
+/// One end of an in-memory socket that holds at most `PIPE` bytes each way.
+struct End {
+    inbound: Arc<Mutex<Lane>>,
+    outbound: Arc<Mutex<Lane>>,
+}
+
+fn pipe() -> (End, End) {
+    let (a, b) = (Arc::default(), Arc::default());
+    let one = End {
+        inbound: Arc::clone(&a),
+        outbound: Arc::clone(&b),
+    };
+    (
+        one,
+        End {
+            inbound: b,
+            outbound: a,
+        },
+    )
+}
+
+impl AsyncRead for End {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut lane = self.inbound.lock().unwrap();
+        if lane.bytes.is_empty() {
+            if !lane.closed {
+                lane.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        let take = lane.bytes.len().min(buf.remaining());
+        let bytes: Vec<u8> = lane.bytes.drain(..take).collect();
+        buf.put_slice(&bytes);
+        if let Some(writer) = lane.writer.take() {
+            writer.wake();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for End {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut lane = self.outbound.lock().unwrap();
+        if lane.closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let room = PIPE - lane.bytes.len();
+        if room == 0 {
+            lane.writer = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let put = room.min(buf.len());
+        lane.bytes.extend(&buf[..put]);
+        if let Some(reader) = lane.reader.take() {
+            reader.wake();
+        }
+        Poll::Ready(Ok(put))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for End {
+    // Closing shows the peer end of stream and fails its later writes.
+    fn drop(&mut self) {
+        for lane in [&self.outbound, &self.inbound] {
+            let mut lane = lane.lock().unwrap();
+            lane.closed = true;
+            for waker in [lane.reader.take(), lane.writer.take()]
+                .into_iter()
+                .flatten()
+            {
+                waker.wake();
+            }
+        }
+    }
+}
+
+/// Run on paused time: the clock jumps to the next timer whenever every
+/// task waits, so timings are exact and cost no wall time.
+fn paused(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+/// Serve one in-memory connection with every deadline at `DEADLINE`.
+fn serve_pipe(tls: &Tls) -> End {
+    let (client, server) = pipe();
+    let deadlines = every(DEADLINE);
+    let app = big_app(deadlines);
+    tokio::spawn(connection(server, tls.acceptor.clone(), app, deadlines));
+    client
+}
+
+// tokio's io-util extension traits are not enabled, so poll directly.
+async fn write_all(stream: &mut (impl AsyncWrite + Unpin), mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        let written = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, bytes)).await;
+        bytes = &bytes[written.unwrap()..];
+    }
+    poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx))
+        .await
+        .unwrap();
+}
+
+async fn read(stream: &mut (impl AsyncRead + Unpin), buffer: &mut [u8]) -> io::Result<usize> {
+    let mut buffer = ReadBuf::new(buffer);
+    poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, &mut buffer)).await?;
+    Ok(buffer.filled().len())
+}
+
+/// Everything the server sends until it closes, pausing `pace` after each
+/// read of at most 16 KiB.
+async fn until_closed(stream: &mut (impl AsyncRead + Unpin), pace: Duration) -> Vec<u8> {
+    let mut seen = Vec::new();
+    let mut buffer = vec![0; 16 << 10];
+    let read = async {
+        // A close without close_notify reads as an error.
+        while let Ok(got @ 1..) = read(stream, &mut buffer).await {
+            seen.extend_from_slice(&buffer[..got]);
+            sleep(pace).await;
+        }
+    };
+    timeout(Duration::from_secs(3600), read)
+        .await
+        .expect("the server closes the connection");
+    seen
+}
+
+fn body(response: &[u8]) -> &[u8] {
+    assert!(response.starts_with(b"HTTP/1.1 200 "));
+    let head = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap();
+    &response[head + 4..]
+}
+
+// A peer that stalls in the handshake, the request head or the body is cut
+// off one deadline later; a stalled body gets 408.
+#[test]
+fn each_stalled_phase_expires() {
+    let tls = tls_pair();
+    let half_head = b"POST /v1/challenge HTTP/1.1\r\nHost: hub.example.com\r\n".as_slice();
+    let short_body = b"POST /v1/challenge HTTP/1.1\r\nHost: hub.example.com\r\n\
+        Content-Type: application/cbor\r\nContent-Length: 10\r\n\r\nabc"
+        .as_slice();
+    paused(async {
+        for (phase, sent) in [
+            ("handshake", None),
+            ("head", Some(half_head)),
+            ("body", Some(short_body)),
+        ] {
+            let start = Instant::now();
+            let mut socket = serve_pipe(&tls);
+            let seen = match sent {
+                None => until_closed(&mut socket, Duration::ZERO).await,
+                Some(sent) => {
+                    let mut stream = tls.connect(socket).await;
+                    write_all(&mut stream, sent).await;
+                    until_closed(&mut stream, Duration::ZERO).await
+                }
+            };
+            assert_eq!(start.elapsed(), DEADLINE, "{phase}");
+            if phase == "body" {
+                assert!(seen.starts_with(b"HTTP/1.1 408 "), "{phase}");
+            } else {
+                assert!(seen.is_empty(), "{phase}");
+            }
+        }
+    });
+}
+
+// A client that stops reading loses the connection once a socket write has
+// waited a deadline; it never gets the whole response.
+#[test]
+fn a_reader_that_stops_is_cut_off() {
+    let tls = tls_pair();
+    paused(async {
+        let mut stream = tls.connect(serve_pipe(&tls)).await;
+        write_all(&mut stream, GET_BIG).await;
+        sleep(DEADLINE * 5).await;
+        let seen = until_closed(&mut stream, Duration::ZERO).await;
+        assert!(seen.len() < BIG, "{}", seen.len());
+    });
+}
+
+// The reader takes at most 16 KiB every three quarters of a deadline, so
+// every socket write waits most of a deadline and the response takes
+// hundreds of them. The last TLS flush drains a 64 KiB buffer over several
+// deadlines while the socket keeps moving, so a timer above TLS fails here.
+#[test]
+fn write_progress_is_timed_at_the_socket() {
+    let tls = tls_pair();
+    paused(async {
+        let start = Instant::now();
+        let mut stream = tls.connect(serve_pipe(&tls)).await;
+        write_all(&mut stream, GET_BIG).await;
+        let seen = until_closed(&mut stream, DEADLINE * 3 / 4).await;
+        assert_eq!(body(&seen).len(), BIG);
+        assert!(start.elapsed() > DEADLINE * 100, "{:?}", start.elapsed());
+    });
+}
+
+// End to end over loopback: small fixed socket buffers on both ends make
+// the server wait on a reader that pauses after every read. The deadline is
+// far longer than any pause, so wall-clock jitter cannot fail it.
+#[test]
+fn a_loopback_reader_gets_the_whole_response() {
+    const BUFFER: u32 = 16 << 10;
+    let tls = tls_pair();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            // Accepted sockets inherit the listener's send buffer.
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.set_send_buffer_size(BUFFER).unwrap();
+            socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            let listener = socket.listen(16).unwrap();
+            let address = listener.local_addr().unwrap();
+            let deadlines = every(Duration::from_secs(5));
+            let app = big_app(deadlines);
+            tokio::spawn(accept(listener, tls.acceptor.clone(), app, deadlines));
+
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(BUFFER).unwrap();
+            let tcp: TcpStream = socket.connect(address).await.unwrap();
+            let mut stream = tls.connect(tcp).await;
+            write_all(&mut stream, GET_BIG).await;
+            let seen = until_closed(&mut stream, Duration::from_millis(1)).await;
+            assert_eq!(body(&seen).len(), BIG);
+        });
+}
