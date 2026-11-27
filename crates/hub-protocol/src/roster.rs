@@ -1,9 +1,12 @@
+#[cfg(all(feature = "host-verify", not(target_os = "none")))]
 pub mod durable;
 
 use crate::{
     crypto::sha256,
-    verify::{p256_point, p256_prehash},
-    wire::{Codec, Form, MAX_DEVICES, MAX_SUCCESSORS, Name, V1Bounds, Value, View},
+    wire::{
+        Codec, Form, MAX_DEVICES, MAX_SUCCESSORS, Name, P256PointCheck, P256PrehashVerify,
+        V1Bounds, Value, View,
+    },
 };
 
 type Hash = [u8; 32];
@@ -37,9 +40,33 @@ pub struct Checkpoint {
     pub epoch: u64,
 }
 
+/// Platform P-256 operations, so the host and the device run the same verifier.
+/// The firmware supplies its SDK point check and prehash verifier.
+#[derive(Clone, Copy)]
+pub struct P256 {
+    pub point: P256PointCheck,
+    pub prehash: P256PrehashVerify,
+}
+
+#[cfg(all(feature = "host-verify", not(target_os = "none")))]
+impl P256 {
+    pub const HOST: Self = Self {
+        point: crate::verify::p256_point,
+        prehash: crate::verify::p256_prehash,
+    };
+}
+
+// Half the P-256 group order, rounded down. Checking low-s here keeps the
+// profile intact when a platform verifier accepts either s.
+const HALF_ORDER: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
+];
+
 /// Public roster state verified from an authenticated genesis. The caller owns
 /// durable checkpoints and must persist a verified successor before key use.
 pub struct VerifiedRoster<'a> {
+    p256: P256,
     checkpoint: Checkpoint,
     core_hash: Option<Hash>,
     devices: Devices<'a>,
@@ -50,8 +77,8 @@ pub struct VerifiedRoster<'a> {
 type Devices<'a> = [Option<View<'a>>; MAX_DEVICES];
 
 impl<'a> VerifiedRoster<'a> {
-    pub fn genesis(expected_collection: &Hash, bytes: &'a [u8]) -> Result<Self> {
-        let genesis = codec().decode(Form::Genesis, bytes)?;
+    pub fn genesis(p256: P256, expected_collection: &Hash, bytes: &'a [u8]) -> Result<Self> {
+        let genesis = codec(p256).decode(Form::Genesis, bytes)?;
         let collection = sha256(genesis.encoded());
         if &collection != expected_collection {
             return Err(Error::Anchor);
@@ -59,6 +86,7 @@ impl<'a> VerifiedRoster<'a> {
         let mut devices = [None; MAX_DEVICES];
         devices[0] = Some(genesis.named(Name::Initial)?.view(Form::Device));
         Ok(Self {
+            p256,
             checkpoint: Checkpoint {
                 collection,
                 head: collection,
@@ -77,7 +105,7 @@ impl<'a> VerifiedRoster<'a> {
     }
 
     pub fn advance<'b>(&self, bytes: &'b [u8]) -> Result<VerifiedRoster<'b>> {
-        let successor = codec().decode(Form::SignedSuccessor, bytes)?;
+        let successor = codec(self.p256).decode(Form::SignedSuccessor, bytes)?;
         let body = successor.field(0)?.view(Form::SignedBody);
         let core = body.field(0)?.view(Form::Core);
         let parent = self.checkpoint;
@@ -100,11 +128,10 @@ impl<'a> VerifiedRoster<'a> {
         } else {
             authority(&self.devices)?
         };
-        if !p256_prehash(
-            &fixed(&signer.named(Name::Signing)?)?,
-            &head,
-            &fixed(&successor.field(1)?)?,
-        ) {
+        let signature = fixed(&successor.field(1)?)?;
+        if signature[32..] > HALF_ORDER[..]
+            || !(self.p256.prehash)(&fixed(&signer.named(Name::Signing)?)?, &head, &signature)
+        {
             return Err(Error::Signature);
         }
         let mut devices = [None; MAX_DEVICES];
@@ -113,6 +140,7 @@ impl<'a> VerifiedRoster<'a> {
         }
         let recovery = core.named(Name::Recovery)?;
         let next = VerifiedRoster {
+            p256: self.p256,
             checkpoint: Checkpoint {
                 collection: parent.collection,
                 head,
@@ -243,7 +271,7 @@ impl<'a> VerifiedRoster<'a> {
         recipient: &Id,
         bytes: &[u8],
     ) -> Result<()> {
-        let wrap = codec().decode(Form::Wrap, bytes)?;
+        let wrap = codec(self.p256).decode(Form::Wrap, bytes)?;
         let row = self.commitment(recipient)?.ok_or(Error::Commitment)?;
         let expected: Hash = fixed(&row.field(2)?)?;
         let context = issuing.checkpoint;
@@ -275,8 +303,8 @@ impl<'a> VerifiedRoster<'a> {
     }
 }
 
-fn codec() -> Codec<'static> {
-    Codec::new(&V1Bounds, p256_point)
+fn codec(p256: P256) -> Codec<'static> {
+    Codec::new(&V1Bounds, p256.point)
 }
 
 fn fixed<const N: usize>(value: &Value<'_>) -> Result<[u8; N]> {

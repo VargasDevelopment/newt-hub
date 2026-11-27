@@ -5,12 +5,14 @@ cryptographic primitives. It uses caller-owned buffers and builds without
 `std` or an allocator. The default build has no external dependencies.
 
 - `client-crypto` enables AES-256-GCM-SIV, X25519, HPKE Base, SHA-256,
-  HMAC and HKDF. Callers open an entropy session only after establishing
-  fresh entropy in the current network boot. Retry by sending the saved
-  sealed bytes. The record profile allows up to 2^32 fresh seals per
-  content key with 512-byte plaintext, including failed and staged seals.
-- `host-verify` enables host P-256 point and prehash signature verification.
-  A firmware caller supplies its SDK point check to the codec.
+  HMAC, HKDF and the roster chain verifier. Callers open an entropy
+  session only after establishing fresh entropy in the current network
+  boot. Retry by sending the saved sealed bytes. The record profile allows
+  up to 2^32 fresh seals per content key with 512-byte plaintext,
+  including failed and staged seals.
+- `host-verify` enables host P-256 point and prehash signature verification
+  (`roster::P256::HOST`) and the host roster store. A firmware caller
+  supplies its SDK point check and prehash verifier as `roster::P256`.
 - Supply limits for each variable field through `wire::Bounds`. Field
   numbers count from zero after the purpose tag. Byte and text limits
   measure payload bytes. List limits count rows. The schemas bound nesting

@@ -189,7 +189,7 @@ The approved protocol crate pins below disable direct default features. Cargo.lo
 | polyval 0.7.3 | none |
 | p256 0.14.0 | ecdsa, host only |
 
-Host tools use Rust 1.93.1. Device P-256 uses the pinned SDK prehashed deterministic ECDSA and blinding path. A decision on the proposed Mbed TLS upgrade to at least 3.6.8 is required before device freeze. Record effective TLS validation for both trust modes, including CA date behavior. Backup entry timing and errors qualify the entry format before shipping it.
+Host tools use Rust 1.93.1. Device P-256 uses the pinned SDK prehashed deterministic ECDSA and blinding path. Host and device run the same roster verifier with their own P-256 point check and prehash verifier; the verifier itself rejects high-s. A decision on the proposed Mbed TLS upgrade to at least 3.6.8 is required before device freeze. Record effective TLS validation for both trust modes, including CA date behavior. Backup entry timing and errors qualify the entry format before shipping it.
 
 ## SPEC-WIRE-1 · Version 1 registry and schemas
 

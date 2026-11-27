@@ -50,6 +50,10 @@ impl Bounds for V1Bounds {
 /// Use the platform's point validator. The firmware supplies its SDK port.
 pub type P256PointCheck = fn(&[u8; 65]) -> bool;
 
+/// Verify a P-256/SHA-256 signature (r || s) over a 32-byte digest with an
+/// uncompressed SEC1 key. The firmware supplies its SDK prehash port.
+pub type P256PrehashVerify = fn(&[u8; 65], &[u8; 32], &[u8; 64]) -> bool;
+
 pub struct Codec<'a> {
     bounds: &'a dyn Bounds,
     p256_point: P256PointCheck,

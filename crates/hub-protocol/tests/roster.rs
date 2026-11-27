@@ -2,7 +2,7 @@
 
 use newt_hub_protocol::{
     crypto::sha256,
-    roster::{Error, VerifiedRoster},
+    roster::{Error, P256, VerifiedRoster},
 };
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -21,8 +21,8 @@ fn fixture(name: &str) -> Vec<u8> {
 fn anchored_first_add_authenticates_the_wrap_and_rejects_another_child() {
     let genesis = fixture("genesis");
     let collection = sha256(&genesis);
-    assert!(VerifiedRoster::genesis(&[0; 32], &genesis).is_err());
-    let genesis = VerifiedRoster::genesis(&collection, &genesis).unwrap();
+    assert!(VerifiedRoster::genesis(P256::HOST, &[0; 32], &genesis).is_err());
+    let genesis = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap();
     let first_add = fixture("first-add");
     let joined = genesis.advance(&first_add).unwrap();
     assert_eq!(joined.checkpoint().version, 1);
@@ -52,7 +52,7 @@ fn anchored_first_add_authenticates_the_wrap_and_rejects_another_child() {
 #[test]
 fn carried_wrap_requires_the_original_issue_and_unchanged_commitment() {
     let genesis = fixture("genesis");
-    let roster = VerifiedRoster::genesis(&sha256(&genesis), &genesis).unwrap();
+    let roster = VerifiedRoster::genesis(P256::HOST, &sha256(&genesis), &genesis).unwrap();
     let first_add = fixture("first-add");
     let issued = roster.advance(&first_add).unwrap();
     let provision = fixture("carry-provision");
@@ -81,7 +81,7 @@ fn verifies_each_transition_with_its_parent_signer_epoch_and_commitments() {
     .into_iter()
     .map(fixture)
     .collect();
-    let mut state = VerifiedRoster::genesis(&sha256(&bytes[0]), &bytes[0]).unwrap();
+    let mut state = VerifiedRoster::genesis(P256::HOST, &sha256(&bytes[0]), &bytes[0]).unwrap();
     for (index, (bytes, epoch)) in bytes.iter().skip(1).zip([0, 0, 0, 1, 2, 3, 4]).enumerate() {
         for (parent, label, error) in [
             (1, "stale-transfer-wrap", Error::Commitment),

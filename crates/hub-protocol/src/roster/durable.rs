@@ -7,7 +7,7 @@ use std::{
     vec::Vec,
 };
 
-use super::{Checkpoint, Error, Hash, VerifiedRoster, codec, fixed};
+use super::{Checkpoint, Error, Hash, P256, VerifiedRoster, codec, fixed};
 use crate::{
     crypto::sha256,
     wire::{Form, MAX_SUCCESSORS},
@@ -73,7 +73,7 @@ impl DurableRoster {
         if directory.join(STATE).try_exists()? {
             return Err(StoreError::AlreadyExists);
         }
-        VerifiedRoster::genesis(collection, genesis)?;
+        VerifiedRoster::genesis(P256::HOST, collection, genesis)?;
         let mut store = Self {
             directory: directory.into(),
             _lock: lock,
@@ -203,7 +203,7 @@ impl DurableRoster {
 
 impl Snapshot {
     fn anchor(&self) -> super::Result<VerifiedRoster<'_>> {
-        VerifiedRoster::genesis(&sha256(&self.genesis), &self.genesis)
+        VerifiedRoster::genesis(P256::HOST, &sha256(&self.genesis), &self.genesis)
     }
 
     fn head(&self) -> super::Result<VerifiedRoster<'_>> {
@@ -255,7 +255,7 @@ impl Snapshot {
     }
 
     fn validate(&self, collection: &Hash) -> Result<()> {
-        VerifiedRoster::genesis(collection, &self.genesis)?;
+        VerifiedRoster::genesis(P256::HOST, collection, &self.genesis)?;
         let head = self.head()?;
         if let Some(signed) = &self.pending {
             head.advance(signed)?;
@@ -338,7 +338,7 @@ fn object<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
 }
 
 fn parent_hash(signed: &[u8]) -> super::Result<Hash> {
-    let signed = codec().decode(Form::SignedSuccessor, signed)?;
+    let signed = codec(P256::HOST).decode(Form::SignedSuccessor, signed)?;
     let body = signed.field(0)?.view(Form::SignedBody);
     let core = body.field(0)?.view(Form::Core);
     fixed(&core.field(3)?)

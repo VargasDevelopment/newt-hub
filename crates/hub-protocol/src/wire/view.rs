@@ -14,11 +14,7 @@ impl<'a> View<'a> {
         Self { form, encoded }
     }
 
-    #[cfg(all(
-        feature = "client-crypto",
-        feature = "host-verify",
-        not(target_os = "none")
-    ))]
+    #[cfg(feature = "client-crypto")]
     pub(crate) fn form(self) -> Form {
         self.form
     }

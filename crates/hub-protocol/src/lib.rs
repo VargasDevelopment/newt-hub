@@ -13,11 +13,7 @@ pub mod crypto;
 #[cfg(all(feature = "host-verify", not(target_os = "none")))]
 pub mod verify;
 
-#[cfg(all(
-    feature = "client-crypto",
-    feature = "host-verify",
-    not(target_os = "none")
-))]
+#[cfg(feature = "client-crypto")]
 pub mod roster;
 #[cfg(all(
     feature = "client-crypto",
