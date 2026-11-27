@@ -1,8 +1,12 @@
 use std::{
-    fmt, io,
+    fmt,
+    future::Future,
+    io,
     net::SocketAddr,
     path::Path,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll, ready},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -10,7 +14,7 @@ use std::{
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path as Suffix, State},
+    extract::{DefaultBodyLimit, FromRequest, Path as Suffix, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -20,11 +24,13 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use newt_hub_protocol::hub::{self, Hub, MAX_BODY, Operation};
+use newt_hub_protocol::hub::{self, Hub, MAX_BODY, Operation, valid_origin};
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
     runtime::Runtime,
     sync::{Semaphore, mpsc, oneshot},
+    time::{Sleep, sleep, timeout},
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -35,20 +41,28 @@ use tokio_rustls::{
     },
 };
 
-use crate::{Config, SystemEntropy, sqlite::SqliteStorage};
+use crate::{
+    Config, SystemEntropy,
+    sqlite::{OpenError, SqliteStorage},
+};
 
 const CBOR: HeaderValue = HeaderValue::from_static("application/cbor");
 const MAX_CONNECTIONS: usize = 64;
 // Requests waiting for the single SQLite worker; more get 503 at once.
 const MAX_QUEUED: usize = 32;
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+// Each phase of a connection has its own deadline, so a slow but steady
+// download of a large roster is never cut off. The header deadline also
+// bounds an idle keep-alive connection.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub enum StartError {
     Origin,
-    Database(rusqlite::Error),
+    Database(OpenError),
     Tls(String),
     Io(io::Error),
 }
@@ -82,11 +96,13 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// Every check that can fail runs before the database is opened, so a
+    /// bad origin, certificate or address never creates or changes a file.
     pub fn start(config: &Config) -> Result<Self, StartError> {
+        if !valid_origin(&config.origin) {
+            return Err(StartError::Origin);
+        }
         let acceptor = TlsAcceptor::from(Arc::new(tls(config)?));
-        let storage = SqliteStorage::open(&config.database).map_err(StartError::Database)?;
-        let hub =
-            Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -96,6 +112,10 @@ impl Instance {
             .block_on(TcpListener::bind(config.bind))
             .map_err(StartError::Io)?;
         let address = listener.local_addr().map_err(StartError::Io)?;
+        let storage =
+            SqliteStorage::open(&config.database, &config.origin).map_err(StartError::Database)?;
+        let hub =
+            Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?;
         let (queue, worker) = worker(hub).map_err(StartError::Io)?;
         let app = Router::new()
             .route("/v1/{*suffix}", post(route))
@@ -187,18 +207,93 @@ async fn accept(listener: TcpListener, acceptor: TlsAcceptor, app: Router) {
         let service = TowerToHyperService::new(app.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = tokio::time::timeout(CONNECTION_TIMEOUT, async {
-                let tls = acceptor.accept(stream).await?;
-                http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(HEADER_TIMEOUT)
-                    .serve_connection(TokioIo::new(tls), service)
-                    .await
-                    .map_err(io::Error::other)
-            })
-            .await;
+            let Ok(Ok(tls)) = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else {
+                return;
+            };
+            let _ = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .serve_connection(TokioIo::new(WriteIdle::new(tls)), service)
+                .await;
         });
     }
+}
+
+/// Fails a write that makes no progress for `WRITE_IDLE_TIMEOUT`, so a client
+/// that stops reading cannot hold a connection while a slow one can finish.
+struct WriteIdle<T> {
+    inner: T,
+    stalled: Option<Pin<Box<Sleep>>>,
+}
+
+impl<T> WriteIdle<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            stalled: None,
+        }
+    }
+
+    fn progress<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<io::Result<R>>,
+    ) -> Poll<io::Result<R>> {
+        if poll.is_ready() {
+            self.stalled = None;
+            return poll;
+        }
+        let stalled = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(sleep(WRITE_IDLE_TIMEOUT)));
+        ready!(stalled.as_mut().poll(cx));
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for WriteIdle<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for WriteIdle<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.progress(cx, poll)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        self.progress(cx, poll)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.progress(cx, poll)
+    }
+}
+
+/// One `application/cbor` media type, compared case-insensitively with any
+/// parameters ignored. Conflicting repeated headers are refused.
+fn cbor(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    let is_cbor = first.to_str().is_ok_and(|value| {
+        let media = value.split(';').next().unwrap_or_default().trim();
+        media.eq_ignore_ascii_case("application/cbor")
+    });
+    is_cbor && values.all(|value| value == first)
 }
 
 /// Map each core outcome to one status code. Refused stays 403 for every
@@ -207,14 +302,20 @@ async fn route(
     State(queue): State<mpsc::Sender<Job>>,
     Suffix(suffix): Suffix<String>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     let Some(operation) = Operation::from_suffix(&suffix) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if headers.get(header::CONTENT_TYPE) != Some(&CBOR) {
+    if !cbor(&headers) {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
+    // The body limit layer still applies: an oversized body gets 413.
+    let body = match timeout(BODY_TIMEOUT, Bytes::from_request(request, &())).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(rejection)) => return rejection.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     let (reply, result) = oneshot::channel();
     let job = Job {
         operation,

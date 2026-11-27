@@ -2,7 +2,7 @@
 //! one `BEGIN IMMEDIATE` transaction, so a crash leaves the old or the new
 //! state, never a mix.
 
-use std::{path::Path, time::Duration};
+use std::{fmt, path::Path, time::Duration};
 
 use newt_hub_protocol::hub::{
     Error, Hash, Id, Result,
@@ -14,10 +14,14 @@ use newt_hub_protocol::hub::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 const SCHEMA_VERSION: i64 = 1;
+// "NHUB": marks the file as a Hub database before anything changes it.
+const APPLICATION_ID: i64 = 0x4e48_5542;
 // Matches the core's per-collection receipt bound.
 const MAX_RECEIPTS: i64 = 256;
 
 const SCHEMA: &str = "
+-- The one origin every stored grant, challenge and receipt belongs to.
+CREATE TABLE hub (origin TEXT NOT NULL) STRICT;
 CREATE TABLE collections (
     id BLOB PRIMARY KEY, genesis BLOB NOT NULL, fenced INTEGER NOT NULL
 ) STRICT;
@@ -58,30 +62,94 @@ pub struct SqliteStorage {
     connection: Connection,
 }
 
+#[derive(Debug)]
+pub enum OpenError {
+    Sqlite(rusqlite::Error),
+    /// Neither empty nor a Hub database of this schema; left unchanged.
+    Foreign,
+    /// A Hub database for another origin. Challenges, grants and receipts
+    /// are bound to the origin they were issued under.
+    Origin(String),
+    /// WAL or `synchronous=FULL` did not take effect.
+    Durability,
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(error) => write!(f, "{error}"),
+            Self::Foreign => f.write_str("not an empty or Newt Hub database; left unchanged"),
+            Self::Origin(bound) => write!(f, "the database belongs to {bound}"),
+            Self::Durability => f.write_str("WAL with synchronous=FULL is unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+impl From<rusqlite::Error> for OpenError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+/// What the file is, read without changing it.
+#[derive(PartialEq)]
+enum Kind {
+    Empty,
+    Hub,
+    Foreign,
+}
+
+fn kind(connection: &Connection) -> rusqlite::Result<Kind> {
+    let read = |pragma| connection.pragma_query_value(None, pragma, |row| row.get::<_, i64>(0));
+    let objects: i64 =
+        connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+    Ok(match (read("application_id")?, read("user_version")?) {
+        (APPLICATION_ID, SCHEMA_VERSION) => Kind::Hub,
+        (0, 0) if objects == 0 => Kind::Empty,
+        _ => Kind::Foreign,
+    })
+}
+
 impl SqliteStorage {
-    /// Open or create the database. WAL with `synchronous=FULL` makes every
-    /// acknowledged commit survive power loss; both are read back. A second
-    /// connection, such as local provisioning, waits for the writer.
-    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+    /// Open the Hub database for `origin`, or initialize an empty file. Any
+    /// other file is refused before its journal mode or contents change. WAL
+    /// with `synchronous=FULL` makes every acknowledged commit survive power
+    /// loss; both are read back. A second connection, such as local
+    /// provisioning, waits for the writer.
+    pub fn open(path: &Path, origin: &str) -> std::result::Result<Self, OpenError> {
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
+        if kind(&connection)? == Kind::Foreign {
+            return Err(OpenError::Foreign);
+        }
         let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         let synchronous: i64 =
             connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
         // 2 is FULL.
         if !mode.eq_ignore_ascii_case("wal") || synchronous != 2 {
-            return Err(rusqlite::Error::InvalidQuery);
+            return Err(OpenError::Durability);
         }
+        // Check again under the write lock: another process may have
+        // initialized the file since.
         let setup = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 = setup.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        match version {
-            0 => {
+        match kind(&setup)? {
+            Kind::Empty => {
                 setup.execute_batch(SCHEMA)?;
+                setup.execute("INSERT INTO hub (origin) VALUES (?1)", [origin])?;
+                setup.pragma_update(None, "application_id", APPLICATION_ID)?;
                 setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
-            SCHEMA_VERSION => {}
-            _ => return Err(rusqlite::Error::InvalidQuery),
+            Kind::Hub => {
+                let bound: String =
+                    setup.query_row("SELECT origin FROM hub", [], |row| row.get(0))?;
+                if bound != origin {
+                    return Err(OpenError::Origin(bound));
+                }
+            }
+            Kind::Foreign => return Err(OpenError::Foreign),
         }
         setup.commit()?;
         Ok(Self { connection })

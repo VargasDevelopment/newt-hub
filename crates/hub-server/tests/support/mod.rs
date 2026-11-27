@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -101,7 +101,7 @@ impl Signer for Key {
 }
 
 /// Fixed nonce bytes, so sealing is repeatable.
-struct Fixed;
+struct Fixed(u8);
 
 impl TryRng for Fixed {
     type Error = io::Error;
@@ -115,17 +115,18 @@ impl TryRng for Fixed {
     }
 
     fn try_fill_bytes(&mut self, output: &mut [u8]) -> Result<(), io::Error> {
-        output.fill(0x5a);
+        output.fill(self.0);
         Ok(())
     }
 }
 
 impl TryCryptoRng for Fixed {}
 
-/// A first-revision envelope around the vector locator.
-pub fn seal(writer: Checkpoint, book: [u8; 16]) -> Vec<u8> {
+/// A first-revision envelope around the vector locator. Each nonce byte
+/// gives different envelope bytes for the same position.
+pub fn seal(writer: Checkpoint, book: [u8; 16], nonce: u8) -> Vec<u8> {
     client::seal_position(
-        &mut NetworkEntropy::from_ready_source(Fixed),
+        &mut NetworkEntropy::from_ready_source(Fixed(nonce)),
         &[2; 32],
         &Position {
             book,
@@ -189,7 +190,7 @@ pub fn provision<T>(
     origin: &str,
     run: impl FnOnce(&mut Hub<SqliteStorage, SystemEntropy>) -> T,
 ) -> T {
-    let storage = SqliteStorage::open(database).unwrap();
+    let storage = SqliteStorage::open(database, origin).unwrap();
     run(&mut Hub::new(origin, storage, SystemEntropy).unwrap())
 }
 
@@ -203,6 +204,8 @@ pub struct Https {
     connector: TlsConnector,
     pub pauses: Vec<u64>,
     pub sent: Vec<Vec<u8>>,
+    /// Holds each proof-bound request until every racer is ready.
+    pub gate: Option<Arc<Barrier>>,
 }
 
 impl Https {
@@ -227,18 +230,24 @@ impl Https {
             connector: TlsConnector::from(Arc::new(config)),
             pauses: Vec::new(),
             sent: Vec::new(),
+            gate: None,
         }
     }
 
+    /// POST with one Content-Type header per entry.
     pub fn send(
         &mut self,
         suffix: &str,
-        content_type: &str,
+        content_types: &[&str],
         body: Vec<u8>,
     ) -> io::Result<(StatusCode, Vec<u8>)> {
-        let request = Request::post(format!("/v1/{suffix}"))
-            .header(header::HOST, self.host.to_str().as_ref())
-            .header(header::CONTENT_TYPE, content_type)
+        let request = content_types
+            .iter()
+            .fold(
+                Request::post(format!("/v1/{suffix}"))
+                    .header(header::HOST, self.host.to_str().as_ref()),
+                |request, value| request.header(header::CONTENT_TYPE, *value),
+            )
             .body(Full::new(Bytes::from(body)))
             .map_err(io::Error::other)?;
         self.runtime.block_on(async {
@@ -267,8 +276,11 @@ impl Transport for Https {
     fn post(&mut self, operation: Operation, body: &[u8]) -> Result<Vec<u8>, Failure> {
         if operation != Operation::Challenge {
             self.sent.push(body.to_vec());
+            if let Some(gate) = &self.gate {
+                gate.wait();
+            }
         }
-        match self.send(operation.suffix(), "application/cbor", body.to_vec()) {
+        match self.send(operation.suffix(), &["application/cbor"], body.to_vec()) {
             Ok((StatusCode::OK, reply)) => Ok(reply),
             Ok((StatusCode::FORBIDDEN, _)) => Err(Failure::Refused),
             Ok((status, _)) if status.is_server_error() => Err(Failure::Retryable),
@@ -281,4 +293,20 @@ impl Transport for Https {
     fn pause(&mut self, seconds: u64) {
         self.pauses.push(seconds);
     }
+}
+
+/// Takes a real challenge but keeps the signed request unsent, so a test can
+/// send the same proof more than once.
+pub struct Unsent<'a>(pub &'a mut Https, pub Option<Vec<u8>>);
+
+impl Transport for Unsent<'_> {
+    fn post(&mut self, operation: Operation, body: &[u8]) -> Result<Vec<u8>, Failure> {
+        if operation == Operation::Challenge {
+            return self.0.post(operation, body);
+        }
+        self.1 = Some(body.to_vec());
+        Err(Failure::Refused)
+    }
+
+    fn pause(&mut self, _: u64) {}
 }

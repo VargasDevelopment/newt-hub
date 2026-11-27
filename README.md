@@ -90,4 +90,8 @@ to listen on another interface. The origin names the endpoint that devices
 dial and that proofs bind to, so it need not match the bind address.
 Clients trust `.dev-hub/tls/ca.pem` for that host.
 
+The first start initializes an empty database file and binds it to the
+origin. Later starts refuse a database for another origin and any file that
+is not a Hub database, without changing it.
+
 The server tests run `tools/dev-tls.sh` and so need the `openssl` CLI.

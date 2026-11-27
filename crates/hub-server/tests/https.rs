@@ -4,8 +4,10 @@
 mod support;
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     path::Path,
+    sync::{Arc, Barrier},
+    thread,
 };
 
 use hyper::StatusCode;
@@ -16,8 +18,10 @@ use newt_hub_protocol::{
         client::{self, Client, Outcome},
     },
 };
-use newt_hub_server::{Config, Instance};
-use support::{Https, Key, Scratch, ca_trust, certificates, fixture, provision, seal, state};
+use newt_hub_server::{Config, Instance, StartError};
+use support::{
+    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, provision, seal, state,
+};
 
 const A: Id = [1; 16];
 const B: Id = [2; 16];
@@ -36,23 +40,27 @@ struct Provisioned {
 
 /// Install the genesis collection with A's grant and a second collection
 /// with its own device grant, then start the instance on loopback.
-fn start(dir: &Path, (origin, host): (&str, &str)) -> Provisioned {
-    let database = dir.join(format!("{host}.sqlite"));
-    let (collection, other, a, o) = provision(&database, origin, |hub| {
+fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
+    Config {
+        origin: origin.into(),
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        certificate: dir.join(format!("{host}.pem")),
+        private_key: dir.join(format!("{host}.key")),
+        database: dir.join(format!("{host}.sqlite")),
+    }
+}
+
+fn start(dir: &Path, hub: (&str, &str)) -> Provisioned {
+    let config = config(dir, hub);
+    let database = config.database.clone();
+    let (collection, other, a, o) = provision(&database, hub.0, |hub| {
         let collection = hub.install_collection(&fixture("genesis")).unwrap();
         let other = hub.install_collection(&fixture("other-genesis")).unwrap();
         let a = hub.issue_grant(collection, A).unwrap();
         let o = hub.issue_grant(other, [70; 16]).unwrap();
         (collection, other, a, o)
     });
-    let instance = Instance::start(&Config {
-        origin: origin.into(),
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        certificate: dir.join(format!("{host}.pem")),
-        private_key: dir.join(format!("{host}.key")),
-        database: database.clone(),
-    })
-    .unwrap();
+    let instance = Instance::start(&config).unwrap();
     Provisioned {
         instance,
         database,
@@ -95,7 +103,7 @@ fn one_client_reaches_two_independent_https_hubs() {
             hub.issue_grant(served.collection, B).unwrap()
         });
         let b = client(b_grant, served.collection, 4);
-        let sealed = seal(added, [5; 16]);
+        let sealed = seal(added, [5; 16], 0x5a);
         assert_eq!(
             a.mutate(
                 &mut net,
@@ -177,30 +185,55 @@ fn https_trust_and_refusals_fail_closed() {
     let replay = net.sent.last().unwrap().clone();
     let refused = (StatusCode::FORBIDDEN, Vec::new());
     let cbor = "application/cbor";
-    assert_eq!(net.send("record/read", cbor, replay).unwrap(), refused);
+    assert_eq!(net.send("record/read", &[cbor], replay).unwrap(), refused);
     let unknown = [0x81, 0x50].into_iter().chain([0xee; 16]).collect();
-    assert_eq!(net.send("challenge", cbor, unknown).unwrap(), refused);
+    assert_eq!(net.send("challenge", &[cbor], unknown).unwrap(), refused);
 
-    for (suffix, content_type, body, status) in [
+    // 400 means the request reached the core.
+    for (suffix, content_types, body, status) in [
         (
             "record/read",
-            cbor,
+            &[cbor][..],
             vec![0; MAX_BODY + 1],
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
         (
             "record/read",
-            "application/json",
+            &["application/json"],
             vec![0x80],
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
         ),
-        ("setup", cbor, vec![0x80], StatusCode::NOT_FOUND),
-        ("record/read", cbor, vec![0x80], StatusCode::BAD_REQUEST),
+        (
+            "record/read",
+            &[cbor, "application/json"],
+            vec![0x80],
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            "record/read",
+            &[],
+            vec![0x80],
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        ("setup", &[cbor], vec![0x80], StatusCode::NOT_FOUND),
+        ("record/read", &[cbor], vec![0x80], StatusCode::BAD_REQUEST),
+        (
+            "record/read",
+            &["Application/CBOR; q=1"],
+            vec![0x80],
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "record/read",
+            &[cbor, cbor],
+            vec![0x80],
+            StatusCode::BAD_REQUEST,
+        ),
     ] {
         assert_eq!(
-            net.send(suffix, content_type, body).unwrap().0,
+            net.send(suffix, content_types, body).unwrap().0,
             status,
-            "{suffix} {content_type}"
+            "{suffix} {content_types:?}"
         );
     }
 
@@ -210,4 +243,136 @@ fn https_trust_and_refusals_fail_closed() {
         Err(client::Error::Pending)
     );
     assert_eq!(net.pauses, [1, 2, 4]);
+}
+
+// Two connections send the same signed request at once: the challenge is
+// consumed by exactly one. Two grants race first writes of one book from
+// their own connections: exactly one commits and the other conflicts.
+#[test]
+fn racing_requests_commit_exactly_once() {
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HUB_A.1]);
+    let (origin, host) = HUB_A;
+    let served = start(&dir.0, HUB_A);
+    let trust = ca_trust(host);
+    let a = Client::new(origin, &trust, served.a, served.collection, Key::new(2)).unwrap();
+    let https = || Https::new(served.instance.address(), host, &dir.0.join("ca.pem"));
+
+    let mut first = https();
+    let mut unsent = Unsent(&mut first, None);
+    let read = client::record_read(&[5; 16]);
+    assert_eq!(
+        a.call(&mut unsent, Operation::RecordRead, &read),
+        Err(client::Error::Refused)
+    );
+    let body = unsent.1.unwrap();
+    let gate = Barrier::new(2);
+    let mut statuses: Vec<_> = thread::scope(|scope| {
+        let racers: Vec<_> = (0..2)
+            .map(|_| {
+                let (body, gate) = (body.clone(), &gate);
+                scope.spawn(move || {
+                    let mut net = https();
+                    gate.wait();
+                    net.send("record/read", &["application/cbor"], body)
+                        .unwrap()
+                        .0
+                })
+            })
+            .collect();
+        racers
+            .into_iter()
+            .map(|racer| racer.join().unwrap())
+            .collect()
+    });
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::FORBIDDEN]);
+
+    // A grant holds one live challenge, so each writer has its own grant.
+    let second = provision(&served.database, origin, |hub| {
+        hub.issue_grant(served.collection, A).unwrap()
+    });
+    let writers = [
+        &a,
+        &Client::new(origin, &trust, second, served.collection, Key::new(2)).unwrap(),
+    ];
+    let writer = state(&fixture("genesis"), &[]);
+    let sealed = [seal(writer, [6; 16], 1), seal(writer, [6; 16], 2)];
+    let gate = Arc::new(Barrier::new(2));
+    let outcomes: Vec<_> = thread::scope(|scope| {
+        let racers: Vec<_> = writers
+            .into_iter()
+            .zip(&sealed)
+            .map(|(a, sealed)| {
+                let gate = gate.clone();
+                scope.spawn(move || {
+                    let mut net = https();
+                    net.gate = Some(gate);
+                    let request = client::record_cas(None, sealed).unwrap();
+                    a.mutate(&mut net, Operation::RecordCas, &request)
+                })
+            })
+            .collect();
+        racers
+            .into_iter()
+            .map(|racer| racer.join().unwrap())
+            .collect()
+    });
+    let winner = match outcomes[..] {
+        [Ok(Outcome::Committed(digest)), Ok(Outcome::Conflict)]
+        | [Ok(Outcome::Conflict), Ok(Outcome::Committed(digest))] => digest,
+        _ => panic!("{outcomes:?}"),
+    };
+    let mut net = https();
+    let stored = a
+        .call(
+            &mut net,
+            Operation::RecordRead,
+            &client::record_read(&[6; 16]),
+        )
+        .unwrap();
+    assert_eq!(sha256(&stored), winner);
+}
+
+// A bad origin, certificate or address fails before the database is
+// created, so a failed start never leaves or changes a file.
+#[test]
+fn failed_starts_leave_no_database() {
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HUB_B.1]);
+    let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let good = config(&dir.0, HUB_B);
+    let cases = [
+        Config {
+            origin: "https://Hub-B.example.com".into(),
+            ..good.clone()
+        },
+        Config {
+            certificate: dir.0.join("missing.pem"),
+            ..good.clone()
+        },
+        Config {
+            bind: busy.local_addr().unwrap(),
+            ..good.clone()
+        },
+    ];
+    for config in cases {
+        let error = Instance::start(&config).err().unwrap();
+        assert!(
+            matches!(
+                (
+                    &error,
+                    config.origin == good.origin,
+                    config.bind == good.bind
+                ),
+                (StartError::Origin, false, true)
+                    | (StartError::Tls(_), true, true)
+                    | (StartError::Io(_), true, false)
+            ),
+            "{error}"
+        );
+        assert!(!good.database.exists(), "{error}");
+    }
+    assert!(Instance::start(&good).is_ok());
+    assert!(good.database.exists());
 }

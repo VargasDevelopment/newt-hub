@@ -95,6 +95,11 @@ impl Operation {
     }
 }
 
+/// Whether a Hub can serve `origin`: a canonical `https://host[:port]`.
+pub fn valid_origin(origin: &str) -> bool {
+    origin.len() <= MAX_ORIGIN && origin_host(origin).is_some()
+}
+
 pub struct Hub<S, E> {
     origin: String,
     storage: S,
@@ -103,7 +108,7 @@ pub struct Hub<S, E> {
 
 impl<S: Storage, E: Entropy> Hub<S, E> {
     pub fn new(origin: &str, storage: S, entropy: E) -> Result<Self> {
-        if origin.len() > MAX_ORIGIN || origin_host(origin).is_none() {
+        if !valid_origin(origin) {
             return Err(Error::Invalid);
         }
         Ok(Self {

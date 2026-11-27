@@ -3,9 +3,11 @@
 mod support;
 
 use std::{
-    env,
+    env, fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::process::ExitStatusExt,
     path::Path,
-    process::{self, Command, Stdio},
+    process::{Command, Stdio},
 };
 
 use newt_hub_protocol::hub::{
@@ -15,11 +17,13 @@ use newt_hub_protocol::hub::{
         Storage, Transaction,
     },
 };
-use newt_hub_server::sqlite::SqliteStorage;
+use newt_hub_server::sqlite::{OpenError, SqliteStorage};
 use support::Scratch;
 
 const CHILD_DATABASE: &str = "NEWT_HUB_CRASH_DATABASE";
 const CHILD_STOP: &str = "NEWT_HUB_CRASH_STOP";
+const ORIGIN: &str = "https://hub.example.com";
+const SIGKILL: i32 = 9;
 const COLLECTION: Hash = [3; 32];
 const BOOK: [u8; 16] = [5; 16];
 const KEY: ReceiptKey = ReceiptKey {
@@ -77,7 +81,7 @@ fn write(tx: &mut impl Transaction, (collection, record, receipt): State) -> hub
 }
 
 fn read(path: &Path) -> State {
-    SqliteStorage::open(path)
+    SqliteStorage::open(path, ORIGIN)
         .unwrap()
         .transaction(|tx| {
             Ok((
@@ -89,42 +93,75 @@ fn read(path: &Path) -> State {
         .unwrap()
 }
 
-/// Runs only as the child of the crash test: write the new state, then die
-/// before or after the commit without unwinding.
+/// Tell the parent how far the child got. The harness may print a test
+/// name before it on the same line.
+fn reached(step: &str) {
+    let mut out = io::stdout();
+    writeln!(out, "{step}").unwrap();
+    out.flush().unwrap();
+}
+
+/// Block until the parent kills the child.
+fn wait_for_kill() -> ! {
+    let _ = io::stdin().read(&mut [0]);
+    unreachable!("the parent kills the child first");
+}
+
+/// Runs only as the child of the crash test: write the new state, report
+/// it, and wait inside the transaction or after the commit.
 #[test]
 #[ignore = "child process of a_killed_transaction_leaves_the_old_or_the_new_state"]
 fn crash_child() {
     let path = env::var_os(CHILD_DATABASE).unwrap();
     let before_commit = env::var(CHILD_STOP).unwrap() == "before-commit";
-    let mut storage = SqliteStorage::open(Path::new(&path)).unwrap();
-    let _ = storage.transaction(|tx| {
-        write(tx, new())?;
-        if before_commit {
-            process::abort();
-        }
-        Ok(())
-    });
-    process::abort();
+    let mut storage = SqliteStorage::open(Path::new(&path), ORIGIN).unwrap();
+    storage
+        .transaction(|tx| {
+            write(tx, new())?;
+            reached("written");
+            if before_commit {
+                wait_for_kill();
+            }
+            Ok(())
+        })
+        .unwrap();
+    reached("committed");
+    wait_for_kill();
 }
 
 #[test]
 fn a_killed_transaction_leaves_the_old_or_the_new_state() {
     let dir = Scratch::new();
     let path = dir.0.join("hub.sqlite");
-    SqliteStorage::open(&path)
+    let wal = dir.0.join("hub.sqlite-wal");
+    SqliteStorage::open(&path, ORIGIN)
         .unwrap()
         .transaction(|tx| write(tx, old()))
         .unwrap();
-    for (stop, expected) in [("before-commit", old()), ("after-commit", new())] {
-        let status = Command::new(env::current_exe().unwrap())
-            .args(["crash_child", "--exact", "--ignored", "--test-threads=1"])
+    for (stop, last, expected) in [
+        ("before-commit", "written", old()),
+        ("after-commit", "committed", new()),
+    ] {
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args(["crash_child", "--exact", "--ignored", "--nocapture"])
             .env(CHILD_DATABASE, &path)
             .env(CHILD_STOP, stop)
-            .stdout(Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
             .unwrap();
-        assert!(!status.success(), "the child dies {stop}");
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let reached = output
+            .lines()
+            .map(Result::unwrap)
+            .find(|line| line.ends_with(last));
+        assert!(reached.is_some(), "the child reached {last}");
+        // Uncommitted pages spilled past the page cache into the WAL.
+        assert!(fs::metadata(&wal).unwrap().len() > 1 << 20, "{stop}");
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(SIGKILL), "{stop}");
+
         assert!(read(&path) == expected, "{stop}");
         let check = rusqlite::Connection::open(&path).unwrap();
         let integrity: String = check
@@ -136,6 +173,57 @@ fn a_killed_transaction_leaves_the_old_or_the_new_state() {
             .unwrap();
         assert_eq!(mode, "wal");
     }
+}
+
+// Opening refuses a non-SQLite file, another application's database and a
+// Hub database for another origin, and leaves each file as it was.
+#[test]
+fn open_refuses_foreign_or_rebound_databases_unchanged() {
+    let dir = Scratch::new();
+    let file = |name: &str| dir.0.join(name);
+    fs::write(file("text"), b"not a database").unwrap();
+    let setup = |name, sql: &str| {
+        rusqlite::Connection::open(file(name))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    setup(
+        "tables",
+        "CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('kept');",
+    );
+    setup(
+        "tagged",
+        "PRAGMA application_id = 7; PRAGMA user_version = 1;",
+    );
+    setup(
+        "future",
+        "PRAGMA application_id = 1313363266; PRAGMA user_version = 2; CREATE TABLE hub (origin TEXT);",
+    );
+    for name in ["text", "tables", "tagged", "future"] {
+        let before = fs::read(file(name)).unwrap();
+        let refused = SqliteStorage::open(&file(name), ORIGIN).err().unwrap();
+        assert!(
+            matches!(
+                (name, &refused),
+                ("text", OpenError::Sqlite(_)) | (_, OpenError::Foreign)
+            ),
+            "{name}: {refused}"
+        );
+        assert_eq!(fs::read(file(name)).unwrap(), before, "{name}");
+        assert!(!file(&format!("{name}-wal")).exists(), "{name}");
+    }
+
+    let hub = file("hub.sqlite");
+    drop(SqliteStorage::open(&hub, ORIGIN).unwrap());
+    let other = SqliteStorage::open(&hub, "https://hub.example.com:8443")
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&other, OpenError::Origin(bound) if bound == ORIGIN),
+        "{other}"
+    );
+    assert!(SqliteStorage::open(&hub, ORIGIN).is_ok());
 }
 
 /// One script of writes and reads, logged so two stores can be compared.
@@ -272,7 +360,7 @@ fn sha(index: u16) -> Hash {
 #[test]
 fn sqlite_and_memory_stores_agree() {
     let dir = Scratch::new();
-    let mut sqlite = SqliteStorage::open(&dir.0.join("hub.sqlite")).unwrap();
+    let mut sqlite = SqliteStorage::open(&dir.0.join("hub.sqlite"), ORIGIN).unwrap();
     let expected = script(&mut MemoryStorage::default());
     // Only the reused grant ID fails, and the receipt bound held.
     let failed: Vec<_> = expected
