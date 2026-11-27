@@ -38,10 +38,7 @@ fn main_chain() -> Vec<Vec<u8>> {
 }
 
 /// Verify the given successors in order from genesis.
-fn verify<'a>(
-    genesis: &'a [u8],
-    chain: impl IntoIterator<Item = &'a Vec<u8>>,
-) -> VerifiedRoster<'a> {
+fn verify<'a>(genesis: &'a [u8], chain: impl IntoIterator<Item = &'a Vec<u8>>) -> VerifiedRoster {
     let anchor = VerifiedRoster::genesis(P256::HOST, &sha256(genesis), genesis).unwrap();
     chain
         .into_iter()
@@ -49,7 +46,7 @@ fn verify<'a>(
 }
 
 /// The verified main-chain state at `label`.
-fn state<'a>(chain: &'a [Vec<u8>], label: &str) -> VerifiedRoster<'a> {
+fn state(chain: &[Vec<u8>], label: &str) -> VerifiedRoster {
     let end = MAIN.iter().position(|name| *name == label).unwrap();
     verify(&chain[0], &chain[1..=end])
 }
@@ -77,6 +74,7 @@ fn anchored_first_add_authenticates_the_wrap_and_rejects_another_child() {
         ("wrong-signer", Error::Signature),
         ("missing-add-wrap", Error::Commitment),
         ("unexpected-genesis-wrap", Error::Commitment),
+        ("orphan-commitment", Error::Commitment),
         ("add-with-manifest", Error::Manifest),
     ] {
         assert_eq!(
@@ -261,6 +259,92 @@ fn injected_p256_port_decides_signatures_but_cannot_admit_high_s() {
     );
 }
 
+const ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+
+/// Add a small signed delta to a 32-byte big-endian scalar.
+fn offset(base: [u8; 32], delta: i16) -> [u8; 32] {
+    let mut out = base;
+    let mut carry = delta;
+    for byte in out.iter_mut().rev() {
+        let sum = i16::from(*byte) + carry;
+        *byte = u8::try_from(sum.rem_euclid(256)).unwrap();
+        carry = sum.div_euclid(256);
+    }
+    out
+}
+
+/// floor(scalar / 2) for a 32-byte big-endian scalar.
+fn halve(scalar: [u8; 32]) -> [u8; 32] {
+    let mut out = [0; 32];
+    let mut carry = 0;
+    for (out, byte) in out.iter_mut().zip(scalar) {
+        *out = carry << 7 | byte >> 1;
+        carry = byte & 1;
+    }
+    out
+}
+
+// The port accepts anything, so only the shared scalar checks decide. The
+// signature is outside the signed body, so the head stays the same.
+#[test]
+fn scalars_outside_the_profile_never_reach_the_port() {
+    let genesis = fixture("genesis");
+    let anchor = VerifiedRoster::genesis(
+        P256 {
+            point: p256_point,
+            prehash: accept_any,
+        },
+        &sha256(&genesis),
+        &genesis,
+    )
+    .unwrap();
+    let mut successor = fixture("first-add");
+    let signature = successor.len() - 64;
+    let zero = [0; 32];
+    let half = halve(ORDER);
+    for (r, s, accepted) in [
+        (offset(zero, 1), offset(zero, 1), true),
+        (offset(ORDER, -1), half, true),
+        (zero, offset(zero, 1), false),
+        (ORDER, offset(zero, 1), false),
+        (offset(zero, 1), zero, false),
+        (offset(zero, 1), offset(half, 1), false),
+    ] {
+        successor[signature..signature + 32].copy_from_slice(&r);
+        successor[signature + 32..].copy_from_slice(&s);
+        assert_eq!(
+            anchor.advance(&successor).err(),
+            (!accepted).then_some(Error::Signature),
+            "r={r:02x?} s={s:02x?}"
+        );
+    }
+}
+
+// Each successor is copied into one buffer, which is overwritten after every
+// step. The owned state must keep verifying, so it cannot depend on old input.
+#[test]
+fn two_maximal_rotations_verify_through_one_reused_buffer() {
+    let genesis = fixture("genesis");
+    let chain: Vec<_> = include_str!("fixtures/roster-maximal.txt")
+        .lines()
+        .map(hex)
+        .collect();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut state = VerifiedRoster::genesis(P256::HOST, &sha256(&genesis), &genesis).unwrap();
+    for bytes in &chain {
+        buffer[..bytes.len()].copy_from_slice(bytes);
+        state = state.advance(&buffer[..bytes.len()]).unwrap();
+        buffer.fill(0xa5);
+    }
+    let maximal = &chain[chain.len() - 2..];
+    assert_eq!([maximal[0].len(), maximal[1].len()], [20_922; 2]);
+    assert_eq!(state.checkpoint().version, 34);
+    assert_eq!(state.checkpoint().epoch, 26);
+}
+
 // Each head commits to its mutated wrap, so only the named header field differs
 // from the issuing state. The first test accepts the unmutated pair.
 #[test]
@@ -298,6 +382,20 @@ fn a_wrap_from_a_same_version_state_in_another_epoch_is_rejected() {
     let wrap = fixture("epoch-y-wrap");
     assert!(y.verify_wrap(&y, &[8; 16], &wrap).is_ok());
     assert_eq!(x.verify_wrap(&y, &[8; 16], &wrap), Err(Error::Wrap));
+}
+
+// A same-epoch sibling joins the member with another wrap key but commits the
+// same row. The wrap must be sealed to the member the verifying state holds.
+#[test]
+fn a_wrap_for_a_sibling_member_with_other_keys_is_rejected() {
+    let genesis = fixture("genesis");
+    let y = ["first-add", "epoch-y-add", "epoch-y-join"].map(fixture);
+    let other = ["first-add", "epoch-y-add", "sibling-y-join"].map(fixture);
+    let (y, other) = (verify(&genesis, &y), verify(&genesis, &other));
+    assert_eq!(y.checkpoint().epoch, other.checkpoint().epoch);
+    let wrap = fixture("epoch-y-wrap");
+    assert!(y.verify_wrap(&y, &[8; 16], &wrap).is_ok());
+    assert_eq!(other.verify_wrap(&y, &[8; 16], &wrap), Err(Error::Wrap));
 }
 
 use newt_hub_protocol::roster::durable::{DurableRoster, Observation, StoreError};

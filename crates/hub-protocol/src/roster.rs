@@ -56,35 +56,102 @@ impl P256 {
     };
 }
 
-// Half the P-256 group order, rounded down. Checking low-s here keeps the
-// profile intact when a platform verifier accepts either s.
+// The P-256 group order n and floor(n / 2). Checking 1 <= r < n and
+// 1 <= s <= n / 2 here keeps every platform port inside the signature profile.
+const ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
 const HALF_ORDER: [u8; 32] = [
     0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
 ];
 
-/// Public roster state verified from an authenticated genesis. The caller owns
-/// durable checkpoints and must persist a verified successor before key use.
-pub struct VerifiedRoster<'a> {
+fn in_profile(signature: &[u8; 64]) -> bool {
+    let (r, s) = signature.split_at(32);
+    let zero = [0; 32];
+    r != zero && r < &ORDER[..] && s != zero && s <= &HALF_ORDER[..]
+}
+
+/// A roster recipient. Recovery has role 3.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Member {
+    id: Id,
+    role: u8,
+    signing: [u8; 65],
+    service: [u8; 65],
+    wrap: [u8; 32],
+}
+
+impl Member {
+    const EMPTY: Self = Self {
+        id: [0; 16],
+        role: 0,
+        signing: [0; 65],
+        service: [0; 65],
+        wrap: [0; 32],
+    };
+
+    fn decode(view: View<'_>) -> Result<Self> {
+        let role = match view.form() {
+            Form::Recovery => 3,
+            _ => u8::try_from(view.named(Name::Role)?.uint()?)
+                .map_err(|_| Error::Wire(crate::Error::Schema))?,
+        };
+        Ok(Self {
+            id: fixed(&view.named(Name::Id)?)?,
+            role,
+            signing: fixed(&view.named(Name::Signing)?)?,
+            service: fixed(&view.named(Name::Service)?)?,
+            wrap: fixed(&view.named(Name::WrapKey)?)?,
+        })
+    }
+
+    fn keys(&self) -> [&[u8]; 3] {
+        [&self.signing, &self.service, &self.wrap]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Commitment {
+    id: Id,
+    version: u64,
+    digest: Hash,
+}
+
+impl Commitment {
+    const EMPTY: Self = Self {
+        id: [0; 16],
+        version: 0,
+        digest: [0; 32],
+    };
+}
+
+/// Public roster state verified from an authenticated genesis. It owns a
+/// fixed-capacity copy of the verified roster, so the caller can reuse one
+/// input buffer for each successor. The caller owns durable checkpoints and
+/// must persist a verified successor before key use.
+#[derive(Clone)]
+pub struct VerifiedRoster {
     p256: P256,
     checkpoint: Checkpoint,
     core_hash: Option<Hash>,
-    devices: Devices<'a>,
-    recovery: Option<View<'a>>,
-    commitments: Option<Value<'a>>,
+    devices: [Member; MAX_DEVICES],
+    device_count: usize,
+    recovery: Option<Member>,
+    commitments: [Commitment; MAX_DEVICES + 1],
+    commitment_count: usize,
 }
 
-type Devices<'a> = [Option<View<'a>>; MAX_DEVICES];
-
-impl<'a> VerifiedRoster<'a> {
-    pub fn genesis(p256: P256, expected_collection: &Hash, bytes: &'a [u8]) -> Result<Self> {
+impl VerifiedRoster {
+    pub fn genesis(p256: P256, expected_collection: &Hash, bytes: &[u8]) -> Result<Self> {
         let genesis = codec(p256).decode(Form::Genesis, bytes)?;
         let collection = sha256(genesis.encoded());
         if &collection != expected_collection {
             return Err(Error::Anchor);
         }
-        let mut devices = [None; MAX_DEVICES];
-        devices[0] = Some(genesis.named(Name::Initial)?.view(Form::Device));
+        let mut devices = [Member::EMPTY; MAX_DEVICES];
+        devices[0] = Member::decode(genesis.named(Name::Initial)?.view(Form::Device))?;
         Ok(Self {
             p256,
             checkpoint: Checkpoint {
@@ -95,8 +162,10 @@ impl<'a> VerifiedRoster<'a> {
             },
             core_hash: None,
             devices,
+            device_count: 1,
             recovery: None,
-            commitments: None,
+            commitments: [Commitment::EMPTY; MAX_DEVICES + 1],
+            commitment_count: 0,
         })
     }
 
@@ -104,7 +173,9 @@ impl<'a> VerifiedRoster<'a> {
         self.checkpoint
     }
 
-    pub fn advance<'b>(&self, bytes: &'b [u8]) -> Result<VerifiedRoster<'b>> {
+    /// Verify a signed successor of this state. The result does not borrow
+    /// `bytes`.
+    pub fn advance(&self, bytes: &[u8]) -> Result<Self> {
         let successor = codec(self.p256).decode(Form::SignedSuccessor, bytes)?;
         let body = successor.field(0)?.view(Form::SignedBody);
         let core = body.field(0)?.view(Form::Core);
@@ -124,22 +195,15 @@ impl<'a> VerifiedRoster<'a> {
         }
         let head = sha256(body.encoded());
         let signer = if kind == 7 {
-            self.recovery.ok_or(Error::Transition)?
+            self.recovery.as_ref().ok_or(Error::Transition)?
         } else {
-            authority(&self.devices)?
+            self.authority()?
         };
         let signature = fixed(&successor.field(1)?)?;
-        if signature[32..] > HALF_ORDER[..]
-            || !(self.p256.prehash)(&fixed(&signer.named(Name::Signing)?)?, &head, &signature)
-        {
+        if !in_profile(&signature) || !(self.p256.prehash)(&signer.signing, &head, &signature) {
             return Err(Error::Signature);
         }
-        let mut devices = [None; MAX_DEVICES];
-        for (slot, row) in devices.iter_mut().zip(core.named(Name::Devices)?.items()?) {
-            *slot = Some(row?.view(Form::Device));
-        }
-        let recovery = core.named(Name::Recovery)?;
-        let next = VerifiedRoster {
+        let mut next = Self {
             p256: self.p256,
             checkpoint: Checkpoint {
                 collection: parent.collection,
@@ -148,10 +212,35 @@ impl<'a> VerifiedRoster<'a> {
                 epoch,
             },
             core_hash: Some(sha256(core.encoded())),
-            devices,
-            recovery: (!recovery.is_null()).then(|| recovery.view(Form::Recovery)),
-            commitments: Some(body.named(Name::Commitments)?),
+            devices: [Member::EMPTY; MAX_DEVICES],
+            device_count: 0,
+            recovery: None,
+            commitments: [Commitment::EMPTY; MAX_DEVICES + 1],
+            commitment_count: 0,
         };
+        // The codec has already bounded both lists to these capacities.
+        for (slot, row) in next
+            .devices
+            .iter_mut()
+            .zip(core.named(Name::Devices)?.items()?)
+        {
+            *slot = Member::decode(row?.view(Form::Device))?;
+            next.device_count += 1;
+        }
+        let recovery = core.named(Name::Recovery)?;
+        if !recovery.is_null() {
+            next.recovery = Some(Member::decode(recovery.view(Form::Recovery))?);
+        }
+        let rows = body.named(Name::Commitments)?.items()?;
+        for (slot, row) in next.commitments.iter_mut().zip(rows) {
+            let row = row?.view(Form::Commitment);
+            *slot = Commitment {
+                id: fixed(&row.named(Name::Id)?)?,
+                version: row.field(1)?.uint()?,
+                digest: fixed(&row.field(2)?)?,
+            };
+            next.commitment_count += 1;
+        }
         self.check_transition(&next, kind)?;
         if rotates == body.field(2)?.is_null() {
             return Err(Error::Manifest);
@@ -160,21 +249,52 @@ impl<'a> VerifiedRoster<'a> {
         Ok(next)
     }
 
-    fn check_transition(&self, next: &VerifiedRoster<'_>, kind: u64) -> Result<()> {
-        let old_count = self.devices.iter().flatten().count();
-        let new_count = next.devices.iter().flatten().count();
-        let old_authority = authority(&self.devices)?;
-        let new_authority = authority(&next.devices)?;
-        let same_authority = id(old_authority)? == id(new_authority)?;
-        let same_recovery = self.recovery.map(View::encoded) == next.recovery.map(View::encoded);
+    fn devices(&self) -> &[Member] {
+        &self.devices[..self.device_count]
+    }
+
+    fn recipients(&self) -> impl Iterator<Item = &Member> {
+        self.devices().iter().chain(&self.recovery)
+    }
+
+    fn recipient(&self, wanted: &Id) -> Option<&Member> {
+        self.recipients().find(|member| &member.id == wanted)
+    }
+
+    fn commitment(&self, recipient: &Id) -> Option<&Commitment> {
+        self.commitments[..self.commitment_count]
+            .iter()
+            .find(|row| &row.id == recipient)
+    }
+
+    fn authority(&self) -> Result<&Member> {
+        self.devices()
+            .iter()
+            .find(|member| member.role == 1)
+            .ok_or(Error::Transition)
+    }
+
+    fn is_fresh(&self, member: &Member) -> bool {
+        !self.recipients().any(|old| {
+            old.id == member.id || old.keys().iter().any(|key| member.keys().contains(key))
+        })
+    }
+
+    fn check_transition(&self, next: &Self, kind: u64) -> Result<()> {
+        let old_count = self.device_count;
+        let new_count = next.device_count;
+        let old_authority = self.authority()?;
+        let new_authority = next.authority()?;
+        let same_authority = old_authority.id == new_authority.id;
+        let same_recovery = self.recovery == next.recovery;
         let mut unchanged = 0;
         let mut same_keys = 0;
-        for &device in next.devices.iter().flatten() {
-            if let Some(old) = find_member(self.devices.iter().flatten().copied(), &id(device)?)?
-                && keys(old)? == keys(device)?
+        for device in next.devices() {
+            if let Some(old) = self.devices().iter().find(|old| old.id == device.id)
+                && old.keys() == device.keys()
             {
                 same_keys += 1;
-                unchanged += usize::from(old.encoded() == device.encoded());
+                unchanged += usize::from(old == device);
             }
         }
         let same_devices = unchanged == old_count && unchanged == new_count;
@@ -188,18 +308,14 @@ impl<'a> VerifiedRoster<'a> {
             5 => {
                 same_devices
                     && self.recovery.is_some()
-                    && next
-                        .recovery
-                        .map(|member| self.is_fresh(member))
-                        .transpose()?
-                        == Some(true)
+                    && next.recovery.is_some_and(|member| self.is_fresh(&member))
             }
             6 => same_devices && self.recovery.is_some() && next.recovery.is_none(),
             7 => {
                 same_recovery
                     && unchanged + 1 == new_count
-                    && next.recipient(&id(old_authority)?)?.is_none()
-                    && self.is_fresh(new_authority)?
+                    && next.recipient(&old_authority.id).is_none()
+                    && self.is_fresh(new_authority)
             }
             _ => false,
         };
@@ -209,55 +325,21 @@ impl<'a> VerifiedRoster<'a> {
         Ok(())
     }
 
-    fn recipients(&self) -> impl Iterator<Item = View<'a>> {
-        self.devices.iter().flatten().copied().chain(self.recovery)
-    }
-
-    fn recipient(&self, wanted: &Id) -> Result<Option<View<'a>>> {
-        find_member(self.recipients(), wanted)
-    }
-
-    fn is_fresh(&self, member: View<'_>) -> Result<bool> {
-        let new_id = id(member)?;
-        let new_keys = keys(member)?;
-        for old in self.recipients() {
-            if id(old)? == new_id || keys(old)?.iter().any(|key| new_keys.contains(key)) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn commitment(&self, recipient: &Id) -> Result<Option<View<'a>>> {
-        if let Some(rows) = self.commitments {
-            for row in rows.items()? {
-                let row = row?.view(Form::Commitment);
-                if &id(row)? == recipient {
-                    return Ok(Some(row));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    fn check_commitments(&self, next: &VerifiedRoster<'_>, rotates: bool) -> Result<()> {
+    fn check_commitments(&self, next: &Self, rotates: bool) -> Result<()> {
         let mut checked = 0;
         for member in next.recipients() {
-            let id = id(member)?;
-            let new = next.commitment(&id)?;
-            let previous = self.recipient(&id)?;
-            let fresh = rotates || previous.map(View::encoded) != Some(member.encoded());
+            let new = next.commitment(&member.id);
+            let fresh = rotates || self.recipient(&member.id) != Some(member);
             if fresh {
-                let row = new.ok_or(Error::Commitment)?;
-                if row.field(1)?.uint()? != next.checkpoint.version {
+                if new.ok_or(Error::Commitment)?.version != next.checkpoint.version {
                     return Err(Error::Commitment);
                 }
-            } else if new.map(View::encoded) != self.commitment(&id)?.map(View::encoded) {
+            } else if new != self.commitment(&member.id) {
                 return Err(Error::Commitment);
             }
             checked += usize::from(new.is_some());
         }
-        if next.commitments.ok_or(Error::Commitment)?.items()?.count() != checked {
+        if next.commitment_count != checked {
             return Err(Error::Commitment);
         }
         Ok(())
@@ -265,27 +347,19 @@ impl<'a> VerifiedRoster<'a> {
 
     /// Validate a wrap against this head and its separately verified issuing
     /// state. The caller supplies the issuing state from this head's ancestry.
-    pub fn verify_wrap(
-        &self,
-        issuing: &VerifiedRoster<'_>,
-        recipient: &Id,
-        bytes: &[u8],
-    ) -> Result<()> {
+    pub fn verify_wrap(&self, issuing: &Self, recipient: &Id, bytes: &[u8]) -> Result<()> {
         let wrap = codec(self.p256).decode(Form::Wrap, bytes)?;
-        let row = self.commitment(recipient)?.ok_or(Error::Commitment)?;
-        let expected: Hash = fixed(&row.field(2)?)?;
+        let row = self.commitment(recipient).ok_or(Error::Commitment)?;
         let context = issuing.checkpoint;
-        if row.field(1)?.uint()? != context.version
+        if row.version != context.version
             || context.epoch != self.checkpoint.epoch
             || context.collection != self.checkpoint.collection
-            || sha256(bytes) != expected
+            || sha256(bytes) != row.digest
         {
             return Err(Error::Wrap);
         }
-        let member = issuing.recipient(recipient)?.ok_or(Error::Wrap)?;
-        if self.recipient(recipient)?.map(View::encoded) != Some(member.encoded())
-            || issuing.commitment(recipient)?.map(View::encoded) != Some(row.encoded())
-        {
+        let member = issuing.recipient(recipient).ok_or(Error::Wrap)?;
+        if self.recipient(recipient) != Some(member) || issuing.commitment(recipient) != Some(row) {
             return Err(Error::Wrap);
         }
         let header = wrap.field(0)?.view(Form::WrapHeader);
@@ -294,8 +368,8 @@ impl<'a> VerifiedRoster<'a> {
             || header.field(2)?.uint()? != context.epoch
             || fixed(&header.field(3)?)? != context.collection
             || &fixed(&header.field(5)?)? != recipient
-            || header.field(6)?.uint()? != role(member)?
-            || header.field(7)?.bytes()? != member.named(Name::WrapKey)?.bytes()?
+            || header.field(6)?.uint()? != u64::from(member.role)
+            || header.field(7)?.bytes()? != member.wrap
         {
             return Err(Error::Wrap);
         }
@@ -312,45 +386,4 @@ fn fixed<const N: usize>(value: &Value<'_>) -> Result<[u8; N]> {
         .bytes()?
         .try_into()
         .map_err(|_| Error::Wire(crate::Error::Schema))
-}
-
-fn id(member: View<'_>) -> Result<Id> {
-    fixed(&member.named(Name::Id)?)
-}
-
-fn keys(member: View<'_>) -> Result<[&[u8]; 3]> {
-    Ok([
-        member.named(Name::Signing)?.bytes()?,
-        member.named(Name::Service)?.bytes()?,
-        member.named(Name::WrapKey)?.bytes()?,
-    ])
-}
-
-fn role(member: View<'_>) -> Result<u64> {
-    Ok(if member.form() == Form::Recovery {
-        3
-    } else {
-        member.named(Name::Role)?.uint()?
-    })
-}
-
-fn find_member<'a>(
-    members: impl Iterator<Item = View<'a>>,
-    wanted: &Id,
-) -> Result<Option<View<'a>>> {
-    for member in members {
-        if &id(member)? == wanted {
-            return Ok(Some(member));
-        }
-    }
-    Ok(None)
-}
-
-fn authority<'a>(devices: &Devices<'a>) -> Result<View<'a>> {
-    for &member in devices.iter().flatten() {
-        if role(member)? == 1 {
-            return Ok(member);
-        }
-    }
-    Err(Error::Transition)
 }

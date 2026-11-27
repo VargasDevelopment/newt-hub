@@ -108,7 +108,7 @@ impl DurableRoster {
         })
     }
 
-    pub fn verified(&self) -> Result<VerifiedRoster<'_>> {
+    pub fn verified(&self) -> Result<VerifiedRoster> {
         self.active()?;
         Ok(self.snapshot.head()?)
     }
@@ -202,17 +202,17 @@ impl DurableRoster {
 }
 
 impl Snapshot {
-    fn anchor(&self) -> super::Result<VerifiedRoster<'_>> {
+    fn anchor(&self) -> super::Result<VerifiedRoster> {
         VerifiedRoster::genesis(P256::HOST, &sha256(&self.genesis), &self.genesis)
     }
 
-    fn head(&self) -> super::Result<VerifiedRoster<'_>> {
+    fn head(&self) -> super::Result<VerifiedRoster> {
         self.chain
             .iter()
             .try_fold(self.anchor()?, |head, signed| head.advance(signed))
     }
 
-    fn find(&self, wanted: &Hash) -> super::Result<Option<VerifiedRoster<'_>>> {
+    fn find(&self, wanted: &Hash) -> super::Result<Option<VerifiedRoster>> {
         let mut head = self.anchor()?;
         for signed in &self.chain {
             if &head.checkpoint().head == wanted {
