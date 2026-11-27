@@ -529,6 +529,17 @@ impl Context<'_> {
                     let recipient = fixed(header.view(Form::WrapHeader).field(5)?)?;
                     tx.save_wrap(self.scope, next.head, recipient, wrap.into())?;
                 }
+                // Keep each recipient's current wrap, a carried one under the
+                // head that issued it, and release the wraps this head replaces.
+                for (recipient, version) in head.superseded(&state) {
+                    let issuing = usize::try_from(version)
+                        .ok()
+                        .and_then(|index| self.chain.get(index))
+                        .ok_or(Error::Storage)?
+                        .checkpoint()
+                        .head;
+                    tx.delete_wrap(&self.scope, &issuing, &recipient)?;
+                }
                 let mut collection = self.collection.clone();
                 collection.successors.push(signed.into());
                 tx.save_collection(self.scope, collection)?;

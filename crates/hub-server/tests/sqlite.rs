@@ -350,6 +350,20 @@ fn script<S: Storage>(store: &mut S) -> Vec<String> {
         ))
     }));
 
+    let (h1, h2, r) = ([5; 32], [6; 32], [1; 16]);
+    step(store.transaction(|tx| {
+        tx.save_wrap(c1, h1, r, vec![1; 8])?;
+        tx.save_wrap(c1, h2, r, vec![2; 8])?;
+        tx.save_wrap(c2, h1, r, vec![3; 8])?;
+        tx.delete_wrap(&c1, &h1, &r)?;
+        Ok(format!(
+            "{:?} {:?} {:?}",
+            tx.wrap(&c1, &h1, &r)?,
+            tx.wrap(&c1, &h2, &r)?,
+            tx.wrap(&c2, &h1, &r)?
+        ))
+    }));
+
     // 300 receipts with tied expiries in c1 and a few in c2, then a later
     // save that expires the oldest: eviction order and scope must agree.
     let key = |index: u16| ReceiptKey {
@@ -408,6 +422,6 @@ fn sqlite_and_memory_stores_agree() {
         .filter(|line| line.starts_with("Err"))
         .collect();
     assert_eq!(failed, ["Err(Entropy)"]);
-    assert!(expected[6].starts_with("Ok(\"266 "), "{}", expected[6]);
+    assert!(expected[7].starts_with("Ok(\"266 "), "{}", expected[7]);
     assert_eq!(script(&mut sqlite), expected);
 }

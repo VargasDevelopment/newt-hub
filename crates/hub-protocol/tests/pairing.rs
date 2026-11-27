@@ -17,6 +17,7 @@ use newt_hub_protocol::{
         durable::{DurableRoster, Observation, Package},
         signed_successor,
     },
+    wire::Form,
 };
 use support::hub::*;
 
@@ -592,6 +593,96 @@ fn an_unopenable_wrap_leaves_the_joiner_inactive() {
         Some(Error::Crypto)
     );
     assert!(!persisted(&dir_b.0));
+}
+
+// TEST-S5-01. The joiner saves the whole verified chain in one write. After a
+// cut before that write lands, after a cut that left only genesis, or after
+// a lost result, a retry finishes. A saved history that differs is refused.
+#[test]
+fn a_cut_during_activation_resumes_to_the_approved_enrollment() {
+    let (cast, mut roster) = Cast::new();
+    let (mut a, hello, mut b) = cast.readers(&roster, 1);
+    let run = exchange(&mut a, &mut b, hello, 11, false, |_, message| message).unwrap();
+    approve(
+        &mut roster,
+        &cast.endpoint(),
+        &run.sent[10],
+        &mut fresh(9),
+        &ID_KEY,
+        &CONTENT_KEY,
+        &cast.keys[0],
+    )
+    .unwrap();
+    let mut net = Net::new(ORIGIN);
+    let collection = net.hub.install_collection(&cast.genesis).unwrap();
+    let client_a = net.device(collection, A, 2);
+    let head = publish(&mut net, &client_a, &mut roster);
+    let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
+    let activate = |dir: &Scratch| {
+        b.activate(&dir.0, &reply, &wrap)
+            .map(|active| active.roster.verified().unwrap().checkpoint())
+    };
+
+    // The write never lands: nothing is saved, and the retry finishes.
+    let dir = Scratch::new();
+    std::fs::create_dir(dir.0.join("roster.next")).unwrap();
+    assert_eq!(activate(&dir), Err(Error::Store));
+    assert!(!persisted(&dir.0));
+    std::fs::remove_dir(dir.0.join("roster.next")).unwrap();
+    assert_eq!(activate(&dir), Ok(head));
+    // The result was lost after the write.
+    assert_eq!(activate(&dir), Ok(head));
+
+    // Only genesis was saved.
+    let dir = Scratch::new();
+    drop(DurableRoster::initialize(&dir.0, &collection, &cast.genesis).unwrap());
+    assert_eq!(activate(&dir), Ok(head));
+
+    // Another history is saved here.
+    let dir = Scratch::new();
+    let mut other = DurableRoster::initialize(&dir.0, &collection, &cast.genesis).unwrap();
+    let alternative = fixture("first-alternative");
+    assert_eq!(other.observe(&alternative).unwrap(), Observation::Adopted);
+    let saved = other.verified().unwrap().checkpoint();
+    drop(other);
+    assert_eq!(activate(&dir), Err(Error::Mismatch));
+    let reopened = DurableRoster::open(&dir.0, &collection).unwrap();
+    assert_eq!(reopened.verified().unwrap().checkpoint(), saved);
+}
+
+// TEST-S5-01. A start whose roster_version leaves no room for an add, up to
+// a full-width counter, is refused when B first sees it.
+#[test]
+fn a_start_at_the_chain_bound_is_refused() {
+    let (cast, roster) = Cast::new();
+    for version in [64, u64::MAX] {
+        let (mut a, hello, mut b) = cast.readers(&roster, 1);
+        let result = exchange(&mut a, &mut b, hello, 3, false, |step, message| {
+            if step == 3 {
+                with_version(&message, version)
+            } else {
+                message
+            }
+        });
+        assert_eq!(result.err(), Some(Stop::At(3, Error::Invalid)), "{version}");
+    }
+}
+
+/// The start array with its roster_version (field 10) replaced.
+fn with_version(start: &[u8], version: u64) -> Vec<u8> {
+    let start = codec().decode(Form::PairStart, start).unwrap();
+    cbor(|out| {
+        out.array(15)?;
+        out.uint(9)?;
+        for index in 0..14 {
+            if index == 10 {
+                out.uint(version)?;
+            } else {
+                out.raw(start.field(index).unwrap().encoded())?;
+            }
+        }
+        Ok(())
+    })
 }
 
 // TEST-S5-01. A relay that changes any message in either direction is

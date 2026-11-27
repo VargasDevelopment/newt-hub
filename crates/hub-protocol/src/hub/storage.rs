@@ -98,6 +98,7 @@ pub trait Transaction {
         recipient: Id,
         wrap: Vec<u8>,
     ) -> Result<()>;
+    fn delete_wrap(&mut self, collection: &Hash, issuing: &Hash, recipient: &Id) -> Result<()>;
     fn relay(&mut self, collection: &Hash) -> Result<Option<Relay>>;
     fn save_relay(&mut self, collection: Hash, relay: Relay) -> Result<()>;
     fn record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>>;
@@ -187,6 +188,11 @@ impl Transaction for MemoryStorage {
         wrap: Vec<u8>,
     ) -> Result<()> {
         self.wraps.insert((collection, issuing, recipient), wrap);
+        Ok(())
+    }
+
+    fn delete_wrap(&mut self, collection: &Hash, issuing: &Hash, recipient: &Id) -> Result<()> {
+        self.wraps.remove(&(*collection, *issuing, *recipient));
         Ok(())
     }
 

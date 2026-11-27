@@ -7,7 +7,7 @@
 //! and writes back what the attempt returns. Any failure closes the attempt
 //! for good; a restart is a new attempt with fresh challenges and shares.
 
-use std::{path::Path, string::String, vec, vec::Vec};
+use std::{io, path::Path, string::String, vec, vec::Vec};
 
 use zeroize::Zeroizing;
 
@@ -28,7 +28,7 @@ use crate::{
         signed_successor,
     },
     verify::p256_prehash,
-    wire::{Form, Name, View},
+    wire::{Form, MAX_SUCCESSORS, Name, View},
 };
 
 const STEPS: usize = 11;
@@ -631,7 +631,8 @@ impl<'a, S: Signer> Joiner<'a, S> {
 
     /// Verify a full roster/read reply from genesis through the compared
     /// checkpoint and the approved enrollment, open the committed wrap, and
-    /// only then save the chain to `directory`.
+    /// only then save the chain to `directory` in one write. A retry after a
+    /// cut resumes from the chain an earlier activation saved.
     pub fn activate(&self, directory: &Path, chain: &[u8], wrap: &[u8]) -> Result<Active> {
         let candidate = self
             .candidate
@@ -662,15 +663,11 @@ impl<'a, S: Signer> Joiner<'a, S> {
         };
         let descriptor = self.identity.descriptor;
         let head = &states[states.len() - 1];
-        // The digits covered the pinned checkpoint, not A's candidate core, so
-        // the Hub history must match both.
-        if at_pin.checkpoint() != pinned
-            || enrolled.core_hash() != Some(candidate)
-            || !enrolled.lists(descriptor)?
-            || !head.lists(descriptor)?
-        {
+        if at_pin.checkpoint() != pinned || !head.lists(descriptor)? {
             return Err(Error::Mismatch);
         }
+        let peer_a = start.named(Name::PeerA)?.encoded();
+        check_enrollment(at_pin, enrolled, peer_a, descriptor, &candidate)?;
 
         let id: [u8; 16] = fixed(codec().decode(Form::Device, descriptor)?.named(Name::Id)?)?;
         let parsed = codec().decode(Form::Wrap, wrap)?;
@@ -679,18 +676,57 @@ impl<'a, S: Signer> Joiner<'a, S> {
         head.verify_wrap(states.get(issuing).ok_or(Error::Mismatch)?, &id, wrap)?;
         let (id_key, content_key) = open_committed(self.wrap_secret, parsed)?;
 
-        let mut roster = DurableRoster::initialize(directory, &pinned.collection, genesis)?;
-        for successor in &chain.successors {
-            if roster.observe(successor)? != Observation::Adopted {
-                return Err(Error::Store);
+        let roster = match DurableRoster::open(directory, &pinned.collection) {
+            // An earlier activation saved its chain and then lost power or its
+            // result. Resume only from a saved prefix of this verified history.
+            Ok(mut saved) => {
+                let at = saved.verified()?.checkpoint();
+                let index = usize::try_from(at.version).map_err(|_| Error::Mismatch)?;
+                if states.get(index).map(VerifiedRoster::checkpoint) != Some(at) {
+                    return Err(Error::Mismatch);
+                }
+                for successor in &chain.successors[index..] {
+                    if saved.observe(successor)? != Observation::Adopted {
+                        return Err(Error::Store);
+                    }
+                }
+                saved
             }
-        }
+            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                DurableRoster::install(directory, &pinned.collection, genesis, &chain.successors)?
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok(Active {
             roster,
             id_key,
             content_key,
         })
     }
+}
+
+/// The digits covered the pinned checkpoint and A's descriptor, not A's
+/// candidate core. So A must be a member at the pin, and the child must be
+/// exactly the approved kind 1 add of the joiner to that state.
+fn check_enrollment(
+    at_pin: &VerifiedRoster,
+    enrolled: &VerifiedRoster,
+    peer_a: &[u8],
+    joiner: &[u8],
+    candidate: &Hash,
+) -> Result<()> {
+    if !at_pin.lists(peer_a)? {
+        return Err(Error::Mismatch);
+    }
+    let mut core = vec![0; MAX_BODY];
+    let add = at_pin
+        .add_core(joiner, &mut core)
+        .map_err(|_| Error::Mismatch)?;
+    let expected = sha256(add);
+    if &expected != candidate || enrolled.core_hash() != Some(expected) {
+        return Err(Error::Mismatch);
+    }
+    Ok(())
 }
 
 /// Step 3 on B: its own challenge, descriptor and endpoint, and A's values
@@ -709,6 +745,10 @@ fn joiner_start(attempt: &Attempt, start: &[u8]) -> Result<()> {
         && start.named(Name::PeerB)?.encoded() == attempt.descriptor;
     if !own {
         return Err(Error::Mismatch);
+    }
+    // An add needs a next roster_version within the chain bound.
+    if start.field(10)?.uint()? >= MAX_SUCCESSORS {
+        return Err(Error::Invalid);
     }
     Ok(())
 }
@@ -911,4 +951,99 @@ fn prove_possession(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let line = include_str!("../../tests/fixtures/roster.txt")
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            .unwrap();
+        (0..line.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&line[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn states(names: &[&str]) -> Vec<VerifiedRoster> {
+        let genesis = fixture("genesis");
+        let mut states =
+            vec![VerifiedRoster::genesis(P256::HOST, &sha256(&genesis), &genesis).unwrap()];
+        for name in names {
+            let next = states[states.len() - 1].advance(&fixture(name)).unwrap();
+            states.push(next);
+        }
+        states
+    }
+
+    /// The device descriptors in a signed successor's core.
+    fn devices(name: &str) -> Vec<Vec<u8>> {
+        let signed = fixture(name);
+        let signed = codec().decode(Form::SignedSuccessor, &signed).unwrap();
+        let core = signed
+            .field(0)
+            .unwrap()
+            .view(Form::SignedBody)
+            .field(0)
+            .unwrap();
+        let core = core.view(Form::Core);
+        core.named(Name::Devices)
+            .unwrap()
+            .items()
+            .unwrap()
+            .map(|row| row.unwrap().encoded().to_vec())
+            .collect()
+    }
+
+    // P1a controls. B is already listed at the pin, so a signed child that
+    // keeps B (recovery provisioning) is no enrollment, even with A's
+    // approval of its core.
+    #[test]
+    fn an_unrelated_child_that_keeps_the_joiner_is_no_enrollment() {
+        let chain = states(&["first-add", "carry-provision"]);
+        let [a, b] = <[_; 2]>::try_from(devices("first-add")).unwrap();
+        let candidate = chain[2].core_hash().unwrap();
+        assert_eq!(
+            check_enrollment(&chain[1], &chain[2], &a, &b, &candidate),
+            Err(Error::Mismatch)
+        );
+    }
+
+    // A's descriptor must be listed exactly at the pin: the same keys under
+    // another role are not A.
+    #[test]
+    fn the_peer_must_be_a_member_at_the_pin() {
+        let chain = states(&["first-add"]);
+        let [a, b] = <[_; 2]>::try_from(devices("first-add")).unwrap();
+        let [a_ordinary, _] = <[_; 2]>::try_from(devices("transfer")).unwrap();
+        let candidate = chain[1].core_hash().unwrap();
+        assert_eq!(
+            check_enrollment(&chain[0], &chain[1], &a, &b, &candidate),
+            Ok(())
+        );
+        assert_eq!(
+            check_enrollment(&chain[0], &chain[1], &a_ordinary, &b, &candidate),
+            Err(Error::Mismatch)
+        );
+        assert_eq!(
+            check_enrollment(&chain[0], &chain[1], &a, &b, &[0; 32]),
+            Err(Error::Mismatch)
+        );
+    }
+
+    // A child that never adds the joiner is no enrollment, even when A
+    // approved its core.
+    #[test]
+    fn only_the_exact_add_of_the_joiner_enrolls_it() {
+        let chain = states(&["first-alternative"]);
+        let [a, b] = <[_; 2]>::try_from(devices("first-add")).unwrap();
+        let candidate = chain[1].core_hash().unwrap();
+        assert_eq!(
+            check_enrollment(&chain[0], &chain[1], &a, &b, &candidate),
+            Err(Error::Mismatch)
+        );
+    }
 }

@@ -37,7 +37,8 @@ CREATE TABLE grants (
 CREATE TABLE challenges (
     grant_id BLOB PRIMARY KEY, nonce BLOB NOT NULL, expires INTEGER NOT NULL
 ) STRICT;
--- Each wrap is kept under the successor head that issued it.
+-- Each wrap is kept under the successor head that issued it, until a later
+-- head stops carrying it.
 CREATE TABLE wraps (
     collection BLOB NOT NULL, issuing BLOB NOT NULL, recipient BLOB NOT NULL,
     bytes BLOB NOT NULL,
@@ -372,6 +373,16 @@ impl Transaction for SqliteTx<'_> {
             .execute(
                 "INSERT INTO wraps (collection, issuing, recipient, bytes) VALUES (?1, ?2, ?3, ?4)",
                 params![collection, issuing, recipient, wrap],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn delete_wrap(&mut self, collection: &Hash, issuing: &Hash, recipient: &Id) -> Result<()> {
+        self.0
+            .execute(
+                "DELETE FROM wraps WHERE collection = ?1 AND issuing = ?2 AND recipient = ?3",
+                params![collection, issuing, recipient],
             )
             .map_err(storage)?;
         Ok(())

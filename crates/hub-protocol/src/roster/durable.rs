@@ -79,20 +79,32 @@ struct Snapshot {
 
 impl DurableRoster {
     pub fn initialize(directory: &Path, collection: &Hash, genesis: &[u8]) -> Result<Self> {
+        Self::install(directory, collection, genesis, &[])
+    }
+
+    /// Verify a chain from genesis and save it in one durable write, so a
+    /// power cut leaves either no roster or the whole chain.
+    pub fn install(
+        directory: &Path,
+        collection: &Hash,
+        genesis: &[u8],
+        successors: &[&[u8]],
+    ) -> Result<Self> {
         let lock = lock(directory)?;
         if directory.join(STATE).try_exists()? {
             return Err(StoreError::AlreadyExists);
         }
-        VerifiedRoster::genesis(P256::HOST, collection, genesis)?;
+        let snapshot = Snapshot {
+            genesis: genesis.into(),
+            chain: successors.iter().map(|signed| signed.to_vec()).collect(),
+            pending: None,
+            fork: None,
+        };
+        snapshot.validate(collection)?;
         let mut store = Self {
             directory: directory.into(),
             _lock: lock,
-            snapshot: Snapshot {
-                genesis: genesis.into(),
-                chain: Vec::new(),
-                pending: None,
-                fork: None,
-            },
+            snapshot,
             uncertain: false,
         };
         store.persist()?;

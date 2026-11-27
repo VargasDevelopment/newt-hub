@@ -1163,6 +1163,40 @@ fn a_commit_stores_exactly_the_issued_wraps_with_its_head() {
         Ok(Outcome::Committed(transfer))
     );
     assert_eq!(stored(&net, transfer, A), Some(transfer_wraps[0].clone()));
+    assert_eq!(stored(&net, transfer, B), Some(transfer_wraps[1].clone()));
+    // The transfer issued B a fresh wrap, so B's first one is released.
+    assert_eq!(stored(&net, added, B), None);
+}
+
+// A commit keeps a carried wrap under the head that issued it and stores
+// the one it issues. Recovery provisioning carries B's wrap.
+#[test]
+fn a_commit_keeps_carried_wraps_with_their_issuing_head() {
+    let genesis = fixture("genesis");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, Vec::new(), false);
+    let a = net.device(collection, A, 2);
+    let recovery = [3; 16];
+    let added = state(&genesis, &["first-add"]).head;
+    let provisioned = state(&genesis, &["first-add", "carry-provision"]).head;
+    for (name, wraps) in [
+        ("first-add", named(&["first-wrap"])),
+        ("carry-provision", named(&["carry-wrap"])),
+    ] {
+        let request = client::roster_commit(&fixture(name), &wraps).unwrap();
+        assert!(matches!(
+            a.mutate(&mut net, Operation::RosterCommit, &request),
+            Ok(Outcome::Committed(_))
+        ));
+    }
+    let stored = |net: &Net, head: Hash, recipient: Id| {
+        net.store(|tx| tx.wrap(&collection, &head, &recipient))
+    };
+    assert_eq!(stored(&net, added, B), Some(fixture("first-wrap")));
+    assert_eq!(
+        stored(&net, provisioned, recovery),
+        Some(fixture("carry-wrap"))
+    );
 }
 
 // TEST-S5-01. A retry must resend the same wraps: once the receipt is gone,

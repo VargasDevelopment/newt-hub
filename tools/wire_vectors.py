@@ -239,16 +239,21 @@ def run():
     alternative_core = [*core[:5], 4, 1, 0, [a], recovery]
     alternative_body = [3, alternative_core, [commit(recovery[0], 1)], None]
     alternative = [4, alternative_body, signature(alternative_body, 1)]
-    carry_provision = step(successor, 4, 2, 0, [a, z], recovery,
-                           [commitment, commit(recovery[0], 2)], 1)
-    carry_changed = step(successor, 4, 2, 0, [a, z], recovery,
-                         [[*commitment[:2], b(51)], commit(recovery[0], 2)], 1)
     def issue(core, member):
         """A wrap whose header binds `core` and the recipient. Its sealed
         bytes are reused, so it serves transport and header checks only."""
         role = member[1] if len(member) == 5 else 3
         return [7, [5, digest(core), core[6], core[7], collection, 1, member[0], role, member[-1]],
                 enc, sealed]
+
+    # Provisioning carries z's wrap and issues a real recovery wrap.
+    carry_core = [2, 1, 1, collection, digest(body), 4, 2, 0, [a, z], recovery]
+    carry_wrap = issue(carry_core, recovery)
+    carry_commit = [recovery[0], 2, digest(carry_wrap)]
+    carry_provision = step(successor, 4, 2, 0, [a, z], recovery, [commitment, carry_commit], 1)
+    assert carry_provision[1][1] == carry_core
+    carry_changed = step(successor, 4, 2, 0, [a, z], recovery,
+                         [[*commitment[:2], b(51)], carry_commit], 1)
 
     # The transfer carries real wraps for both role-changed members, so a
     # Hub can verify and store them on commit.
@@ -328,6 +333,7 @@ def run():
     roster = [
         ("genesis", genesis), ("first-add", successor), ("first-alternative", alternative), ("first-wrap", wrap),
         ("carry-provision", carry_provision), ("carry-changed", carry_changed),
+        ("carry-wrap", carry_wrap),
         ("transfer", rotation), ("transfer-wrap-a", rotation_wraps[0]),
         ("transfer-wrap-z", rotation_wraps[1]), ("provision", provision), ("replace", replace),
         ("remove", remove), ("recover", recover), ("off", off),
