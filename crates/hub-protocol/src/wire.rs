@@ -32,7 +32,6 @@ impl Bounds for V1Bounds {
             LocalSealedRecord => (Name::Sealed, 874),
             Locator if form.position(Name::Href) == Some(field) => (Name::Href, 384),
             Locator => (Name::Quote, 82),
-            Drop => (Name::Reason, 128),
             CaTrust => (Name::Host, 253),
             PairStart | BackupAnchor | DeviceCredentials | PinTrust | ServiceProof | Receipt => {
                 (Name::Origin, 267)

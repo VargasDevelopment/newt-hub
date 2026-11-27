@@ -90,7 +90,7 @@ The Hub MUST verify the exact frozen inventory, signed manifest coverage, valid 
 
 ## SPEC-CUTOVER-2 · Missing records, old copies and pre-fence writes
 
-For missing or corrupt known sources require repair or explicit reader-confirmed loss. A signed drop names the book ID, authenticated source revision and digest and bounded loss reason. Verify it against frozen entries and trusted known sources. It is the logical successor at the next revision with its own canonical digest. Keep it as a valid base through the retained signed chain until verified re-upload supersedes it. Show loss on every adopting reader. Leave local progress available for re-upload. Reject unexplained omissions and substitutions.
+For missing or corrupt known sources require repair or explicit reader-confirmed loss. A signed drop names the book ID, authenticated source revision and digest and a registered loss reason code. Verify it against frozen entries and trusted known sources. It is the logical successor at the next revision with its own canonical digest. Keep it as a valid base through the retained signed chain until verified re-upload supersedes it. Show loss on every adopting reader. Leave local progress available for re-upload. Reject unexplained omissions and substitutions.
 
 The shared content key authenticates membership in a key epoch. It cannot prove which reader authored a record. A newly seen pre-fence position, including an authorized write by the removed member, still requires reader choice after migration. A retired recipient cannot open the new epoch, but can still use retained old keys on old ciphertext. A Hub that withholds a removal can expose old-branch writes to a removed member. Retained ID keys and accessible metadata can allow file guessing.
 
@@ -205,7 +205,6 @@ Variable limits are counted in payload bytes (UTF-8 for text) or list entries, e
 | Record ciphertext and padded locator | exactly 512 B |
 | Locator href | 384 B |
 | Locator quote | 82 B |
-| Drop loss reason | 128 B |
 | Local sealed ciphertext excluding tag | 874 B for credentials, exactly 106 B for the cutover key journal |
 | Core devices, including the authority | 8 |
 | Signed-body commitments | 9 |
@@ -247,7 +246,7 @@ The origin is ASCII `https://host[:port]` with lowercase ASCII hostname (IDNs in
 | 22 | migration binding | parent roster version, parent head, target roster version, rotation core hash, source digest |
 | 23 | locator | locator version (1), text model version uint, spine index uint, href text, offset uint, chapter length uint, quote text |
 | 24 | rotation manifest | list<manifest row> |
-| 25 | drop | book ID, source revision, source digest, loss reason text |
+| 25 | drop | book ID, source revision, source digest, loss reason code uint |
 | 26 | CA trust | hostname text |
 | 27 | pin trust | canonical origin text, leaf SPKI SHA-256 |
 | 28 | backup anchor | genesis hash, canonical origin text, trust descriptor |
@@ -269,7 +268,7 @@ Positional nested arrays are as follows.
 - Device descriptor = [device ID, role, signing key b65, service key b65, wrap key b32]. Recovery descriptor = [recovery ID, signing key b65, service key b65, wrap key b32]. Roles are 1 authority, 2 ordinary, and 3 recovery. Pairing roles are distinct from roster roles. Kinds 1–7 follow the order of the SPEC-ROSTER-2 table.
 - Commitment = [recipient ID, issuing roster version, wrap digest]. T = [pair start, commitment digest, A share b32, B share b32]. Derive each 32-byte confirmation key using confirmation info, and MAC the canonical confirmation input with HMAC-SHA256. Possession, enroll approval and cutover intent signatures sign SHA-256 of their respective canonical arrays. The enrollment attestation packages the two confirmation MACs followed by signing proofs A and B and service proofs A and B.
 - Record envelope = [record header, nonce b12, ciphertext bytes, tag b16]. Locator padding is an unsigned two-byte big-endian encoded length followed by exactly that many canonical locator bytes and zeros through the fixed bucket. Reject out-of-range lengths and any nonzero padding.
-- Source inventory row = [book ID, source revision, source digest]. Manifest row = [source inventory row, replacement digest or null, drop or null]. Exactly one of replacement and drop is present. A drop digest is SHA-256(canonical drop); its logical revision is source revision plus one.
+- Source inventory row = [book ID, source revision, source digest]. Manifest row = [source inventory row, replacement digest or null, drop or null]. Exactly one of replacement and drop is present. Loss reason codes are 1 missing and 2 corrupt; reject any other value. A drop digest is SHA-256(canonical drop); its logical revision is source revision plus one.
 - Local sealing uses HKDF-SHA256 from the dedicated NVS key with zero salt and canonical local sealing info for a 32-byte subkey. Use the record AEAD with a fresh nonce and the local sealing header as AAD. Use local record purpose 1 for device credentials and 2 for the cutover key journal. Include the local purpose as the last field in the local sealing info, so each purpose derives a different subkey. Pending versus active status belongs to the verified local journal in SPEC-NET-2.
 - Recovery Backup v1 entry bytes are 0x01, a uniformly sampled b32 offline secret and the first 16 bytes of SHA-256(canonical backup anchor), in that order. Encode the 49 bytes in RFC 4648 uppercase Base32 without padding, using alphabet ABCDEFGHIJKLMNOPQRSTUVWXYZ234567. Split the 79 symbols into 15 five-symbol groups and one four-symbol group. Append one check symbol to each group. Its zero-based alphabet index is the sum of the one-based group number and each payload symbol index multiplied by its one-based position times two minus one, modulo 32. Use a hyphen between groups on display. Accept ASCII lowercase as its uppercase equivalent and allow one hyphen or ASCII space at each group boundary. Require the exact payload length, zero spare bits, supported version and all check symbols before using it. These checks detect entry mistakes. Authentication still uses the anchor digest. Use the reader-entered endpoint to obtain the full origin, genesis and trust descriptor as provisional data, verify the digest before trusting any of them, and validate the endpoint with the verified descriptor before recovery proofs or wrap use. Measure this format locally before approving the recovery entry UX. Any measured change of entry or pairing UX returns for approval.
 

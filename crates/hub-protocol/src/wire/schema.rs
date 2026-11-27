@@ -229,7 +229,7 @@ impl Form {
                 Named(Name::Id, &ID),
                 Named(Name::Revision, &BEFORE_OVERFLOW),
                 Named(Name::Digest, &HASH),
-                Named(Name::Reason, &TEXT),
+                Named(Name::Reason, &Uint(1, 2)),
             ],
             CaTrust => &[Named(Name::Host, &Text(Hostname))],
             PinTrust => &[Named(Name::Origin, &ORIGIN), HASH],

@@ -649,7 +649,6 @@ fn every_variable_bound_is_applied_by_the_codec() {
         (LocalSealedRecord, Name::Sealed),
         (Locator, Name::Href),
         (Locator, Name::Quote),
-        (Drop, Name::Reason),
         (CaTrust, Name::Host),
         (PairStart, Name::Origin),
         (BackupAnchor, Name::Origin),

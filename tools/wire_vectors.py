@@ -135,7 +135,8 @@ def run():
     removal = [2, 1, 1, collection, digest(body), 2, 2, 1, [a], None]
     migration = [22, 1, digest(body), 2, digest(removal), row[2]]
     migrated_header = [20, 1, 1, collection, book_id, 2, 1, row[2], migration]
-    drop = [25, *row, "missing"]
+    # Drop loss reason codes: 1 missing, 2 corrupt.
+    drop = [25, *row, 1]
     manifest = [24, [[row, None, drop]]]
     anchor = [28, collection, origin, pin]
     intent = [30, 1, 1, collection, digest(body), digest(removal)]
@@ -213,6 +214,8 @@ def run():
         ("cutover-key-size", "LocalSealedRecord", [*local[1][:3], local[1][3][:-1], local[1][4]]),
         ("wrap-short", "Wrap", [*wrap[:3], wrap[-1][:-1]]),
         ("ca-host", "BackupAnchor", [28, collection, origin, [26, "example"]]),
+        ("drop-reason-zero", "Drop", [*drop[:-1], 0]),
+        ("drop-reason-unknown", "Drop", [*drop[:-1], 3]),
     ]
     (dest / "wire-invalid.txt").write_text("".join(
         f"{label} {form} {encode(value).hex()}\n" for label, form, value in invalid
