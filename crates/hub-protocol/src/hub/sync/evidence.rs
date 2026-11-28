@@ -5,11 +5,12 @@
 //! `judge` is a pure function of the result. A saved upload is settled from
 //! one set of facts, each drawn from every source at once, so no rule reads
 //! a source on its own. The journal's fields are private here: its
-//! observation and held rival rise, and its saved upload clears, only as a
-//! `Judgement` proves, and an upload is journaled only when sealed by a
-//! `Plan` from `judge`. A judgement's decision opens only by applying its
+//! observation rises, its rival is set once, and its saved upload clears,
+//! only as a `Judgement` proves, and an upload is journaled only when
+//! sealed by a `Plan` from `judge`. A judgement's decision opens only by applying its
 //! proofs to the journal, so what this reader has proved never depends on
-//! which action learned it.
+//! which action learned it. A reply the observation refuses proves nothing:
+//! only signed and durable evidence still count.
 
 use std::vec::Vec;
 
@@ -31,6 +32,7 @@ use crate::{
 
 /// Everything a verdict may depend on. Only `gather` makes one, and only
 /// `judge` reads it.
+#[derive(Clone)]
 pub(super) struct Evidence {
     /// The verified head.
     head: Checkpoint,
@@ -46,8 +48,8 @@ pub(super) struct Evidence {
     latest: Option<(Entry, Checkpoint)>,
     /// The signed drop that entry makes the live record, if it is one.
     standing: Option<Live>,
-    /// The held rival and the signed path from it to the head.
-    rival: Option<(Observed, (Walk, Checkpoint))>,
+    /// The held rival.
+    rival: Option<Observed>,
     shown: Shown,
     saved: Option<Saved>,
 }
@@ -67,6 +69,7 @@ enum Shown {
 }
 
 /// A saved upload and the signed history around it.
+#[derive(Clone)]
 struct Saved {
     upload: Upload,
     /// Walked from the upload itself at its writer state.
@@ -149,17 +152,18 @@ impl Plan {
 /// An upload sealed by a `Plan`: the only thing a journal saves.
 pub(super) struct Staged(Intent);
 
-/// One book's durable sync state. The observation and the held rival only
-/// move forward, and the saved upload only clears, by a judgement applied
-/// to it.
+/// One book's durable sync state. The observation only moves forward, the
+/// rival is only ever set once, and the saved upload only clears, by a
+/// judgement applied to it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Journal {
     observed: Option<Observed>,
     intent: Option<Intent>,
-    /// A verified record competing with the saved upload. It is kept apart
-    /// from the observation, which moves only once the reader is offered a
-    /// record (SPEC-REPLAY-2), and it holds the upload until the intent
-    /// clears, whatever the Hub serves later.
+    /// The first verified record competing with the saved upload. It is
+    /// kept apart from the observation, which moves only once the reader is
+    /// offered a record (SPEC-REPLAY-2). It and the upload clear together,
+    /// only by the reader's choice, whatever the Hub serves or confirms
+    /// later.
     rival: Option<Observed>,
 }
 
@@ -195,21 +199,20 @@ impl Journal {
     /// Keep everything `judgement` proves, then open its decision: a
     /// confirmation and a rival always, and the live record's observation
     /// only when `observes`, for the caller that reports it so the reader
-    /// is offered it first (SPEC-REPLAY-2). A confirmation also ends the
-    /// rival, which only held the upload. Returns whether the journal
-    /// changed.
+    /// is offered it first (SPEC-REPLAY-2). A held rival is never replaced,
+    /// so it is the same whichever action or order found one. Returns
+    /// whether the journal changed.
     pub(super) fn apply(&mut self, judgement: Judgement, observes: bool) -> (bool, Decision) {
         let [own, live] = judgement.observed;
         let mut grew = false;
         for next in [own, live.filter(|_| observes)].into_iter().flatten() {
             grew |= rise(&mut self.observed, next);
         }
-        if let Some(next) = judgement.rival.filter(|_| self.intent.is_some()) {
-            grew |= rise(&mut self.rival, next);
-        }
+        // `judge` clears nothing while a rival is held.
         let cleared = judgement.clears && self.intent.take().is_some();
-        if cleared {
-            self.rival = None;
+        if self.intent.is_some() && self.rival.is_none() && judgement.rival.is_some() {
+            self.rival = judgement.rival;
+            grew = true;
         }
         (grew || cleared, judgement.decision)
     }
@@ -276,10 +279,10 @@ impl Journal {
     }
 }
 
-/// Move `slot` to `next` if that raises it. Revisions rise along a record's
-/// history, migrations and drops included, so a lower revision or another
-/// digest at the same one would lower the high-water mark and is ignored.
-/// Returns whether `slot` moved.
+/// Move the observation `slot` to `next` if that raises it. Revisions rise
+/// along a record's history, migrations and drops included, so a lower
+/// revision or another digest at the same one would lower the high-water
+/// mark and is ignored. Returns whether `slot` moved.
 fn rise(slot: &mut Option<Observed>, next: Observed) -> bool {
     let rises = slot.is_none_or(|seen| {
         next.revision > seen.revision
@@ -368,10 +371,6 @@ impl Evidence {
             Some((entry, _)) => signed_drop(entry)?,
             None => None,
         };
-        let rival = match journal.rival {
-            Some(rival) => Some((rival, chain.walk_from(rival, head.version)?)),
-            None => None,
-        };
         Ok(Self {
             head,
             keyed,
@@ -380,35 +379,75 @@ impl Evidence {
             path: chain.path(journal.observed, head.version)?,
             latest,
             standing,
-            rival,
+            rival: journal.rival,
             shown,
             saved,
         })
     }
 }
 
-/// Every verdict, from the evidence alone. A confirmed upload is this
-/// reader's own record: it is observed at its writer state when the path
-/// allows, and the live record is then judged from it. So the live record
-/// reads the same whether this reader saw the upload live or only what
-/// followed it.
+/// Every verdict, from the evidence alone. A stop refuses the reply
+/// (SPEC-REPLAY-1): it is reported, and the evidence is weighed again
+/// without it. Only what signed and durable evidence prove then stands: a
+/// confirmation by rule 1, which applies before absence or withholding, or
+/// a choice by rule 4. Nothing is sent, and the reply itself is never saved.
 pub(super) fn judge(evidence: &Evidence) -> Judgement {
-    let settle = evidence.saved.as_ref().map(|saved| settle(evidence, saved));
+    let judged = weigh(evidence);
+    if !matches!(
+        judged.decision.verdict,
+        Ok(Verdict::Conflict | Verdict::Regression | Verdict::Absent)
+    ) {
+        return judged;
+    }
+    let unread = weigh(&Evidence {
+        shown: Shown::Withheld,
+        ..evidence.clone()
+    });
+    let settle = unread.decision.settle.map(|settle| {
+        Settlement::Done(Ok(match settle {
+            Settlement::Done(Ok(
+                settled @ (Settle::Confirmed | Settle::ConfirmedLost | Settle::Choice),
+            )) => settled,
+            _ => Settle::Unconfirmed,
+        }))
+    });
+    Judgement {
+        decision: Decision {
+            settle,
+            ..judged.decision
+        },
+        observed: [unread.observed[0], None],
+        rival: None,
+        clears: unread.clears,
+    }
+}
+
+/// An accepted upload is this reader's own record: it is observed at its
+/// writer state when the path allows, and the live record is then judged
+/// from it. So the live record reads the same whether this reader saw the
+/// upload live or only what followed it. An upload that conflicts with the
+/// observation is not observed, so the live record is judged from the
+/// observation.
+fn weigh(evidence: &Evidence) -> Judgement {
+    let saved = evidence
+        .saved
+        .as_ref()
+        .map(|saved| (saved, facts(evidence, saved)));
+    let own = saved
+        .filter(|(_, facts)| facts.ours != Ours::Unproven)
+        .and_then(|(saved, _)| own(evidence, saved));
+    let (path, fresh) = match &own {
+        Some((_, walked)) => (Some(walked), false),
+        None => (evidence.path.as_ref(), evidence.observed.is_none()),
+    };
+    let (verdict, observed) = verdict(path, fresh, evidence.shown);
+    let settle = saved.map(|(_, facts)| settle(evidence, facts));
     let clears = matches!(
         settle,
         Some(Settlement::Done(Ok(
             Settle::Confirmed | Settle::ConfirmedLost
         )))
     );
-    let own = match &evidence.saved {
-        Some(saved) if clears => own(evidence, saved),
-        _ => None,
-    };
-    let (path, fresh) = match &own {
-        Some((_, walked)) => (Some(walked), false),
-        None => (evidence.path.as_ref(), evidence.observed.is_none()),
-    };
-    let (verdict, observed) = verdict(path, fresh, evidence.shown);
     Judgement {
         decision: Decision {
             verdict,
@@ -416,33 +455,30 @@ pub(super) fn judge(evidence: &Evidence) -> Judgement {
             settle,
         },
         observed: [own.map(|(seen, _)| seen), observed],
-        rival: evidence
-            .saved
-            .as_ref()
-            .and_then(|saved| rival(evidence, saved)),
+        rival: saved.and_then(|(saved, _)| competing(evidence, saved)),
         clears,
     }
 }
 
-/// The rival this evidence proves for the saved upload: a held rival walked
-/// on like an observation, or a live record that competes with it.
-fn rival(evidence: &Evidence, saved: &Saved) -> Option<Observed> {
-    match &evidence.rival {
-        Some((_, path)) => verdict(Some(path), false, evidence.shown).1,
-        None => live_rival(evidence, saved),
-    }
-}
-
-/// A live record or standing drop that is neither the upload nor the live
-/// base its clean signed edges lead to.
-fn live_rival(evidence: &Evidence, saved: &Saved) -> Option<Observed> {
+/// SPEC-REPLAY-3 rule 4's one test of a competing record, the same for
+/// every action and order: the live record of a reply the observation did
+/// not refuse, unless it is older than the upload, is the upload or where
+/// its clean signed edges lead, or is the live base its clean signed edges
+/// lead to. Revisions rise along a history, so anything older is the
+/// base's past or a regression, never a rival.
+fn competing(evidence: &Evidence, saved: &Saved) -> Option<Observed> {
     let Shown::Record(live, binding) = evidence.shown else {
         return None;
     };
+    let walk = &saved.walk;
+    let led = !walk.gap && !walk.conflict && walk.digest == live.digest;
     let base = saved
         .base
         .and_then(|(walk, at)| live_base(evidence, &walk, at));
-    let ours = live.digest == saved.upload.digest || base.is_some_and(|(_, at)| at == live.digest);
+    let ours = live.revision < saved.upload.revision
+        || live.digest == saved.upload.digest
+        || led
+        || base.is_some_and(|(_, digest)| digest == live.digest);
     (!ours).then_some(Observed {
         revision: live.revision,
         digest: live.digest,
@@ -567,8 +603,7 @@ fn plan(evidence: &Evidence, revision: u32, predecessor: Option<Hash>) -> Result
 /// record read back settles it. A failed read takes no signed evidence
 /// away: it is reported only when the facts cannot decide, and a Hub
 /// behind the reader is only missing evidence.
-fn settle(evidence: &Evidence, saved: &Saved) -> Settlement {
-    let facts = facts(evidence, saved);
+fn settle(evidence: &Evidence, facts: Facts) -> Settlement {
     match decide(facts) {
         settled @ (Settle::Confirmed | Settle::ConfirmedLost) => Settlement::Done(Ok(settled)),
         Settle::RetryExact | Settle::Reseal { .. } if evidence.sent => {
@@ -582,12 +617,8 @@ fn settle(evidence: &Evidence, saved: &Saved) -> Settlement {
             Ok(plan) => Settlement::Reseal(plan),
             Err(error) => Settlement::Done(Err(error)),
         },
-        // A failed read only leaves the write unproven; a stop the signed
-        // evidence already proved stands, as `observe` reports it.
         Settle::Unconfirmed => match evidence.shown {
-            Shown::Failed(error) if error != Error::Behind && !facts.stopped => {
-                Settlement::Done(Err(error))
-            }
+            Shown::Failed(error) if error != Error::Behind => Settlement::Done(Err(error)),
             _ => Settlement::Done(Ok(Settle::Unconfirmed)),
         },
         Settle::Choice => Settlement::Done(Ok(Settle::Choice)),
@@ -970,9 +1001,9 @@ pub(super) struct Upload {
 struct Facts {
     /// Rule 1.
     ours: Ours,
-    /// SPEC-REPLAY-1 stops automatic action on the durable observation:
-    /// conflict, regression or absence after it.
-    stopped: bool,
+    /// Rule 4: a rival is held. It and the upload clear only by the
+    /// reader's choice, even once the upload is confirmed.
+    held: bool,
     /// Rule 4: a verified record or signed drop that is neither the upload
     /// nor its base's signed history.
     rival: bool,
@@ -1041,8 +1072,7 @@ fn facts(evidence: &Evidence, saved: &Saved) -> Facts {
     let rival = match &saved.base {
         Some((base, _)) => !clean(base),
         None => saved.walk.conflict || saved.walk.gap,
-    } || evidence.rival.is_some()
-        || live_rival(evidence, saved).is_some()
+    } || competing(evidence, saved).is_some()
         || observed.is_some_and(|(seen, walk)| {
             seen.digest != upload.digest && reached != Some((walk.revision, walk.digest))
         });
@@ -1061,29 +1091,10 @@ fn facts(evidence: &Evidence, saved: &Saved) -> Facts {
     };
     Facts {
         ours,
-        stopped: stopped(evidence),
+        held: evidence.rival.is_some(),
         rival,
         base,
     }
-}
-
-/// SPEC-REPLAY-1 for each verified record this reader holds, the
-/// observation and the rival alike, against the current record.
-fn stopped(evidence: &Evidence) -> bool {
-    let observed = evidence.observed.and(evidence.path.as_ref());
-    let rival = evidence.rival.as_ref().map(|(_, path)| path);
-    [observed, rival].into_iter().flatten().any(|(walk, _)| {
-        let live = match &evidence.shown {
-            Shown::Record(live, _) => Some(live),
-            Shown::Absent => None,
-            // Only the signed path can contradict without a record.
-            Shown::Withheld | Shown::Failed(_) => return walk.conflict,
-        };
-        matches!(
-            compare(Some(walk), live),
-            Verdict::Conflict | Verdict::Regression | Verdict::Absent
-        )
-    })
 }
 
 /// SPEC-REPLAY-3 rules 1 to 4 over the facts, in the spec's order. Every
@@ -1091,6 +1102,7 @@ fn stopped(evidence: &Evidence) -> bool {
 fn decide(facts: Facts) -> Settle {
     use Settle::*;
     match facts {
+        Facts { held: true, .. } => Choice,
         Facts {
             ours: Ours::Lost, ..
         } => ConfirmedLost,
@@ -1098,21 +1110,15 @@ fn decide(facts: Facts) -> Settle {
             ours: Ours::Accepted,
             ..
         } => Confirmed,
-        // A stop authorizes no write and no prompt; only rule 1 settles.
         Facts {
             ours: Ours::Unproven,
-            stopped: true,
-            ..
-        } => Unconfirmed,
-        Facts {
-            ours: Ours::Unproven,
-            stopped: false,
+            held: false,
             rival: true,
             ..
         } => Choice,
         Facts {
             ours: Ours::Unproven,
-            stopped: false,
+            held: false,
             rival: false,
             base,
         } => match base {
@@ -1256,10 +1262,10 @@ mod tests {
         );
     }
 
-    // Every case of the rules, one entry each. For each (stopped, rival)
-    // row the columns are the base facts Standing, Migrated over a record,
+    // Every case of the rules, one entry each. For each (held, rival) row
+    // the columns are the base facts Standing, Migrated over a record,
     // Migrated for a first revision and Unproven. R retry exact, S reseal,
-    // H reader choice, U unconfirmed.
+    // H reader choice.
     #[test]
     fn every_settle_case_is_decided() {
         const BASES: [Base; 4] = [
@@ -1271,10 +1277,10 @@ mod tests {
         let table = [
             (false, false, "RSSU"),
             (false, true, "HHHH"),
-            (true, false, "UUUU"),
-            (true, true, "UUUU"),
+            (true, false, "HHHH"),
+            (true, true, "HHHH"),
         ];
-        for (stopped, rival, row) in table {
+        for (held, rival, row) in table {
             for (base, code) in BASES.into_iter().zip(row.chars()) {
                 let expected = match (code, base) {
                     ('R', _) => Settle::RetryExact,
@@ -1291,23 +1297,25 @@ mod tests {
                 };
                 let facts = Facts {
                     ours: Ours::Unproven,
-                    stopped,
+                    held,
                     rival,
                     base,
                 };
                 assert_eq!(decide(facts), expected, "{facts:?}");
-                // Rule 1 decides before everything else.
+                // Rule 1 decides before everything but a held rival, which
+                // only the reader's choice clears.
                 for (ours, settled) in [
                     (Ours::Accepted, Settle::Confirmed),
                     (Ours::Lost, Settle::ConfirmedLost),
                 ] {
+                    let settled = if held { Settle::Choice } else { settled };
                     assert_eq!(decide(Facts { ours, ..facts }), settled);
                 }
             }
         }
         let last = Facts {
             ours: Ours::Unproven,
-            stopped: false,
+            held: false,
             rival: false,
             base: Base::Migrated(Some((u32::MAX, D[2]))),
         };
@@ -1576,11 +1584,25 @@ mod tests {
 
     // SPEC-REPLAY-1 before SPEC-REPLAY-3. The durable observation against
     // the current record: a rollback contradicts it, a crossed drop does
-    // not, and a conflict on the signed path does without any record.
+    // not, and a conflict on the signed path does without any record. A
+    // stop refuses the reply: it proves nothing and sends nothing.
     #[test]
     fn the_observation_stops_by_replay_one() {
         let check = |observed: Option<Walk>, shown| {
-            stopped(&evidence(1, observed, shown, saved(1, D[1], None)))
+            let judgement = judge(&evidence(1, observed, shown, saved(1, D[1], None)));
+            let stopped = matches!(
+                judgement.decision.verdict,
+                Ok(Verdict::Conflict | Verdict::Regression | Verdict::Absent)
+            );
+            if stopped {
+                assert!(matches!(
+                    judgement.decision.settle,
+                    Some(Settlement::Done(Ok(Settle::Unconfirmed | Settle::Choice)))
+                ));
+                assert_eq!(judgement.observed, [None; 2]);
+                assert_eq!((judgement.rival, judgement.clears), (None, false));
+            }
+            stopped
         };
         let creation = Walk::from(1, D[2]);
         assert!(!check(None, Shown::Absent));
@@ -1657,8 +1679,8 @@ mod tests {
     // A judgement keeps every proof, whichever action asked. A confirmed
     // upload clears and is observed, and the live record is judged from it:
     // A's edit over the upload is its successor, not a gap past the base.
-    // A conflicting observation stays, and the journal never lowers its
-    // high-water mark.
+    // A reply conflicting with the observation is refused, and the journal
+    // never lowers its high-water mark.
     #[test]
     fn a_judgement_keeps_every_proof_and_only_rises() {
         let at = checkpoint(1, 1);
@@ -1716,7 +1738,8 @@ mod tests {
         assert!(!unconfirmed.clears);
         assert_eq!(unconfirmed.decision.verdict, Ok(Verdict::Gap));
 
-        // Confirmed over a conflicting observation, which stays.
+        // The upload served over a conflicting observation is refused: the
+        // observation stays and nothing is confirmed.
         let rival = Observed {
             revision: 2,
             digest: D[3],
@@ -1726,7 +1749,8 @@ mod tests {
             rival,
             Shown::Record(live(2, D[1], Some(D[0])), at),
         ));
-        assert!(judgement.clears);
+        assert_eq!(judgement.decision.verdict, Ok(Verdict::Conflict));
+        assert!(!judgement.clears);
         assert_eq!(judgement.observed, [None, None]);
 
         let mut journal = Journal {
@@ -1754,10 +1778,10 @@ mod tests {
     }
 
     // A rival is kept by every action, apart from the observation, and it
-    // holds the upload once the Hub serves the base again: a rollback is a
-    // stop against it, like against an observation, and a failed read
-    // leaves it deciding. Negative controls: the same reads with no rival
-    // held retry the upload or report the failure.
+    // holds the upload until the reader chooses: a rollback, a failed read
+    // or the upload's own confirmation never clears it. Negative controls:
+    // the same reads with no rival held retry, report the failure or
+    // confirm.
     #[test]
     fn a_held_rival_holds_the_upload() {
         let at = checkpoint(1, 1);
@@ -1773,7 +1797,7 @@ mod tests {
         };
         let evidence = |rival: Option<Observed>, live: Live| Evidence {
             head: at,
-            rival: rival.map(|rival| (rival, (Walk::from(rival.revision, rival.digest), at))),
+            rival,
             observed: Some(base),
             path: Some((Walk::from(1, D[0]), at)),
             ..evidence(1, None, Shown::Record(live, at), saved(2, D[1], Some(D[0])))
@@ -1795,8 +1819,6 @@ mod tests {
         ));
         assert_eq!((journal.observed, journal.rival), (Some(base), Some(edit)));
 
-        // A failed read takes the held rival away no more than any other
-        // signed or durable evidence. Negative control: none held.
         let unread = |rival| Evidence {
             shown: Shown::Failed(Error::Pending),
             ..evidence(rival, shown)
@@ -1805,17 +1827,138 @@ mod tests {
         assert_eq!(decide(drawn(&unread(None))), Settle::Unconfirmed);
 
         let rolled_back = live(1, D[0], None);
-        let held = evidence(journal.rival, rolled_back);
-        assert!(stopped(&held));
-        assert_eq!(decide(drawn(&held)), Settle::Unconfirmed);
+        assert_eq!(
+            decide(drawn(&evidence(journal.rival, rolled_back))),
+            Settle::Choice
+        );
         assert!(matches!(
             settle_of(&evidence(None, rolled_back)),
             Settlement::Retry
         ));
-        // A confirmation ends the rival with the intent.
+
+        // The upload's confirmation is observed, and the rival and intent
+        // stay for the reader's choice.
         let mine = live(2, D[1], Some(D[0]));
-        journal.apply(judge(&evidence(journal.rival, mine)), false);
-        assert_eq!((journal.intent.is_none(), journal.rival), (true, None));
+        let confirmed = Observed {
+            digest: D[1],
+            ..edit
+        };
+        let (grew, decision) = journal.apply(judge(&evidence(journal.rival, mine)), false);
+        assert!(grew);
+        assert!(matches!(
+            decision.settle,
+            Some(Settlement::Done(Ok(Settle::Choice)))
+        ));
+        assert_eq!(journal.observed, Some(confirmed));
+        assert_eq!(
+            (journal.intent.is_some(), journal.rival),
+            (true, Some(edit))
+        );
+        assert!(matches!(
+            settle_of(&evidence(None, mine)),
+            Settlement::Done(Ok(Settle::Confirmed))
+        ));
+    }
+
+    // Rule 4 is one test whichever action or order finds a record: the
+    // first rival is kept and never replaced, so reconciling before or
+    // after observing a second competing record holds the same one.
+    // Negative control: a later rival is a different record, so replacing
+    // the held one would change the journal.
+    #[test]
+    fn the_held_rival_is_the_same_by_any_order() {
+        let at = checkpoint(1, 1);
+        let base = Observed {
+            revision: 1,
+            digest: D[0],
+            binding: at,
+        };
+        let shown = |live: Live, rival: Option<Observed>| Evidence {
+            head: at,
+            rival,
+            observed: Some(base),
+            path: Some((Walk::from(1, D[0]), at)),
+            ..evidence(1, None, Shown::Record(live, at), saved(2, D[1], Some(D[0])))
+        };
+        let first = live(2, D[2], Some(D[0]));
+        let later = live(3, D[3], Some(D[2]));
+        let held = |order: [bool; 2]| {
+            let mut journal = Journal {
+                observed: Some(base),
+                intent: Some(Intent {
+                    envelope: Vec::new(),
+                    locator: Vec::new(),
+                }),
+                rival: None,
+            };
+            for (live, observes) in [first, later].into_iter().zip(order) {
+                journal.apply(judge(&shown(live, journal.rival)), observes);
+            }
+            journal.rival
+        };
+        let rival = held([false, false]);
+        assert_eq!(rival.map(|rival| rival.digest), Some(D[2]));
+        for order in [[true, false], [false, true], [true, true]] {
+            assert_eq!(held(order), rival);
+        }
+        assert_eq!(
+            judge(&shown(later, None)).rival.map(|rival| rival.digest),
+            Some(D[3])
+        );
+    }
+
+    // An ancestor of the base, replayed while an upload is saved, is the
+    // base's past: the observation refuses it, it is never a rival, and the
+    // journal stays byte for byte as it was. Negative control: a newer
+    // competing edit is held.
+    #[test]
+    fn an_ancestor_replay_is_refused_and_never_a_rival() {
+        let at = checkpoint(1, 1);
+        let base = Observed {
+            revision: 3,
+            digest: D[0],
+            binding: at,
+        };
+        let evidence = |live: Live| Evidence {
+            head: at,
+            observed: Some(base),
+            path: Some((Walk::from(3, D[0]), at)),
+            ..evidence(1, None, Shown::Record(live, at), saved(4, D[1], Some(D[0])))
+        };
+        let journal = || Journal {
+            observed: Some(base),
+            intent: Some(Intent {
+                envelope: [7].to_vec(),
+                locator: [8].to_vec(),
+            }),
+            rival: None,
+        };
+        let ancestor = live(2, D[2], None);
+        let judgement = judge(&evidence(ancestor));
+        assert_eq!(judgement.decision.verdict, Ok(Verdict::Regression));
+        assert_eq!(judgement.rival, None);
+        let mut kept = journal();
+        let before = kept.encode().unwrap();
+        let (grew, decision) = kept.apply(judgement, true);
+        assert!(!grew && kept.encode().unwrap() == before);
+        assert!(matches!(
+            decision.settle,
+            Some(Settlement::Done(Ok(Settle::Unconfirmed)))
+        ));
+
+        // Rule 4 itself refuses it too, apart from the observation, as it
+        // does any record older than the upload.
+        let rule = |live| {
+            let evidence = evidence(live);
+            competing(&evidence, evidence.saved.as_ref().unwrap())
+        };
+        assert_eq!(rule(ancestor), None);
+        assert_eq!(rule(live(3, D[2], None)), None);
+
+        let edit = live(4, D[3], Some(D[0]));
+        let mut held = journal();
+        assert!(held.apply(judge(&evidence(edit)), true).0);
+        assert_eq!(held.rival.map(|rival| rival.digest), Some(D[3]));
     }
 
     // SPEC-REPLAY-1 decides on signed evidence before any reply, so a

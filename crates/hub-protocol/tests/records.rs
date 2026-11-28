@@ -942,8 +942,9 @@ fn first_uploads_across_a_removal() {
 // SPEC-REPLAY-3 after SPEC-REPLAY-1. An upload whose reply was lost
 // migrates to rev 2, and A writes rev 3 over the copy. B's first observe
 // confirms the upload and judges rev 3 from it, a successor, so a later
-// reconcile has nothing to settle. Confirmation never replaces another
-// rev 2 that a Hub showed B for the same book.
+// reconcile has nothing to settle. Another rev 2 that a Hub showed B for
+// the same book is a rival: confirmation keeps it with the intent for the
+// reader's choice, and never replaces the observation.
 #[test]
 fn a_confirmation_never_lowers_a_later_observation() {
     let [book, forked, ..] = BOOKS;
@@ -973,10 +974,12 @@ fn a_confirmation_never_lowers_a_later_observation() {
 
     assert_eq!(
         world.b(&mut roster, 1).reconcile(&mut fresh(5), &forked),
-        Ok(Some(Settle::Confirmed))
+        Ok(Some(Settle::Choice))
     );
     let seen = world.b(&mut roster, 1).journal(&forked).unwrap();
-    assert_eq!(seen.intent(), None);
+    assert!(seen.intent().is_some());
+    let rival = seen.rival().unwrap();
+    assert_eq!((rival.revision, rival.digest), (2, sha256(&other)));
     let seen = seen.observed().unwrap();
     assert_eq!((seen.revision, seen.digest), (2, sha256(&other)));
     assert_eq!(
@@ -995,10 +998,11 @@ fn a_confirmation_never_lowers_a_later_observation() {
     assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Repeat));
 }
 
-// SPEC-REPLAY-1 before SPEC-REPLAY-3. B observed A's creation while its own
-// first upload was unsent; a Hub that then reports absence in the same epoch
-// has rolled back, and gets no write. A book B never observed retries the
-// exact bytes on the same Hub.
+// SPEC-REPLAY-1 before SPEC-REPLAY-3. B observed A's creation, a rival,
+// while its own first upload was unsent; a Hub that then reports absence in
+// the same epoch has rolled back: the reply is refused, the rival stays for
+// the reader's choice and nothing is written. A book B never observed
+// retries the exact bytes on the same Hub.
 #[test]
 fn a_rolled_back_creation_gets_no_write() {
     let [seen, unseen, ..] = BOOKS;
@@ -1018,7 +1022,7 @@ fn a_rolled_back_creation_gets_no_write() {
 
     assert_eq!(
         world.b(&mut roster, 0).reconcile(&mut fresh(3), &seen),
-        Ok(Some(Settle::Unconfirmed))
+        Ok(Some(Settle::Choice))
     );
     assert!(world.sent().is_empty());
     assert_eq!(world.b(&mut roster, 0).journal(&seen).unwrap(), journals[0]);
@@ -1533,10 +1537,12 @@ fn a_bare_genesis_does_not_reach_the_pin() {
     assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
 }
 
-// Confirmation only clears the intent. B's first upload was accepted with
-// its reply lost, then a Hub showed B a competing rev 1. A rotation
-// migrates B's upload, which confirms, but the conflicting observation
-// stays, so the conflict is still reported and nothing is written.
+// A held rival outlasts its upload's confirmation. B's first upload was
+// accepted with its reply lost, then a Hub showed B a competing rev 1,
+// which B holds. A rotation migrates B's upload: it is accepted, but the
+// rival and the intent stay for the reader's choice, the observation
+// stays, and the migrated upload is refused against it, with the journal
+// unchanged and nothing written.
 #[test]
 fn a_confirmation_keeps_a_conflicting_observation() {
     let book = BOOKS[0];
@@ -1560,12 +1566,15 @@ fn a_confirmation_keeps_a_conflicting_observation() {
         journal.observed().map(|seen| (seen.revision, seen.digest))
     };
 
+    let sent = world.sent().len();
     assert_eq!(
         world.b(&mut roster, 1).reconcile(&mut fresh(3), &book),
-        Ok(Some(Settle::Confirmed))
+        Ok(Some(Settle::Choice))
     );
     let journal = world.b(&mut roster, 1).journal(&book).unwrap();
-    assert_eq!(journal.intent(), None);
+    assert!(journal.intent().is_some());
+    let rival = journal.rival().unwrap();
+    assert_eq!((rival.revision, rival.digest), (1, sha256(&competing)));
     assert_eq!(
         observed(&mut world, &mut roster),
         Some((1, sha256(&competing)))
@@ -1574,6 +1583,12 @@ fn a_confirmation_keeps_a_conflicting_observation() {
         world.b(&mut roster, 1).observe(&book),
         Ok(Verdict::Conflict)
     );
+    assert_eq!(world.b(&mut roster, 1).journal(&book).unwrap(), journal);
+    assert_eq!(
+        world.b(&mut roster, 1).reconcile(&mut fresh(4), &book),
+        Ok(Some(Settle::Choice))
+    );
+    assert_eq!(world.sent().len(), sent);
     assert_eq!(
         observed(&mut world, &mut roster),
         Some((1, sha256(&competing)))
@@ -1678,10 +1693,10 @@ fn a_hub_behind_at_the_absence_check_leaves_the_edges_to_decide() {
 }
 
 // Every judgement walks the signed history edge by edge. B saved an upload
-// over rev 1, then observed A's rev 2. A Hub presents rev 1 for rotation and
-// three migrations carry it to rev 4. The first entry already conflicts
-// with rev 2, so nothing is written, though the endpoints alone would
-// allow a reseal.
+// over rev 1, then observed A's rev 2, a rival it holds. A Hub presents
+// rev 1 for rotation and three migrations carry it to rev 4. The first
+// entry already conflicts with rev 2, so nothing is written, though the
+// endpoints alone would allow a reseal.
 #[test]
 fn a_conflicting_first_edge_stops_a_reseal() {
     let book = BOOKS[0];
@@ -1713,7 +1728,7 @@ fn a_conflicting_first_edge_stops_a_reseal() {
     let sent = world.sent().len();
     assert_eq!(
         world.b(&mut roster, 3).reconcile(&mut fresh(4), &book),
-        Ok(Some(Settle::Unconfirmed))
+        Ok(Some(Settle::Choice))
     );
     assert_eq!(world.sent().len(), sent);
     assert_eq!(
@@ -2388,8 +2403,8 @@ fn a_verified_rival_holds_the_upload_after_it_disappears() {
             assert_eq!(journal.intent(), held.intent(), "{hide}");
             assert!(journal.rival().is_some(), "{hide}");
         }
-        // The edit's disappearance is a stop on the held rival's path.
-        assert_eq!(settled, [Ok(Some(Settle::Unconfirmed)); 2], "{hide}");
+        // Only the reader's choice clears the held rival.
+        assert_eq!(settled, [Ok(Some(Settle::Choice)); 2], "{hide}");
         assert!(world.sent().is_empty(), "{hide}");
         let control = world.b(&mut unseen, epoch).reconcile(&mut fresh(5), &book);
         let retried = (control, world.sent().len());
@@ -2981,7 +2996,7 @@ struct Shadow {
 type Reached = HashMap<&'static str, usize>;
 
 /// Every case the generator must reach.
-const CASES: [&str; 25] = [
+const CASES: [&str; 26] = [
     "reseal",
     "reseal over a standing drop",
     "Hub behind",
@@ -3007,6 +3022,7 @@ const CASES: [&str; 25] = [
     "drain confirms",
     "drain keeps for a competing record",
     "Hub rollback",
+    "a refused reply leaves the journal as it was",
 ];
 
 // A model check of SPEC-REPLAY-1 and 3 as safety properties over the true
@@ -3019,15 +3035,16 @@ const CASES: [&str; 25] = [
 // after B's send), stale content keys, B rebooting or forgetting a book,
 // and two first revisions before B reads. After each step:
 // 1. B never sends over a record verified since sealing outside the
-//    send's own history, never loses a held rival while the upload stays,
-//    and gives `Choice` only over a verified record it cannot place on the
-//    upload's line. A held rival lies off that line, and one that competes
-//    in the true history is never lost as the upload clears.
-// 2. No saved upload survives a step after B verified its acceptance; an
-//    intent clears only once the Hub committed it, and a confirmation
-//    clears it; the observation only moves to a descendant without
-//    skipping a drop; every send is over the observation or its migrated
-//    copy; an honest Hub draws no stop.
+//    send's own history, and gives `Choice` only over a verified record it
+//    cannot place on the upload's line. A held rival lies off that line,
+//    and it and its upload never change, as only the reader's choice
+//    clears them.
+// 2. No saved upload survives a step after B verified its acceptance,
+//    unless a rival holds it; an intent clears only once the Hub committed
+//    it, and a confirmation clears it; the observation only moves to a
+//    descendant without skipping a drop; every send is over the
+//    observation or its migrated copy; an honest Hub draws no stop, and a
+//    stop saves nothing from the reply it refuses.
 // 3. Over a few clean steps, a copy of B that observes before each
 //    reconcile sends and keeps the same, rival included; one that
 //    reconciles before each observation and sends nothing keeps the same,
@@ -3059,7 +3076,6 @@ fn generated_scenarios_keep_the_replay_rules() {
 // The same scenarios with the rival checks kept on after the Hub rolls
 // back, loses a record or withholds a read.
 #[test]
-#[ignore = "how a reader keeps rivals across a misbehaving Hub is still open"]
 fn generated_scenarios_keep_rivals_across_a_misbehaving_hub() {
     let mut by_property = HashMap::<String, Vec<String>>::new();
     for why in seeds(true).into_iter().filter_map(Result::err) {
@@ -3552,15 +3568,19 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         if pick == 20 {
             continue;
         }
-        // Property 1, the held rival and `Choice`; property 2, proven
-        // acceptance, once B acts on it.
+        // Property 1, the held rival: it and its upload clear only by the
+        // reader's choice, whatever the Hub serves or confirms.
+        if before.rival().is_some()
+            && (before.rival(), before.intent()) != (after.rival(), after.intent())
+        {
+            broken(seed, &log, "a held rival or its upload changed");
+        }
+        // Property 1, `Choice`; property 2, proven acceptance, once B acts
+        // on it.
         let acted = done_now.is_some();
         if let Some(intent) = after.intent().filter(|_| acted) {
-            if before.rival().is_some() && after.rival().is_none() {
-                broken(seed, &log, "a held rival was lost while the upload stayed");
-            }
             let upload = history.learn(&intent.envelope);
-            if history.proves(verified, epoch_of(&roster), upload) {
+            if after.rival().is_none() && history.proves(verified, epoch_of(&roster), upload) {
                 broken(
                     seed,
                     &log,
@@ -3581,15 +3601,31 @@ fn scenario(seed: u64, strict: bool) -> Reached {
             .last()
             .map(|(envelope, _)| envelope)
             .or(before.intent().map(|intent| &intent.envelope));
-        if let Some(rival) = before.rival().filter(|_| after.intent().is_none())
-            && let Some(envelope) = last
-            && precise
-            && history.competes(rival.digest, sha256(envelope))
-        {
-            broken(
-                seed,
-                &log,
-                "a competing rival was lost as the upload cleared",
+        // SPEC-REPLAY-1: a stop refuses the reply. The journal keeps only
+        // what signed evidence proves about B's own upload: its
+        // confirmation, and its observation on the upload's own line.
+        let stopped = matches!(
+            done_now,
+            Some(Done::Verdict(Ok(Verdict::Conflict
+                | Verdict::Regression
+                | Verdict::Absent)))
+        );
+        if stopped {
+            let own = before
+                .intent()
+                .map(|intent| history.learn(&intent.envelope))
+                .map(|upload| history.line(upload))
+                .unwrap_or_default();
+            let observed = after.observed().map(|seen| seen.digest);
+            if after.rival() != before.rival()
+                || (observed != seen && !observed.is_some_and(|seen| own.contains(&seen)))
+                || (after.intent().is_some() && after.intent() != before.intent())
+            {
+                broken(seed, &log, "a refused reply changed the journal");
+            }
+            reach(
+                "a refused reply leaves the journal as it was",
+                after == before,
             );
         }
         if let Some(intent) = before.intent().filter(|_| after.intent().is_none()) {
