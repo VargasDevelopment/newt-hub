@@ -43,6 +43,7 @@ fn subkey(nvs_key: &[u8; 32], purpose: Purpose) -> Result<Zeroizing<[u8; 32]>, E
 }
 
 /// Seal `plaintext` in place and write the canonical record to `output`.
+#[inline(never)]
 pub fn seal<'a>(
     entropy: &mut NetworkEntropy<impl TryCryptoRng>,
     nvs_key: &[u8; 32],
