@@ -169,6 +169,14 @@ pub struct Net {
     pub lose_replies: usize,
     // Answer with these bytes instead of the Hub's reply.
     pub forged: Option<Vec<u8>>,
+    // Serve this many replies honestly before forging.
+    pub forge_after: usize,
+    // When set, the faults above apply only to this operation.
+    pub faulty: Option<Operation>,
+    // Each replaces the Hub's store right after the next request of its
+    // operation is served, in order: a change landing between two of a
+    // reader's requests.
+    pub hooks: VecDeque<(Operation, MemoryStorage)>,
 }
 
 impl Net {
@@ -193,6 +201,9 @@ impl Net {
             fail_before: 0,
             lose_replies: 0,
             forged: None,
+            forge_after: 0,
+            faulty: None,
+            hooks: VecDeque::new(),
         }
     }
 
@@ -233,11 +244,12 @@ impl Net {
 impl Transport for Net {
     fn post(&mut self, operation: Operation, body: &[u8]) -> Result<Vec<u8>, Failure> {
         let challenge = operation == Operation::Challenge;
+        let targeted = self.faulty.is_none_or(|faulty| faulty == operation);
         if !challenge {
             // Grant (17 B), challenge (34 B) and signature (66 B) wrap the request.
             self.requests
                 .push(body[1 + 17 + 34..body.len() - 66].to_vec());
-            if self.fail_before > 0 {
+            if targeted && self.fail_before > 0 {
                 self.fail_before -= 1;
                 return Err(Failure::Retryable);
             }
@@ -254,12 +266,24 @@ impl Transport for Net {
             self.challenges.push(reply[3..].try_into().unwrap());
             return Ok(reply);
         }
+        if self
+            .hooks
+            .front()
+            .is_some_and(|(after, _)| *after == operation)
+            && let Some((_, next)) = self.hooks.pop_front()
+        {
+            *self.store.0.borrow_mut() = next;
+        }
         self.replies.push(reply.clone());
-        if self.lose_replies > 0 {
+        if targeted && self.lose_replies > 0 {
             self.lose_replies -= 1;
             return Err(Failure::Retryable);
         }
-        Ok(self.forged.clone().unwrap_or(reply))
+        if targeted && self.forge_after > 0 {
+            self.forge_after -= 1;
+            return Ok(reply);
+        }
+        Ok(self.forged.clone().filter(|_| targeted).unwrap_or(reply))
     }
 
     fn pause(&mut self, seconds: u64) {

@@ -4,6 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    string::String,
     vec::Vec,
 };
 
@@ -173,6 +174,46 @@ impl DurableRoster {
         Ok(self.snapshot.find(head)?)
     }
 
+    /// The durable signed successor at `version`, if the chain reaches it.
+    pub fn successor(&self, version: u64) -> Result<Option<&[u8]>> {
+        self.active()?;
+        let index = version
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok());
+        Ok(index
+            .and_then(|index| self.snapshot.chain.get(index))
+            .map(Vec::as_slice))
+    }
+
+    /// One book's saved sync journal, read up to `limit` bytes.
+    pub(crate) fn journal(&self, book: &[u8; 16], limit: usize) -> Result<Option<Vec<u8>>> {
+        self.active()?;
+        let file = match File::open(self.directory.join(journal_name(book))) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Replace one book's sync journal under this handle's lock. As with
+    /// the snapshot, a failure after the rename leaves the installed bytes
+    /// unknown, so the handle stays disabled until a reopen syncs the
+    /// directory: nothing is sent from an unconfirmed journal.
+    pub(crate) fn save_journal(&mut self, book: &[u8; 16], bytes: &[u8]) -> Result<()> {
+        self.active()?;
+        self.uncertain = true;
+        let name = journal_name(book);
+        replace(&self.directory, &name, &(name.clone() + ".next"), bytes)?;
+        self.uncertain = false;
+        Ok(())
+    }
+
     pub fn status(&self, head: &Hash) -> Result<Observation> {
         if self.frozen()? {
             return Ok(Observation::Frozen);
@@ -229,6 +270,16 @@ impl DurableRoster {
     }
 }
 
+fn journal_name(book: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = String::from("book-");
+    for byte in book {
+        name.push(char::from(HEX[usize::from(byte >> 4)]));
+        name.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    name
+}
+
 /// Replace `name` with `bytes` through `next`: write and sync, rename, sync
 /// the directory, then read the installed file back.
 pub(crate) fn replace(directory: &Path, name: &str, next: &str, bytes: &[u8]) -> Result<()> {
@@ -238,7 +289,7 @@ pub(crate) fn replace(directory: &Path, name: &str, next: &str, bytes: &[u8]) ->
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(next, &path)?;
-    File::open(directory)?.sync_all()?;
+    sync_directory(directory)?;
     let mut installed = Vec::new();
     File::open(path)?
         .take((bytes.len() + 1) as u64)
@@ -247,6 +298,33 @@ pub(crate) fn replace(directory: &Path, name: &str, next: &str, bytes: &[u8]) ->
         return Err(StoreError::Corrupt);
     }
     Ok(())
+}
+
+fn sync_directory(directory: &Path) -> Result<()> {
+    #[cfg(feature = "test-faults")]
+    if faults::DIRECTORY_SYNC.replace(false) {
+        return Err(io::Error::other("injected directory sync failure").into());
+    }
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+/// Failure injection for this crate's host tests only, not API. Only
+/// `--all-features` test builds enable `test-faults`; the device and server
+/// crates never do.
+#[cfg(feature = "test-faults")]
+#[doc(hidden)]
+pub mod faults {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        pub(super) static DIRECTORY_SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fail this thread's next directory sync, after its rename.
+    pub fn fail_next_directory_sync() {
+        DIRECTORY_SYNC.set(true);
+    }
 }
 
 impl Snapshot {

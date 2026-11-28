@@ -1,3 +1,9 @@
 [workspace]
 members = ["crates/hub-protocol", "crates/hub-server"]
 resolver = "3"
+
+# Debug builds keep this workspace's own checks but optimize dependencies:
+# unoptimized ECDSA makes the generated replay scenarios too slow to run in
+# useful numbers.
+[profile.dev.package."*"]
+opt-level = 2
