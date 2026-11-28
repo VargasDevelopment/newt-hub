@@ -2806,7 +2806,8 @@ impl History {
         let Some(origin) = revision(&start) else {
             return false;
         };
-        let (mut at, mut end, mut dropped) = (origin, start, false);
+        // An observed drop stands until a later entry replaces it.
+        let (mut at, mut end, mut dropped) = (origin, start, self.records[&start].dropped);
         for sig in entries.filter(|sig| sig.epoch > made) {
             let Some(source) = revision(&sig.source) else {
                 return false;
@@ -3239,6 +3240,8 @@ fn the_model_refuses_what_the_walk_refuses() {
     assert!(!refuses(&observed, None, None));
     let dropped = model(&[(1, 1, 0, None), (2, 2, 1, Some(1))], &[(1, 1, 2, true)]);
     assert!(!refuses(&dropped, Some(1), None));
+    // Observing the drop itself keeps it standing for a later absence.
+    assert!(!refuses(&dropped, Some(2), None));
 }
 
 /// Every case the generator must reach.
