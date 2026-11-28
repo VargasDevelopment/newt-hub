@@ -696,6 +696,65 @@ fn a_migrated_base_reseals_the_saved_locator_after_the_key_is_retired() {
     }
 }
 
+// SPEC-REPLAY-3 rule 4: a signed drop of the saved base holds the upload
+// by the adopted chain alone, whichever read comes first. Copies of B hold
+// one unsent upload over a base that a rotation then drops. One reconciles
+// before it observes the drop, one observes first, and one observes first
+// and reconciles only after A re-uploads over the drop. Each gives the
+// reader's choice, and all end with the same journal: the upload kept, no
+// rival copied, the observation on A's re-upload.
+#[test]
+fn a_signed_drop_holds_the_upload_whichever_read_comes_first() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (dir, mut first) = world.reader();
+    world.write(book, &locator(0), 1);
+    assert_eq!(world.b(&mut first, 0).observe(&book), Ok(Verdict::New));
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut first, 0)
+        .upload(&mut fresh(1), &book, &locator(1));
+    assert_eq!(upload, Err(Error::Pending));
+    world.fault(Operation::RecordCas, 0, 0);
+    let intent = world.b(&mut first, 0).journal(&book).unwrap();
+    let [(_observed, mut observed), (_late, mut late)] =
+        [(); 2].map(|()| copy_reader(&world, &dir));
+    world.remove(C, &BOOKS, &[book]);
+
+    let observe = |world: &mut World, roster: &mut DurableRoster| world.b(roster, 1).observe(&book);
+    let reconcile = |world: &mut World, roster: &mut DurableRoster| {
+        world.b(roster, 1).reconcile(&mut fresh(2), &book)
+    };
+    let choice = Ok(Some(Settle::Choice));
+    assert_eq!(reconcile(&mut world, &mut first), choice);
+    assert_eq!(observe(&mut world, &mut first), Ok(Verdict::Dropped));
+    assert_eq!(observe(&mut world, &mut observed), Ok(Verdict::Dropped));
+    assert_eq!(reconcile(&mut world, &mut observed), choice);
+    assert_eq!(observe(&mut world, &mut late), Ok(Verdict::Dropped));
+    world.write(book, &locator(0), 3);
+    for roster in [&mut late, &mut first, &mut observed] {
+        assert_eq!(reconcile(&mut world, roster), choice);
+    }
+    let journals = [first, observed, late].map(|mut roster| {
+        assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Successor));
+        world.b(&mut roster, 1).journal(&book).unwrap()
+    });
+    assert_eq!(journals[0].intent(), intent.intent());
+    assert_eq!(journals[0].rival(), None);
+    assert_eq!(
+        journals[0].observed().map(|seen| seen.digest),
+        world.record(&book).map(|record| record.digest)
+    );
+    assert!(
+        journals.iter().all(|journal| *journal == journals[0]),
+        "{journals:#?}"
+    );
+    // The rotation starts a new request log: only A's re-upload was sent.
+    let reupload = world.record(&book).unwrap().envelope;
+    assert_eq!(world.sent(), [reupload]);
+}
+
 // TEST-S6-02 and TEST-S6-04. A competing edit, before or after a rotation,
 // and a signed drop of the base go to reader choice; nothing is sent, and
 // the competing edit is held beside the unmoved observation. The drop
@@ -2585,12 +2644,13 @@ impl Rng {
     }
 }
 
-/// One record of a book's true history: its base, its revision, and
-/// whether it is a signed drop.
+/// One record of a book's true history: its base, its revision, the
+/// epoch it was made in, and whether it is a signed drop.
 #[derive(Clone, Copy, Debug)]
 struct Rec {
     base: Option<Hash>,
     revision: u64,
+    epoch: u64,
     dropped: bool,
 }
 
@@ -2639,6 +2699,7 @@ impl History {
             Rec {
                 base: base.map(|digest| digest.try_into().unwrap()),
                 revision,
+                epoch,
                 dropped: false,
             }
         });
@@ -2723,28 +2784,51 @@ impl History {
     }
 
     /// Whether B, its observation at `observed` and its roster at `epoch`,
-    /// refuses `record` by SPEC-REPLAY-1: at or below where the signed
-    /// path from the observation ends, or at its start, with another
-    /// digest, or at the next revision over another base.
-    fn refuses(&self, observed: Option<Hash>, epoch: u64, record: Hash) -> bool {
-        let Some(mut end) = observed else {
+    /// refuses a reply by SPEC-REPLAY-1: `record`, or with none an
+    /// absence. B walks the book's signed entries made after the
+    /// observation, or with none from the earliest entry, following each
+    /// edge, going on past a gap and stopping at a drop. A conflicting entry
+    /// on the path refuses any reply. Otherwise a record is refused at or
+    /// below where the path ends, or at its start, with another digest, or
+    /// at the next revision over another base; an absence is refused unless
+    /// the path ends at a drop.
+    fn refuses(&self, observed: Option<Hash>, epoch: u64, record: Option<Hash>) -> bool {
+        let entries = self.signed.iter().filter(|sig| sig.epoch <= epoch);
+        let after = |seen: &Hash| self.records.get(seen).map(|rec| rec.epoch);
+        let start = match observed {
+            Some(seen) => after(&seen).map(|made| (seen, made)),
+            None => entries.clone().next().map(|first| (first.source, 0)),
+        };
+        let Some((start, made)) = start else {
             return false;
         };
-        let origin = self.records.get(&end).map(|rec| rec.revision);
-        while let Some(sig) = self
-            .signed
-            .iter()
-            .find(|sig| sig.source == end && sig.epoch <= epoch)
-        {
-            end = sig.out;
+        let revision = |digest: &Hash| self.records.get(digest).map(|rec| rec.revision);
+        let Some(origin) = revision(&start) else {
+            return false;
+        };
+        let (mut at, mut end, mut dropped) = (origin, start, false);
+        for sig in entries.filter(|sig| sig.epoch > made) {
+            let Some(source) = revision(&sig.source) else {
+                return false;
+            };
+            if sig.source != end && source <= at {
+                return true;
+            }
+            (at, end, dropped) = (source + 1, sig.out, sig.dropped);
+            if dropped {
+                break;
+            }
         }
-        let (Some(rec), Some(last)) = (self.records.get(&record), self.records.get(&end)) else {
+        let Some(record) = record else {
+            return !dropped;
+        };
+        let Some(rec) = self.records.get(&record) else {
             return false;
         };
         record != end
-            && (rec.revision <= last.revision
-                || Some(rec.revision) == origin
-                || (rec.revision == last.revision + 1 && rec.base != Some(end)))
+            && (rec.revision <= at
+                || rec.revision == origin
+                || (rec.revision == at + 1 && rec.base != Some(end)))
     }
 
     /// Whether B, its roster at `epoch`, verified `upload` accepted: it
@@ -2789,6 +2873,7 @@ fn rotate(world: &mut World, histories: &mut [History], drops: &[Id]) {
             let rec = Rec {
                 base: Some(source.digest),
                 revision: history.records[&source.digest].revision + 1,
+                epoch,
                 dropped,
             };
             history.records.insert(target.digest, rec);
@@ -2806,9 +2891,10 @@ fn rotate(world: &mut World, histories: &mut [History], drops: &[Id]) {
 
 /// What B's transport carried, judged when it happened.
 enum Seen {
-    /// A live record B could open, as its roster and key then stood, with
-    /// B's observation before the action and its roster epoch then.
-    Read(Vec<u8>, Option<Hash>, u64),
+    /// A live record B could open, as its roster and key then stood, or
+    /// None for the Hub's absence, with B's observation before the action
+    /// and its roster epoch then.
+    Read(Option<Vec<u8>>, Option<Hash>, u64),
     /// A send, with B's roster epoch then.
     Send(Vec<u8>, u64),
 }
@@ -2836,8 +2922,14 @@ impl Transport for Watched<'_> {
         let reply = self.net.post(operation, body)?;
         if operation == Operation::RecordRead {
             let (_copy, roster) = copy_roster(self.dir, &self.collection);
-            if client::open_position(&roster, &self.key, &self.book, &reply).is_ok() {
-                let read = Seen::Read(reply.clone(), self.observed, epoch_of(&roster));
+            let shown = if reply == [0xf6] {
+                Some(None)
+            } else {
+                let opened = client::open_position(&roster, &self.key, &self.book, &reply);
+                opened.is_ok().then(|| Some(reply.clone()))
+            };
+            if let Some(shown) = shown {
+                let read = Seen::Read(shown, self.observed, epoch_of(&roster));
                 self.seen.push(read);
             }
         }
@@ -2980,12 +3072,13 @@ impl Verified {
     fn take(&mut self, history: &mut History, seen: &[Seen]) -> Result<(), String> {
         for seen in seen {
             match seen {
-                Seen::Read(envelope, observed, epoch) => {
+                Seen::Read(Some(envelope), observed, epoch) => {
                     let record = history.learn(envelope);
-                    if !history.refuses(*observed, *epoch, record) {
+                    if !history.refuses(*observed, *epoch, Some(record)) {
                         self.read.insert(record);
                     }
                 }
+                Seen::Read(None, ..) => {}
                 Seen::Send(envelope, epoch) => {
                     let send = history.learn(envelope);
                     let ancestry = history.ancestry(send);
@@ -3060,8 +3153,96 @@ struct Shadow {
 
 type Reached = HashMap<&'static str, usize>;
 
+// The model check refuses what B's walk refuses (SPEC-REPLAY-1), so a
+// refused reply never counts as verified and cannot hide a bug. One case
+// per walk rule: a fresh reader starts from the earliest entry, a gap is
+// walked past, a conflicting entry refuses any reply, and an absence after
+// an observation is refused unless the path ends at a drop. Each was
+// accepted before the model walked as B does. Negative controls: the next
+// record over where each path ends, and an absence at a drop, are not
+// refused.
+#[test]
+fn the_model_refuses_what_the_walk_refuses() {
+    // Records as (digest, revision, epoch, base); entries as (epoch,
+    // source, out, dropped).
+    let model = |records: &[(u8, u64, u64, Option<u8>)], signed: &[(u64, u8, u8, bool)]| {
+        let mut history = History::of(BOOKS[0]);
+        for &(digest, revision, epoch, base) in records {
+            let base = base.map(|base| [base; 32]);
+            let dropped = signed.iter().any(|sig| sig.2 == digest && sig.3);
+            let rec = Rec {
+                base,
+                revision,
+                epoch,
+                dropped,
+            };
+            history.records.insert([digest; 32], rec);
+        }
+        for &(epoch, source, out, dropped) in signed {
+            let (source, out) = ([source; 32], [out; 32]);
+            history.signed.push(Sig {
+                epoch,
+                source,
+                out,
+                dropped,
+            });
+        }
+        history
+    };
+    let refuses = |history: &History, observed: Option<u8>, record: Option<u8>| {
+        history.refuses(observed.map(|seen| [seen; 32]), 1, record.map(|r| [r; 32]))
+    };
+    // A fresh reader: A's first revision migrated, then another first
+    // revision.
+    let fresh = model(
+        &[
+            (1, 1, 0, None),
+            (2, 2, 1, Some(1)),
+            (3, 3, 1, Some(2)),
+            (9, 1, 1, None),
+        ],
+        &[(1, 1, 2, false)],
+    );
+    assert!(refuses(&fresh, None, Some(9)));
+    assert!(!refuses(&fresh, None, Some(3)));
+    // A gap: B observed revision 1, A wrote 2 and 3, and 3 migrated to 4.
+    let gap = model(
+        &[
+            (1, 1, 0, None),
+            (2, 2, 0, Some(1)),
+            (3, 3, 0, Some(2)),
+            (4, 4, 1, Some(3)),
+            (5, 5, 1, Some(4)),
+            (8, 3, 1, Some(2)),
+        ],
+        &[(1, 3, 4, false)],
+    );
+    assert!(refuses(&gap, Some(1), Some(8)));
+    assert!(!refuses(&gap, Some(1), Some(5)));
+    // A conflict: B observed revision 2, the rotation migrated another.
+    let conflict = model(
+        &[
+            (1, 1, 0, None),
+            (2, 2, 0, Some(1)),
+            (7, 2, 0, Some(1)),
+            (6, 3, 1, Some(7)),
+            (5, 4, 1, Some(6)),
+        ],
+        &[(1, 7, 6, false)],
+    );
+    assert!(refuses(&conflict, Some(2), Some(5)));
+    assert!(!refuses(&conflict, Some(7), Some(5)));
+    // An absence: after an observation it is refused, unless a signed drop
+    // ends the path.
+    let observed = model(&[(1, 1, 0, None)], &[]);
+    assert!(refuses(&observed, Some(1), None));
+    assert!(!refuses(&observed, None, None));
+    let dropped = model(&[(1, 1, 0, None), (2, 2, 1, Some(1))], &[(1, 1, 2, true)]);
+    assert!(!refuses(&dropped, Some(1), None));
+}
+
 /// Every case the generator must reach.
-const CASES: [&str; 27] = [
+const CASES: [&str; 28] = [
     "reseal",
     "reseal over a standing drop",
     "Hub behind",
@@ -3089,6 +3270,7 @@ const CASES: [&str; 27] = [
     "Hub rollback",
     "a refused reply leaves the journal as it was",
     "a refused reply in reconcile",
+    "other order over an unobserved drop of the base",
 ];
 
 // A model check of SPEC-REPLAY-1 and 3 as safety properties over the true
@@ -3230,12 +3412,13 @@ fn scenario(seed: u64, strict: bool) -> Reached {
     // it does not, two first revisions, an upload that fails until a
     // rotation migrates its base, an accepted upload with its reply lost
     // that A then edits over (before or after B observes it), a held rival
-    // whose record a Hub rolls back or loses, and an upload over a standing
-    // drop that a later rotation carries. Past the random picks: 16 B
+    // whose record a Hub rolls back or loses, an upload over a standing
+    // drop that a later rotation carries, and an unsent upload whose base a
+    // rotation drops before B observes it. Past the random picks: 16 B
     // observes, 17 B uploads and every send fails, 18 a rotation keeps the
     // books, 19 B reconciles, 21 B uploads and every reply is lost, 23 a
     // rotation drops the first book.
-    let opening: &[u64] = match rng.below(9) {
+    let opening: &[u64] = match rng.below(10) {
         0 => &[0, 16],
         1 => &[0],
         2 => &[0, 15, 0],
@@ -3244,7 +3427,8 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         5 => &[0, 16, 21, 16, 0, 16, 19],
         6 => &[0, 16, 17, 0, 19, 14, 19],
         7 => &[0, 16, 17, 0, 19, 15, 19],
-        _ => &[0, 16, 23, 16, 17, 18, 19],
+        8 => &[0, 16, 23, 16, 17, 18, 19],
+        _ => &[0, 16, 17, 23, 19],
     };
     let mut adopted = 0;
     for index in 0..20 {
@@ -3426,7 +3610,13 @@ fn scenario(seed: u64, strict: bool) -> Reached {
                     "held rival outlives its record",
                     rival.is_some() && rival != live,
                 );
-                let clean = calm && !stale && faults == (0, 0) && hooks.is_empty();
+                // A scripted step is clean too when nothing faults it.
+                let clean = !held
+                    && !unread
+                    && failed.is_none()
+                    && !stale
+                    && faults == (0, 0)
+                    && hooks.is_empty();
                 let entropy = rng.below(1 << 32);
                 // Property 3: the shadow takes this book's clean observations
                 // and reconciles in the other order; anything else ends it.
@@ -3477,6 +3667,14 @@ fn scenario(seed: u64, strict: bool) -> Reached {
                             (before, alt, done.unwrap(), journal(world, roster, &book))
                         })
                     });
+                let unobserved = histories[b]
+                    .signed
+                    .iter()
+                    .any(|sig| sig.dropped && Some(sig.source) == seen);
+                reach(
+                    "other order over an unobserved drop of the base",
+                    alternative.is_some() && before.intent().is_some() && unobserved,
+                );
                 if act == Act::Upload && before.intent().is_none() {
                     verifieds[b] = Verified {
                         sealed: epoch_of(&roster),
@@ -3688,13 +3886,14 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         // SPEC-REPLAY-1: a stop refuses the reply, whichever action read
         // it. The journal keeps only what signed evidence proves about B's
         // own upload, its confirmation and its observation on the upload's
-        // own line, and a reseal that does not build on the refused record.
+        // own line, and a reseal that does not build on the refused record
+        // (after a refused absence, one over a base).
         let refused = seen_now
             .iter()
             .rev()
             .find_map(|seen| match seen {
-                Seen::Read(envelope, observed, epoch) => {
-                    let record = history.learn(envelope);
+                Seen::Read(reply, observed, epoch) => {
+                    let record = reply.as_ref().map(|envelope| history.learn(envelope));
                     Some(history.refuses(*observed, *epoch, record).then_some(record))
                 }
                 Seen::Send(..) => None,
@@ -3719,7 +3918,7 @@ fn scenario(seed: u64, strict: bool) -> Reached {
                     Some(intent) != before.intent()
                         && (stopped || {
                             let upload = history.learn(&intent.envelope);
-                            history.records[&upload].base == refused
+                            refused == Some(history.records[&upload].base)
                         })
                 })
             {

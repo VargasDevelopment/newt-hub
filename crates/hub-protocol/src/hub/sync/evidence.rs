@@ -464,22 +464,20 @@ fn weigh(evidence: &Evidence) -> Judgement {
 }
 
 /// SPEC-REPLAY-3 rule 4's one test of a competing live record, the same
-/// for every action and order. Only a record the observation judged and
-/// did not refuse can compete, so none does while a signed drop or
-/// conflict on the path decides first: that choice rests on the adopted
-/// chain alone. It competes unless it is older than the upload, is the
-/// upload or where its clean signed edges lead or a direct successor of
-/// either, or is the live base its clean signed edges lead to. Revisions
-/// rise along a history, so anything older is the base's past or a
-/// regression, never a rival.
+/// for every action and order. None competes while a signed drop or
+/// conflict under the saved base (for a first revision, on the upload's
+/// own walk) decides: that choice rests on the adopted chain alone, which
+/// never moves with the observation. Otherwise a record competes unless it
+/// is older than the upload, is the upload or where its clean signed edges
+/// lead or a direct successor of either, or is the live base its clean
+/// signed edges lead to. Revisions rise along a history, so anything older
+/// is the base's past or a regression, never a rival.
 fn competing(evidence: &Evidence, saved: &Saved) -> Option<Observed> {
     let Shown::Record(live, binding) = evidence.shown else {
         return None;
     };
-    if evidence
-        .path
-        .is_some_and(|(walk, _)| walk.dropped || walk.conflict)
-    {
+    let signed = saved.base.as_ref().map_or(&saved.walk, |(walk, _)| walk);
+    if signed.dropped || signed.conflict {
         return None;
     }
     let upload = &saved.upload;
@@ -2025,11 +2023,13 @@ mod tests {
         }
     }
 
-    // A signed drop on the path decides first, and its choice rests on the
-    // adopted chain alone: whatever the read shows, no live record is held
-    // as a rival, so every read and action leaves the same journal. A reply
-    // that conflicts with the drop is still judged, and refused. Negative
-    // control: the same re-upload over a clean path is held.
+    // A signed drop of the saved base decides rule 4, and its choice rests
+    // on the adopted chain alone: whatever the read shows, before or after
+    // the observation reaches the drop, no live record is held as a rival,
+    // so every read and action leaves the same journal. A reply that
+    // conflicts with the drop is still judged, and refused. Negative
+    // control: after the same observation, the re-upload over a clean base
+    // is held.
     #[test]
     fn a_reply_after_a_signed_drop_is_judged_and_never_held() {
         let dropped = Walk {
@@ -2040,24 +2040,36 @@ mod tests {
             dropped: true,
             ..Walk::from(1, D[0])
         };
-        let evidence = |walk: Walk, shown| Evidence {
+        let evidence = |path: Walk, base: Walk, shown| Evidence {
             saved: Some(Saved {
-                base: Some((walk, checkpoint(1, 1))),
+                base: Some((base, checkpoint(1, 1))),
                 ..saved(2, D[1], Some(D[0]))
             }),
-            ..evidence(1, Some(walk), shown, saved(2, D[1], Some(D[0])))
+            ..evidence(1, Some(path), shown, saved(2, D[1], Some(D[0])))
         };
         let reupload = live(3, D[3], Some(D[2]));
-        for (shown, verdict) in [
-            (record(drop(2, D[2], D[0])), Verdict::Dropped),
-            (record(reupload), Verdict::Dropped),
-            (Shown::Withheld, Verdict::Dropped),
-            (Shown::Failed(Error::Pending), Verdict::Dropped),
-            (record(live(2, D[3], Some(D[0]))), Verdict::Conflict),
-            (record(live(3, D[3], Some(D[0]))), Verdict::Conflict),
+        let at_drop = Walk::from(2, D[2]);
+        for (path, shown, verdict) in [
+            (dropped, record(drop(2, D[2], D[0])), Ok(Verdict::Dropped)),
+            (dropped, record(reupload), Ok(Verdict::Dropped)),
+            (dropped, Shown::Withheld, Ok(Verdict::Dropped)),
+            (dropped, Shown::Failed(Error::Pending), Ok(Verdict::Dropped)),
+            (
+                dropped,
+                record(live(2, D[3], Some(D[0]))),
+                Ok(Verdict::Conflict),
+            ),
+            (
+                dropped,
+                record(live(3, D[3], Some(D[0]))),
+                Ok(Verdict::Conflict),
+            ),
+            (at_drop, record(drop(2, D[2], D[0])), Ok(Verdict::Repeat)),
+            (at_drop, record(reupload), Ok(Verdict::Successor)),
+            (at_drop, Shown::Failed(Error::Pending), Err(Error::Pending)),
         ] {
-            let judgement = judge(&evidence(dropped, shown));
-            assert_eq!(judgement.decision.verdict, Ok(verdict), "{shown:?}");
+            let judgement = judge(&evidence(path, dropped, shown));
+            assert_eq!(judgement.decision.verdict, verdict, "{shown:?}");
             assert_eq!(judgement.rival, None, "{shown:?}");
             assert!(
                 matches!(
@@ -2067,8 +2079,7 @@ mod tests {
                 "{shown:?}"
             );
         }
-        let clean = Walk::from(2, D[2]);
-        let held = judge(&evidence(clean, record(reupload))).rival;
+        let held = judge(&evidence(at_drop, Walk::from(1, D[0]), record(reupload))).rival;
         assert_eq!(held.map(|rival| rival.digest), Some(D[3]));
     }
 
