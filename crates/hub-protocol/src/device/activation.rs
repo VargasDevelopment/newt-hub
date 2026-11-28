@@ -304,7 +304,6 @@ pub struct Activation<J, K> {
 
 impl<J: Journal, K: SealingKey> Activation<J, K> {
     /// Restore from the durable journal alone. Nothing volatile is consulted.
-    #[inline(never)]
     pub fn restore(journal: J, key: K) -> (Self, Restored) {
         let mut activation = Self {
             journal, key, status: Status::Off, sealed: [0; MAX_RECORD], sealed_len: 0, uncertain: false,
