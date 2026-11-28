@@ -1,5 +1,7 @@
 #![cfg(all(feature = "client-crypto", feature = "host-verify"))]
 
+#[path = "support/passage.rs"]
+mod passage;
 #[allow(dead_code)]
 mod support;
 
@@ -10,6 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use passage::{Book, Fault, Layout, Spot, Store};
 use support::hub::*;
 
 use newt_hub_protocol::{
@@ -18,7 +21,10 @@ use newt_hub_protocol::{
         Hash, Id, Operation,
         client::{self, Binding, Client, Error, Failure, Outcome, Position, Transport},
         storage::{Record, Storage, Transaction},
-        sync::{Journal, Session},
+        sync::{
+            Boot, Journal, Locator, MAX_ATTEMPTS, Passage, Prompt, Reader, Reason, Resolved,
+            Session, identity,
+        },
     },
     record::{Settle, Verdict},
     roster::{Checkpoint, P256, VerifiedRoster, durable::DurableRoster},
@@ -4002,4 +4008,474 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         }
     }
     reached
+}
+
+// TEST-S8-01. A locator names the passage, not the page: captured from a
+// page on one layout it restores that passage on another, deep in a book
+// of many spine items, with quotes in mixed scripts kept within 82 bytes.
+// Negative control: the page number from the first layout shows another
+// passage on the second.
+#[test]
+fn a_locator_restores_the_same_passage_across_layouts() {
+    let book = Book::generated(300, "text", 1);
+    let (small, large) = (Layout(150), Layout(400));
+    for spine in [0, 7, 150, 287, 299] {
+        for page in 0..book.chapters[spine].1.len().div_ceil(large.0) {
+            let shown = large.start(spine, page);
+            let locator = book.capture(shown);
+            let restored = book.resolve(&Locator::decode(&locator).unwrap());
+            assert_eq!(restored, Resolved::Exact(shown));
+            assert!(book.quote(shown).len() <= 82);
+            assert_eq!(page > 0, !small.shows(small.start(spine, page), shown));
+        }
+    }
+}
+
+// TEST-S8-01 and SPEC-RECORD-1. Restore checks book, spine, text model,
+// length and anchor. A drifted chapter recovers its passage by a unique
+// quote, a quote the chapter repeats gives only a labelled approximation,
+// and another edition or an invalid locator is refused.
+#[test]
+fn restore_checks_the_locator_then_recovers_or_labels_drift() {
+    let book = Book::generated(40, "text", 2);
+    let resolve = |book: &Book, bytes: &[u8]| book.resolve(&Locator::decode(bytes).unwrap());
+    let spot = Spot {
+        spine: 30,
+        offset: 7,
+    };
+    let refrain = book.refrain(30, 0);
+    let (locator, repeated) = (book.capture(spot), book.capture(refrain));
+    assert_eq!(resolve(&book, &locator), Resolved::Exact(spot));
+    assert_eq!(resolve(&book, &repeated), Resolved::Exact(refrain));
+
+    let mut drifted = book.clone();
+    drifted.drift(30, 0, "a few new words ");
+    let moved = |spot: Spot| Spot {
+        offset: spot.offset + 16,
+        ..spot
+    };
+    assert_eq!(
+        resolve(&drifted, &locator),
+        Resolved::Recovered(moved(spot))
+    );
+    assert!(matches!(
+        resolve(&drifted, &repeated),
+        Resolved::Approximate(near) if near != moved(refrain)
+    ));
+
+    assert_eq!(
+        resolve(&Book::generated(40, "part", 2), &locator),
+        Resolved::Refused
+    );
+    let fields = Locator::decode(&locator).unwrap();
+    for invalid in [
+        Locator {
+            offset: fields.length + 1,
+            ..fields
+        },
+        Locator {
+            text_model: 2,
+            ..fields
+        },
+        Locator {
+            spine: 40,
+            ..fields
+        },
+    ] {
+        assert_eq!(book.resolve(&invalid), Resolved::Refused);
+    }
+}
+
+/// A's record of `book` at `spot` in `text`, observed by B as `verdict`.
+fn offer(
+    world: &mut World,
+    roster: &mut DurableRoster,
+    (book, text, spot): (Id, &Book, Spot),
+    verdict: Verdict,
+    seed: u64,
+) -> Hash {
+    let digest = world.write(book, &text.capture(spot), seed);
+    assert_eq!(world.b(roster, 0).observe(&book), Ok(verdict));
+    digest
+}
+
+fn prompt(roster: &mut DurableRoster, book: Id, text: &Book) -> Option<Prompt<Spot>> {
+    Reader { roster }.prompt(&book, text).unwrap()
+}
+
+fn answer(roster: &mut DurableRoster, book: Id, approve: bool, text: &Book, progress: &Store) {
+    Reader { roster }
+        .answer(&book, approve, text, progress)
+        .unwrap();
+}
+
+fn boot(roster: &mut DurableRoster, book: Id, text: &Book, progress: &mut Store) -> Boot {
+    Reader { roster }.boot(&book, text, progress).unwrap()
+}
+
+fn plain(position: Spot) -> Option<Prompt<Spot>> {
+    Some(Prompt {
+        position,
+        approximate: false,
+        gap: false,
+        choice: false,
+    })
+}
+
+// TEST-S8-01 and SPEC-REPLAY-2. The offer is journaled with its
+// observation before the prompt and the approval before the reboot, so
+// both survive a cut, and nothing moves before approval. The reader boot
+// applies once: after a cut between the durable commit and the stage
+// clearing, the matching apply identity retires the stage with no second
+// apply, and the record is never offered again.
+#[test]
+fn an_accepted_position_applies_once_across_cuts() {
+    let book = BOOKS[0];
+    let text = Book::generated(300, "text", 3);
+    let remote = Spot {
+        spine: 287,
+        offset: 120,
+    };
+    let mut world = World::new();
+    let (dir, mut roster) = world.reader();
+    let mut progress = Store::at(Spot {
+        spine: 2,
+        offset: 40,
+    });
+    let local = progress.record;
+    let digest = offer(
+        &mut world,
+        &mut roster,
+        (book, &text, remote),
+        Verdict::New,
+        1,
+    );
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(prompt(&mut roster, book, &text), plain(remote));
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+    assert_eq!(progress.record, local);
+
+    answer(&mut roster, book, true, &text, &progress);
+    let staged = fs::read(journal_path(&dir, &book)).unwrap();
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    let apply = identity(&book, &digest, &text.capture(remote));
+    assert_eq!(progress.record, Some((2, remote, Some(apply))));
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+
+    // The stage as it stood before that boot, as a cut leaves it.
+    fs::write(journal_path(&dir, &book), &staged).unwrap();
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    assert_eq!(progress.writes, 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::Repeat));
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+}
+
+// TEST-S8-01 and SPEC-REPLAY-2. Local reading after the approval, or a
+// passage that became an approximation, asks the same prompt again, now
+// labelled where it approximates. Only the answer to it applies.
+#[test]
+fn changed_progress_or_a_drifted_passage_asks_again() {
+    let book = BOOKS[1];
+    let text = Book::generated(120, "text", 4);
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    let turned = Spot {
+        spine: 5,
+        offset: 9,
+    };
+    let mut progress = Store::at(Spot {
+        spine: 4,
+        offset: 0,
+    });
+    let remote = Spot {
+        spine: 90,
+        offset: 33,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, remote),
+        Verdict::New,
+        1,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    progress.read(turned);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Ask);
+    assert_eq!(progress.spot(), Some(turned));
+    assert_eq!(prompt(&mut roster, book, &text), plain(remote));
+    answer(&mut roster, book, true, &text, &progress);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    assert_eq!(progress.spot(), Some(remote));
+
+    let refrain = text.refrain(100, 0);
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, refrain),
+        Verdict::Successor,
+        2,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    let mut drifted = text.clone();
+    drifted.drift(100, 0, "more words ");
+    assert_eq!(boot(&mut roster, book, &drifted, &mut progress), Boot::Ask);
+    let Some(Prompt {
+        position,
+        approximate: true,
+        ..
+    }) = prompt(&mut roster, book, &drifted)
+    else {
+        panic!("the prompt labels the approximation");
+    };
+    assert_eq!(progress.spot(), Some(remote));
+    answer(&mut roster, book, true, &drifted, &progress);
+    assert_eq!(
+        boot(&mut roster, book, &drifted, &mut progress),
+        Boot::Applied
+    );
+    assert_eq!(progress.spot(), Some(position));
+}
+
+// TEST-S8-01 and SPEC-RECORD-1. A passage this book refuses, offered or
+// accepted, keeps local progress with no prompt and no error, and the
+// record is not offered again.
+#[test]
+fn a_refused_passage_keeps_local_progress_without_a_word() {
+    let book = BOOKS[2];
+    let text = Book::generated(60, "text", 5);
+    let other = Book::generated(60, "part", 5);
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    let mut progress = Store::at(Spot {
+        spine: 1,
+        offset: 2,
+    });
+    let local = progress.record;
+    let remote = Spot {
+        spine: 40,
+        offset: 5,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &other, remote),
+        Verdict::New,
+        1,
+    );
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(
+        world.b(&mut roster, 0).journal(&book).unwrap().offer(),
+        None
+    );
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::Repeat));
+    assert_eq!(prompt(&mut roster, book, &text), None);
+
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, remote),
+        Verdict::Successor,
+        2,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    assert_eq!(boot(&mut roster, book, &other, &mut progress), Boot::Kept);
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+    assert_eq!(progress.record, local);
+}
+
+// TEST-S8-01 and SPEC-REPLAY-2. A failed commit leaves progress as it
+// was and an uncertain one is never reported as applied; the next boot
+// retries, or retires the stage once the write is seen by its apply
+// identity. Tries are bounded and the reason is given, so a commit that
+// never confirms stops writing.
+#[test]
+fn unconfirmed_commits_are_bounded_and_never_applied() {
+    let book = BOOKS[3];
+    let text = Book::generated(30, "text", 6);
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    let mut progress = Store::at(Spot {
+        spine: 0,
+        offset: 0,
+    });
+    let local = progress.record;
+    let remote = Spot {
+        spine: 20,
+        offset: 11,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, remote),
+        Verdict::New,
+        1,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    progress.faults = [Fault::Fail, Fault::Lost, Fault::Landed].into();
+    for reason in [Reason::Failed, Reason::Uncertain] {
+        let booted = boot(&mut roster, book, &text, &mut progress);
+        assert_eq!(booted, Boot::Unconfirmed(reason));
+        assert_eq!(progress.record, local);
+    }
+    let booted = boot(&mut roster, book, &text, &mut progress);
+    assert_eq!(booted, Boot::Unconfirmed(Reason::Uncertain));
+    assert_eq!(progress.spot(), Some(remote));
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    assert_eq!(progress.writes, 1);
+
+    let next = Spot {
+        spine: 21,
+        offset: 0,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, next),
+        Verdict::Successor,
+        2,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    progress.faults = vec![Fault::Fail; MAX_ATTEMPTS.into()].into();
+    for _ in 0..MAX_ATTEMPTS {
+        let booted = boot(&mut roster, book, &text, &mut progress);
+        assert_eq!(booted, Boot::Unconfirmed(Reason::Failed));
+    }
+    let booted = boot(&mut roster, book, &text, &mut progress);
+    assert_eq!(booted, Boot::Unconfirmed(Reason::Exhausted));
+    assert_eq!(progress.spot(), Some(remote));
+}
+
+// TEST-S8-01 and SPEC-SCOPE-1. A backward move waits for the same
+// approval as any other, a gap is text on the same prompt, and declining
+// observes the record so it is not offered again.
+#[test]
+fn a_backward_move_or_a_gap_waits_for_the_reader() {
+    let book = BOOKS[4];
+    let text = Book::generated(250, "text", 7);
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    let mut progress = Store::at(Spot {
+        spine: 200,
+        offset: 50,
+    });
+    let local = progress.record;
+    let behind = Spot {
+        spine: 3,
+        offset: 1,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, behind),
+        Verdict::New,
+        1,
+    );
+    assert_eq!(prompt(&mut roster, book, &text), plain(behind));
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+    answer(&mut roster, book, false, &text, &progress);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::Repeat));
+    assert_eq!(prompt(&mut roster, book, &text), None);
+
+    let past = Spot {
+        spine: 210,
+        offset: 0,
+    };
+    world.plant(
+        book,
+        world.seal_at(book, Some((2, [9; 32])), &text.capture(past), 2),
+    );
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::Gap));
+    let gap = Prompt {
+        gap: true,
+        ..plain(past).unwrap()
+    };
+    assert_eq!(prompt(&mut roster, book, &text), Some(gap));
+    answer(&mut roster, book, false, &text, &progress);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::Repeat));
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+    assert_eq!(progress.record, local);
+}
+
+// TEST-S8-01 and SPEC-REPLAY-3 rule 4. Two offline edits reach one
+// prompt. Approving moves to the other device's position; declining keeps
+// this reader's. Either answer observes the rival and clears it with the
+// saved upload in one save, so a later upload of this reader's position
+// builds on the rival.
+#[test]
+fn two_offline_edits_reach_one_choice() {
+    let [theirs, mine] = [BOOKS[0], BOOKS[1]];
+    let text = Book::generated(80, "text", 8);
+    let start = Spot {
+        spine: 10,
+        offset: 0,
+    };
+    let (here, there) = (
+        Spot {
+            spine: 11,
+            offset: 3,
+        },
+        Spot {
+            spine: 60,
+            offset: 8,
+        },
+    );
+    let mut world = World::new();
+    let (dir, mut roster) = world.reader();
+    let mut progress = Store::at(here);
+    let mut rivals = Vec::new();
+    for (seed, book) in [theirs, mine].into_iter().enumerate() {
+        let seed = 10 * seed as u64;
+        offer(
+            &mut world,
+            &mut roster,
+            (book, &text, start),
+            Verdict::New,
+            seed + 1,
+        );
+        answer(&mut roster, book, false, &text, &progress);
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload =
+            world
+                .b(&mut roster, 0)
+                .upload(&mut fresh(seed + 2), &book, &text.capture(here));
+        assert_eq!(upload, Err(Error::Pending));
+        rivals.push(world.write(book, &text.capture(there), seed + 3));
+        let reconciled = world
+            .b(&mut roster, 0)
+            .reconcile(&mut fresh(seed + 4), &book);
+        assert_eq!(reconciled, Ok(Some(Settle::Choice)));
+        let choice = Prompt {
+            choice: true,
+            ..plain(there).unwrap()
+        };
+        assert_eq!(prompt(&mut roster, book, &text), Some(choice));
+    }
+
+    for (book, approve) in [(theirs, true), (mine, false)] {
+        answer(&mut roster, book, approve, &text, &progress);
+    }
+    let mut roster = world.reboot(&dir, roster);
+    for (book, rival) in [theirs, mine].into_iter().zip(&rivals) {
+        let journal = world.b(&mut roster, 0).journal(&book).unwrap();
+        let observed = journal.observed().map(|seen| seen.digest);
+        assert_eq!(observed, Some(*rival));
+        assert_eq!((journal.intent(), journal.rival()), (None, None));
+    }
+    assert_eq!(
+        boot(&mut roster, theirs, &text, &mut progress),
+        Boot::Applied
+    );
+    assert_eq!(progress.spot(), Some(there));
+    assert_eq!(boot(&mut roster, mine, &text, &mut progress), Boot::Idle);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(30), &mine, &text.capture(here));
+    assert_eq!(upload, Ok(Some(Settle::Confirmed)));
+    assert_eq!(world.record(&mine).map(|record| record.revision), Some(3));
 }

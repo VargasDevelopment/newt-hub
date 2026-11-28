@@ -5,6 +5,7 @@
 //! of a journal, comes from `evidence::judge`; a Hub reply or receipt alone
 //! decides nothing.
 
+mod apply;
 mod evidence;
 mod live;
 
@@ -22,8 +23,12 @@ use crate::{
         durable::{DurableRoster, StoreError},
     },
 };
+pub use apply::{
+    Boot, Commit, Locator, MAX_ATTEMPTS, Passage, Progress, Prompt, Reader, Reason, Resolved,
+    identity,
+};
+pub use evidence::{Accepted, Candidate, Intent, Journal, Offer};
 use evidence::{Decision, Evidence, Settlement, judge};
-pub use evidence::{Intent, Journal};
 
 const MAX_JOURNAL: usize = 4096;
 
@@ -38,10 +43,10 @@ enum Action {
     Reconcile { sent: bool },
 }
 
-/// One sync pass holding the content key of `epoch`. A `Choice` settles
-/// only by the reader's decision, which clears the held rival and its
-/// intent; that action is not built yet, so until it is, `Choice` blocks
-/// every further upload of the book.
+/// One sync pass holding the content key of `epoch`. A record `observe`
+/// reports as new, a successor or past a gap is journaled as the offer, and
+/// a held rival replaces a waiting offer. A `Choice` blocks further uploads
+/// of the book until the reader answers through `Reader::answer`.
 pub struct Session<'a, S, T> {
     pub client: &'a Client<S>,
     pub transport: &'a mut T,
@@ -52,11 +57,7 @@ pub struct Session<'a, S, T> {
 
 impl<S: Signer, T: Transport> Session<'_, S, T> {
     pub fn journal(&self, book: &Id) -> Result<Journal> {
-        let collection = self.head()?.collection;
-        match self.roster.journal(book, MAX_JOURNAL).map_err(store)? {
-            Some(bytes) => Journal::decode(&bytes, collection),
-            None => Ok(Journal::default()),
-        }
+        load(self.roster, book)
     }
 
     /// Catch up, read `book`'s live record and judge it against the signed
@@ -163,10 +164,20 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     }
 
     fn save(&mut self, book: &Id, journal: &Journal) -> Result<()> {
-        self.roster
-            .save_journal(book, &journal.encode()?)
-            .map_err(store)
+        save(self.roster, book, journal)
     }
+}
+
+fn load(roster: &DurableRoster, book: &Id) -> Result<Journal> {
+    let collection = roster.verified().map_err(store)?.checkpoint().collection;
+    match roster.journal(book, MAX_JOURNAL).map_err(store)? {
+        Some(bytes) => Journal::decode(&bytes, collection),
+        None => Ok(Journal::default()),
+    }
+}
+
+fn save(roster: &mut DurableRoster, book: &Id, journal: &Journal) -> Result<()> {
+    roster.save_journal(book, &journal.encode()?).map_err(store)
 }
 
 fn store(error: StoreError) -> Error {
