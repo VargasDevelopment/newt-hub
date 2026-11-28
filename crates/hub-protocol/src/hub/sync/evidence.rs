@@ -1,20 +1,21 @@
 //! The one place a sync verdict comes from (SPEC-REPLAY-1 to 3), and the
 //! journal it guards. `Evidence::gather` is the only constructor of the
 //! evidence: in one pass it takes the journal, walks the signed chain this
-//! reader has adopted and checks an optional live reply against that
-//! chain. `judge` is a pure function of the result. The journal's fields
-//! are private here, so its observation rises and its saved upload clears
-//! only by an `Advance` that `judge` returns. No verdict and no journal
-//! move can come from a partial view: a reply only adds evidence.
+//! reader has adopted and checks an optional live read against that chain.
+//! `judge` is a pure function of the result. A saved upload is settled from
+//! one set of facts, each drawn from every source at once, so no rule reads
+//! a source on its own. The journal's fields are private here: its
+//! observation rises and its saved upload clears only by an `Advance`, and
+//! an upload is journaled only when sealed by a `Plan` from `judge`.
 
 use std::vec::Vec;
 
 use super::store;
 use crate::{
-    crypto::sha256,
+    crypto::{NetworkEntropy, TryCryptoRng, sha256},
     hub::{
         Hash, Id,
-        client::{self, DropProof, Edge, Entry, Error, Result},
+        client::{self, Binding, DropProof, Edge, Entry, Error, Position, Result},
         codec, fixed,
     },
     record::{Observed, Settle, Verdict},
@@ -22,17 +23,15 @@ use crate::{
     wire::{Form, Name},
 };
 
-/// One live read as it arrived: the roster catch-up, then record/read.
-pub(super) struct Reply {
-    pub roster: Result<()>,
-    pub record: Result<Vec<u8>>,
-}
-
 /// Everything a verdict may depend on. Only `gather` makes one, and only
 /// `judge` reads it.
 pub(super) struct Evidence {
-    /// The verified head's key_epoch.
-    epoch: u64,
+    /// The verified head.
+    head: Checkpoint,
+    /// The session holds the head epoch's content key.
+    keyed: bool,
+    /// This pass already sent the saved upload once.
+    sent: bool,
     observed: Option<Observed>,
     /// The signed path from the observation, or with none from the
     /// earliest adopted entry, to the head.
@@ -43,7 +42,7 @@ pub(super) struct Evidence {
     saved: Option<Saved>,
 }
 
-/// What a live reply proves once checked against the adopted chain.
+/// What a live read proves once checked against the adopted chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shown {
     /// A verified live record, or the standing signed drop, at its state.
@@ -52,7 +51,7 @@ enum Shown {
     Absent,
     /// Absence where the adopted manifests prove a live replacement.
     Withheld,
-    /// No evidence: nothing read, a failed or unverifiable reply, or a Hub
+    /// No evidence: nothing read, a failed or unverifiable read, or a Hub
     /// whose chain does not end at the pinned head.
     Failed(Error),
 }
@@ -64,8 +63,8 @@ struct Saved {
     walk: Walk,
     /// Walked from its base; None for a first revision.
     base: Option<Walk>,
-    /// A confirmed upload is judged like any record at its writer state,
-    /// after the path up to that state.
+    /// The adopted writer state the upload cites. A confirmed upload is
+    /// judged like any record at this state, after the path up to it.
     writer: Checkpoint,
     path: Option<(Walk, Checkpoint)>,
 }
@@ -77,10 +76,19 @@ pub(super) struct Judgement {
     /// Moves the observation to the record `verdict` accepts.
     pub observe: Option<Advance>,
     /// A new upload's revision and predecessor.
-    pub next: Result<(u32, Option<Hash>)>,
-    /// SPEC-REPLAY-3 for the saved upload, with the advance that clears it
-    /// on confirmation. None when nothing is saved.
-    pub settle: Option<(Result<Settle>, Option<Advance>)>,
+    pub next: Result<Plan>,
+    /// SPEC-REPLAY-3 for the saved upload; None when nothing is saved.
+    pub settle: Option<Settlement>,
+}
+
+/// SPEC-REPLAY-3's next step for a saved upload.
+pub(super) enum Settlement {
+    /// Report this, after the advance that clears a confirmed upload.
+    Done(Result<Settle>, Option<Advance>),
+    /// Send the saved bytes again.
+    Retry,
+    /// Journal the saved locator sealed by this plan, then send it.
+    Reseal(Plan),
 }
 
 /// Permission from `judge` to move a journal: the only way its
@@ -89,6 +97,41 @@ pub(super) struct Advance {
     observed: Option<Observed>,
     clears: bool,
 }
+
+/// Permission from `judge` to journal an upload: its revision and
+/// predecessor, written by the verified head.
+pub(super) struct Plan {
+    revision: u32,
+    predecessor: Option<Hash>,
+    writer: Checkpoint,
+}
+
+impl Plan {
+    /// Seal `locator` as planned, ready to journal before its first send.
+    pub(super) fn seal(
+        self,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        content_key: &[u8; 32],
+        book: &Id,
+        locator: Vec<u8>,
+    ) -> Result<Staged> {
+        let envelope = client::seal_position(
+            entropy,
+            content_key,
+            &Position {
+                book: *book,
+                revision: self.revision,
+                predecessor: self.predecessor,
+                binding: Binding::Writer(self.writer),
+                locator: &locator,
+            },
+        )?;
+        Ok(Staged(Intent { envelope, locator }))
+    }
+}
+
+/// An upload sealed by a `Plan`: the only thing a journal saves.
+pub(super) struct Staged(Intent);
 
 /// One book's durable sync state. The observation only moves forward, and
 /// the saved upload only clears, by an advance that `judge` returns.
@@ -119,8 +162,8 @@ impl Journal {
     }
 
     /// Save an upload before its first send, or its resealed bytes.
-    pub(super) fn stage(&mut self, intent: Intent) {
-        self.intent = Some(intent);
+    pub(super) fn stage(&mut self, staged: Staged) {
+        self.intent = Some(staged.0);
     }
 
     /// Revisions rise along a record's history, migrations and drops
@@ -233,24 +276,26 @@ fn part<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8]> {
 
 impl Evidence {
     /// Gather the journal's evidence for `book` from the adopted chain,
-    /// plus what `reply` proves under the content key of `epoch`. A reply
-    /// whose roster catch-up failed, or that this key cannot open because
-    /// the head moved to another epoch, shows nothing, so the durable
-    /// evidence alone decides.
+    /// plus what `read` proves under the content key of `epoch`. A read
+    /// whose catch-up failed, or that this key cannot open because the head
+    /// moved to another epoch, shows nothing, so the durable evidence alone
+    /// decides. `sent` says this pass already sent the saved upload.
     pub(super) fn gather(
         roster: &DurableRoster,
         (epoch, content_key): (u64, &[u8; 32]),
         book: &Id,
         journal: &Journal,
-        reply: Option<Reply>,
+        read: Option<Result<Vec<u8>>>,
+        sent: bool,
     ) -> Result<Self> {
         let head = roster.verified().map_err(store)?.checkpoint();
         let chain = Chain { roster, book, head };
         let latest = chain.latest_entry()?;
-        let shown = match reply {
-            Some(_) if head.epoch != epoch => Shown::Failed(Error::Rekey),
-            Some(reply) => chain
-                .shown(content_key, journal.observed, latest, reply)
+        let keyed = head.epoch == epoch;
+        let shown = match read {
+            Some(_) if !keyed => Shown::Failed(Error::Rekey),
+            Some(read) => read
+                .and_then(|record| chain.shown(content_key, journal.observed, latest, &record))
                 .unwrap_or_else(Shown::Failed),
             None => Shown::Failed(Error::Pending),
         };
@@ -259,7 +304,9 @@ impl Evidence {
             None => None,
         };
         Ok(Self {
-            epoch: head.epoch,
+            head,
+            keyed,
+            sent,
             observed: journal.observed,
             path: chain.path(journal.observed, head.version)?,
             latest,
@@ -334,7 +381,7 @@ fn verdict(
 /// that still stands. With no observation, the book must have no signed
 /// history: a drop or replacement is observed first. A saved upload
 /// settles first.
-fn next_upload(evidence: &Evidence) -> Result<(u32, Option<Hash>)> {
+fn next_upload(evidence: &Evidence) -> Result<Plan> {
     if evidence.saved.is_some() {
         return Err(Error::Pending);
     }
@@ -343,48 +390,44 @@ fn next_upload(evidence: &Evidence) -> Result<(u32, Option<Hash>)> {
         None => None,
     };
     let base = match (evidence.observed, standing) {
-        (Some(seen), _) if seen.binding.epoch == evidence.epoch => (seen.revision, seen.digest),
+        (Some(seen), _) if seen.binding.epoch == evidence.head.epoch => {
+            (seen.revision, seen.digest)
+        }
         (Some(seen), Some(drop))
             if (seen.revision, seen.digest) == (drop.revision, drop.digest) =>
         {
             (drop.revision, drop.digest)
         }
-        (None, None) if evidence.latest.is_none() => return Ok((1, None)),
+        (None, None) if evidence.latest.is_none() => return plan(evidence, 1, None),
         _ => return Err(Error::Refused),
     };
     let revision = base.0.checked_add(1).ok_or(Error::Refused)?;
-    Ok((revision, Some(base.1)))
+    plan(evidence, revision, Some(base.1))
 }
 
-/// SPEC-REPLAY-3: look the upload up in the settle table. A failed read
-/// takes no signed evidence away: it is reported only when the evidence
-/// cannot decide, and a Hub behind the reader is only missing evidence.
-/// Confirmation clears the intent and judges the upload like any record at
-/// its writer state, so a conflict keeps the old observation, and a later
-/// observe walks on to its migrations or drop.
-fn settle(evidence: &Evidence, saved: &Saved) -> (Result<Settle>, Option<Advance>) {
-    let current = match evidence.shown {
-        Shown::Record(live, _) => Current::Record(live),
-        Shown::Absent => Current::Absent,
-        Shown::Withheld => Current::Withheld,
-        Shown::Failed(_) => Current::Behind,
-    };
-    let facts = Settling {
-        epoch: evidence.epoch,
-        current,
-        saved: &saved.walk,
-        base: saved.base.as_ref(),
-        observed: evidence
-            .path
-            .as_ref()
-            .filter(|_| evidence.observed.is_some())
-            .map(|(walk, _)| walk),
-    };
-    let upload = &saved.upload;
-    let settled = decide(Journaled::of(upload), seen(&facts), found(upload, &facts));
-    match (settled, evidence.shown) {
-        (Settle::Unconfirmed, Shown::Failed(error)) if error != Error::Behind => (Err(error), None),
-        (Settle::Confirmed | Settle::ConfirmedLost, _) => {
+/// An upload is written by the verified head, under that epoch's key.
+fn plan(evidence: &Evidence, revision: u32, predecessor: Option<Hash>) -> Result<Plan> {
+    if !evidence.keyed {
+        return Err(Error::Rekey);
+    }
+    Ok(Plan {
+        revision,
+        predecessor,
+        writer: evidence.head,
+    })
+}
+
+/// SPEC-REPLAY-3: decide the facts, then act. One send per pass; the
+/// record read back settles it. A failed read takes no signed evidence
+/// away: it is reported only when the facts cannot decide, and a Hub
+/// behind the reader is only missing evidence. Confirmation clears the
+/// intent and judges the upload like any record at its writer state, so a
+/// conflict keeps the old observation, and a later observe walks on to its
+/// migrations or drop.
+fn settle(evidence: &Evidence, saved: &Saved) -> Settlement {
+    match decide(facts(evidence, saved)) {
+        settled @ (Settle::Confirmed | Settle::ConfirmedLost) => {
+            let upload = &saved.upload;
             let ours = Live {
                 revision: upload.revision,
                 digest: upload.digest,
@@ -401,9 +444,24 @@ fn settle(evidence: &Evidence, saved: &Saved) -> (Result<Settle>, Option<Advance
                 observed,
                 clears: true,
             };
-            (Ok(settled), Some(advance))
+            Settlement::Done(Ok(settled), Some(advance))
         }
-        _ => (Ok(settled), None),
+        Settle::RetryExact | Settle::Reseal { .. } if evidence.sent => {
+            Settlement::Done(Ok(Settle::Unconfirmed), None)
+        }
+        Settle::RetryExact => Settlement::Retry,
+        Settle::Reseal {
+            revision,
+            predecessor,
+        } => match plan(evidence, revision, predecessor) {
+            Ok(plan) => Settlement::Reseal(plan),
+            Err(error) => Settlement::Done(Err(error), None),
+        },
+        Settle::Unconfirmed => match evidence.shown {
+            Shown::Failed(error) if error != Error::Behind => Settlement::Done(Err(error), None),
+            _ => Settlement::Done(Ok(Settle::Unconfirmed), None),
+        },
+        Settle::Choice => Settlement::Done(Ok(Settle::Choice), None),
     }
 }
 
@@ -428,7 +486,6 @@ pub(super) fn header(envelope: &[u8]) -> Result<(Upload, Hash)> {
         } else {
             Some(fixed(predecessor)?)
         },
-        epoch: header.field(5)?.uint()?,
     };
     Ok((upload, fixed(binding.field(1)?)?))
 }
@@ -476,23 +533,21 @@ impl Chain<'_> {
         self.walk(revision, digest, &from, until).map(Some)
     }
 
-    /// The live record a reply shows, checked against this chain. A record
+    /// The live record a read shows, checked against this chain. A record
     /// that cites unadopted state stays pending: catch-up already ran.
     fn shown(
         &self,
         content_key: &[u8; 32],
         observed: Option<Observed>,
         latest: Option<(Entry, Checkpoint)>,
-        reply: Reply,
+        record: &[u8],
     ) -> Result<Shown> {
-        reply.roster?;
-        let record = reply.record?;
         match record.first() {
             Some(0xf6) if record.len() == 1 => return self.absence(observed, latest),
-            Some(0x82) => return self.dropped(&record, latest),
+            Some(0x82) => return self.dropped(record, latest),
             _ => {}
         }
-        let opened = client::open_position(self.roster, content_key, self.book, &record).map_err(
+        let opened = client::open_position(self.roster, content_key, self.book, record).map_err(
             |error| match error {
                 Error::Ahead => Error::Pending,
                 error => error,
@@ -772,223 +827,173 @@ fn continuity(walk: Option<&Walk>, live: Option<&Live>) -> Verdict {
     }
 }
 
-/// A saved upload as SPEC-REPLAY-3 sees it: the exact envelope's revision,
-/// digest and key_epoch, and its base digest, None for a first revision.
+/// A saved upload as SPEC-REPLAY-3 sees it: the exact envelope's revision
+/// and digest, and its base digest, None for a first revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Upload {
     pub revision: u32,
     digest: Hash,
     base: Option<Hash>,
-    epoch: u64,
 }
 
-/// The current record as the settle table sees it.
+/// SPEC-REPLAY-3's facts about one saved upload. Each is drawn once from
+/// every source that can prove it: the durable observation, the saved
+/// intent, the adopted signed entries and the live read. The rules read
+/// only these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Current {
-    /// A verified live record, or the standing signed drop.
-    Record(Live),
-    /// Absence the adopted manifests do not contradict.
-    Absent,
-    /// Absence where the adopted manifests prove a live replacement.
-    Withheld,
-    /// No live evidence, such as a Hub whose chain does not end at the
-    /// pinned head, or a head older than the upload.
-    Behind,
+struct Facts {
+    /// Rule 1.
+    ours: Ours,
+    /// SPEC-REPLAY-1 stops automatic action on the durable observation:
+    /// conflict, regression or absence after it.
+    stopped: bool,
+    /// Rule 4: a verified record or signed drop that is neither the upload
+    /// nor its base's signed history.
+    rival: bool,
+    /// Rules 2 and 3.
+    base: Base,
 }
 
-/// The settle table's inputs for one saved upload.
-struct Settling<'a> {
-    /// The verified head's key_epoch.
-    epoch: u64,
-    current: Current,
-    /// The signed history walked from the upload itself.
-    saved: &'a Walk,
-    /// The signed history walked from the base; None for a first revision.
-    base: Option<&'a Walk>,
-    /// The signed history walked from this reader's durable observation;
-    /// None if it has observed nothing.
-    observed: Option<&'a Walk>,
-}
-
-/// The settle table's rows, part one: what the journal holds.
+/// What proves the exact envelope was accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Journaled {
-    First,
-    OverBase,
+enum Ours {
+    Unproven,
+    /// It is live or durably observed, or an unbroken signed edge leaves it.
+    Accepted,
+    /// An unbroken signed path from it ends in a drop.
+    Lost,
 }
 
-impl Journaled {
-    fn of(upload: &Upload) -> Self {
-        if upload.base.is_some() {
-            Self::OverBase
-        } else {
-            Self::First
-        }
-    }
-}
-
-/// The settle table's rows, part two: the durable observation against the
-/// current record.
+/// What the current record proves about the base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Seen {
-    Nothing,
-    Consistent,
-    /// SPEC-REPLAY-1 stops automatic action: conflict, regression or
-    /// absence after observation.
-    Contradicted,
+enum Base {
+    /// In the upload's epoch the base still stands: the live record is the
+    /// base, or for a first revision there is verified absence.
+    Standing,
+    /// The epoch advanced and the base only migrated: clean replacement
+    /// edges reach the live record at this revision and digest, or for a
+    /// first revision (None) there is verified absence.
+    Migrated(Option<(u32, Hash)>),
+    Unproven,
 }
 
-/// The settle table's columns: what the evidence proves about the upload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Found {
-    /// The exact envelope is live.
-    Ours,
-    /// Signed edges carry the exact envelope to a replacement.
-    Migrated,
-    /// Signed edges end in a drop of the exact envelope.
-    OursDropped,
-    /// The live record is the base, in the upload's epoch.
-    Base,
-    /// The epoch advanced and the live record is the base carried only by
-    /// signed replacement edges.
-    MigratedBase {
-        revision: u32,
-        digest: Hash,
-    },
-    /// A signed drop of a record other than the upload.
-    OtherDropped,
-    /// Another live record.
-    Competing,
-    Withheld,
-    /// Verified absence in the upload's epoch.
-    Absent,
-    /// Verified absence after the epoch advanced.
-    AbsentRotated,
-    Behind,
-}
-
-fn seen(facts: &Settling<'_>) -> Seen {
-    let Some(walk) = facts.observed else {
-        return Seen::Nothing;
+/// Draw the facts. Only an unbroken edge from the saved digest names it.
+/// A first revision has no base history, so every signed entry not from
+/// the upload competes with it; otherwise the base's walk from the writer
+/// state meets every later entry for the book. A record is known when it
+/// is the upload, the base or where the base's edges lead, which is also
+/// where an observation of the base walks to.
+fn facts(evidence: &Evidence, saved: &Saved) -> Facts {
+    let upload = &saved.upload;
+    let live = match evidence.shown {
+        Shown::Record(live, _) => Some(live),
+        Shown::Absent | Shown::Withheld | Shown::Failed(_) => None,
     };
-    let live = match &facts.current {
-        Current::Record(live) => Some(live),
-        Current::Absent => None,
-        // Only the signed path can contradict without a record.
-        Current::Withheld | Current::Behind if walk.conflict => return Seen::Contradicted,
-        Current::Withheld | Current::Behind => return Seen::Consistent,
+    let observed = match (evidence.observed, &evidence.path) {
+        (Some(seen), Some((walk, _))) => Some((seen, walk)),
+        _ => None,
     };
-    match compare(Some(walk), live) {
-        Verdict::Conflict | Verdict::Regression | Verdict::Absent => Seen::Contradicted,
-        _ => Seen::Consistent,
-    }
-}
-
-/// SPEC-REPLAY-3 rule 1 comes first: our digest, live or proven by a signed
-/// edge, decides before any Hub absence or withholding. Then signed edges
-/// from the base that are no clean migration, a drop or another record,
-/// decide rule 4 before any live reply.
-fn found(upload: &Upload, facts: &Settling<'_>) -> Found {
-    if let Current::Record(live) = facts.current
-        && live.digest == upload.digest
+    let ours = if saved.walk.dropped && !saved.walk.gap {
+        Ours::Lost
+    } else if live.is_some_and(|live| live.digest == upload.digest)
+        || observed.is_some_and(|(seen, _)| seen.digest == upload.digest)
+        || saved.walk.edges > 0
     {
-        return Found::Ours;
-    }
-    // Only an unbroken edge from our digest names it.
-    if facts.saved.dropped && !facts.saved.gap {
-        return Found::OursDropped;
-    }
-    if facts.saved.edges > 0 {
-        return Found::Migrated;
-    }
-    let rotated = match facts.epoch.cmp(&upload.epoch) {
-        core::cmp::Ordering::Less => return Found::Behind,
-        core::cmp::Ordering::Equal => false,
-        core::cmp::Ordering::Greater => true,
+        Ours::Accepted
+    } else {
+        Ours::Unproven
     };
-    if let Some(base) = facts.base
-        && (base.dropped || base.gap || base.conflict)
-    {
-        return if base.dropped && !base.gap {
-            Found::OtherDropped
-        } else {
-            Found::Competing
-        };
-    }
-    let live = match facts.current {
-        Current::Record(live) => live,
-        Current::Absent if rotated => return Found::AbsentRotated,
-        Current::Absent => return Found::Absent,
-        Current::Withheld => return Found::Withheld,
-        Current::Behind => return Found::Behind,
-    };
-    match facts.base {
-        Some(_) if !rotated && upload.base == Some(live.digest) => Found::Base,
-        // Past the check above, any edge is a clean migration.
-        Some(base) if rotated && base.edges > 0 && base.digest == live.digest => {
-            Found::MigratedBase {
-                revision: base.revision,
-                digest: base.digest,
+    let clean = |walk: &Walk| !(walk.dropped || walk.gap || walk.conflict);
+    let reached = saved.base.map(|base| (base.revision, base.digest));
+    let rival = match &saved.base {
+        Some(base) => !clean(base),
+        None => saved.walk.conflict || saved.walk.gap,
+    } || live.is_some_and(|live| {
+        live.digest != upload.digest && reached.map(|(_, digest)| digest) != Some(live.digest)
+    }) || observed.is_some_and(|(seen, walk)| {
+        seen.digest != upload.digest && reached != Some((walk.revision, walk.digest))
+    });
+    let rotated = evidence.head.epoch > saved.writer.epoch;
+    let base = match (&saved.base, evidence.shown) {
+        (None, Shown::Absent) if rotated => Base::Migrated(None),
+        (None, Shown::Absent) => Base::Standing,
+        (Some(base), Shown::Record(live, _)) if clean(base) && base.digest == live.digest => {
+            match (rotated, base.edges > 0) {
+                (false, _) => Base::Standing,
+                (true, true) => Base::Migrated(Some((base.revision, base.digest))),
+                (true, false) => Base::Unproven,
             }
         }
-        _ if live.dropped => Found::OtherDropped,
-        _ => Found::Competing,
+        _ => Base::Unproven,
+    };
+    Facts {
+        ours,
+        stopped: stopped(evidence),
+        rival,
+        base,
     }
 }
 
-/// SPEC-REPLAY-3 rules 1 to 4 as one table: a row per journal state and
-/// observation, a column per `Found`. Every cell is spelled out so a new
-/// column must be decided in every row.
-fn decide(journaled: Journaled, seen: Seen, found: Found) -> Settle {
-    use Found::*;
+/// SPEC-REPLAY-1 for the durable observation against the current record.
+fn stopped(evidence: &Evidence) -> bool {
+    let (Some(_), Some((walk, _))) = (evidence.observed, &evidence.path) else {
+        return false;
+    };
+    let live = match &evidence.shown {
+        Shown::Record(live, _) => Some(live),
+        Shown::Absent => None,
+        // Only the signed path can contradict without a record.
+        Shown::Withheld | Shown::Failed(_) => return walk.conflict,
+    };
+    matches!(
+        compare(Some(walk), live),
+        Verdict::Conflict | Verdict::Regression | Verdict::Absent
+    )
+}
+
+/// SPEC-REPLAY-3 rules 1 to 4 over the facts, in the spec's order. Every
+/// case is spelled out, so a new fact must be decided everywhere.
+fn decide(facts: Facts) -> Settle {
     use Settle::*;
-    match (journaled, seen) {
+    match facts {
+        Facts {
+            ours: Ours::Lost, ..
+        } => ConfirmedLost,
+        Facts {
+            ours: Ours::Accepted,
+            ..
+        } => Confirmed,
         // A stop authorizes no write and no prompt; only rule 1 settles.
-        (_, Seen::Contradicted) => match found {
-            Ours | Migrated => Confirmed,
-            OursDropped => ConfirmedLost,
-            Base
-            | MigratedBase { .. }
-            | OtherDropped
-            | Competing
-            | Withheld
-            | Absent
-            | AbsentRotated
-            | Behind => Unconfirmed,
-        },
-        (Journaled::First, Seen::Nothing) => match found {
-            Ours | Migrated => Confirmed,
-            OursDropped => ConfirmedLost,
-            Absent => RetryExact,
-            AbsentRotated => Reseal {
+        Facts {
+            ours: Ours::Unproven,
+            stopped: true,
+            ..
+        } => Unconfirmed,
+        Facts {
+            ours: Ours::Unproven,
+            stopped: false,
+            rival: true,
+            ..
+        } => Choice,
+        Facts {
+            ours: Ours::Unproven,
+            stopped: false,
+            rival: false,
+            base,
+        } => match base {
+            Base::Standing => RetryExact,
+            Base::Migrated(None) => Reseal {
                 revision: 1,
                 predecessor: None,
             },
-            OtherDropped | Competing => Choice,
-            // A first revision has no base.
-            Base | MigratedBase { .. } | Withheld | Behind => Unconfirmed,
-        },
-        // The reader saw a record, so a first revision is never sent
-        // automatically.
-        (Journaled::First, Seen::Consistent) => match found {
-            Ours | Migrated => Confirmed,
-            OursDropped => ConfirmedLost,
-            OtherDropped | Competing => Choice,
-            Base | MigratedBase { .. } | Withheld | Absent | AbsentRotated | Behind => Unconfirmed,
-        },
-        (Journaled::OverBase, Seen::Nothing | Seen::Consistent) => match found {
-            Ours | Migrated => Confirmed,
-            OursDropped => ConfirmedLost,
-            Base => RetryExact,
-            MigratedBase { revision, digest } => match revision.checked_add(1) {
+            Base::Migrated(Some((revision, digest))) => match revision.checked_add(1) {
                 Some(revision) => Reseal {
                     revision,
                     predecessor: Some(digest),
                 },
                 None => Choice,
             },
-            OtherDropped | Competing => Choice,
-            Withheld | Absent | AbsentRotated | Behind => Unconfirmed,
+            Base::Unproven => Unconfirmed,
         },
     }
 }
@@ -1116,276 +1121,62 @@ mod tests {
         );
     }
 
-    // The settle table, one entry per cell. Columns, in order: Ours,
-    // Migrated, OursDropped, Base, MigratedBase, OtherDropped, Competing,
-    // Withheld, Absent, AbsentRotated, Behind. C confirm, L confirm then
-    // report the loss, R retry exact, S reseal, H reader choice, U
-    // unconfirmed.
+    // Every case of the rules, one entry each. For each (stopped, rival)
+    // row the columns are the base facts Standing, Migrated over a record,
+    // Migrated for a first revision and Unproven. R retry exact, S reseal,
+    // H reader choice, U unconfirmed.
     #[test]
-    fn every_settle_cell_is_decided() {
-        const COLUMNS: [Found; 11] = [
-            Found::Ours,
-            Found::Migrated,
-            Found::OursDropped,
-            Found::Base,
-            Found::MigratedBase {
-                revision: 4,
-                digest: D[2],
-            },
-            Found::OtherDropped,
-            Found::Competing,
-            Found::Withheld,
-            Found::Absent,
-            Found::AbsentRotated,
-            Found::Behind,
+    fn every_settle_case_is_decided() {
+        const BASES: [Base; 4] = [
+            Base::Standing,
+            Base::Migrated(Some((4, D[2]))),
+            Base::Migrated(None),
+            Base::Unproven,
         ];
         let table = [
-            (Journaled::First, Seen::Nothing, "CCLUUHHURSU"),
-            (Journaled::First, Seen::Consistent, "CCLUUHHUUUU"),
-            (Journaled::First, Seen::Contradicted, "CCLUUUUUUUU"),
-            (Journaled::OverBase, Seen::Nothing, "CCLRSHHUUUU"),
-            (Journaled::OverBase, Seen::Consistent, "CCLRSHHUUUU"),
-            (Journaled::OverBase, Seen::Contradicted, "CCLUUUUUUUU"),
+            (false, false, "RSSU"),
+            (false, true, "HHHH"),
+            (true, false, "UUUU"),
+            (true, true, "UUUU"),
         ];
-        for (journaled, seen, row) in table {
-            for (found, code) in COLUMNS.into_iter().zip(row.chars()) {
-                let expected = match code {
-                    'C' => Settle::Confirmed,
-                    'L' => Settle::ConfirmedLost,
-                    'R' => Settle::RetryExact,
-                    'S' if journaled == Journaled::First => Settle::Reseal {
+        for (stopped, rival, row) in table {
+            for (base, code) in BASES.into_iter().zip(row.chars()) {
+                let expected = match (code, base) {
+                    ('R', _) => Settle::RetryExact,
+                    ('S', Base::Migrated(None)) => Settle::Reseal {
                         revision: 1,
                         predecessor: None,
                     },
-                    'S' => Settle::Reseal {
+                    ('S', _) => Settle::Reseal {
                         revision: 5,
                         predecessor: Some(D[2]),
                     },
-                    'H' => Settle::Choice,
+                    ('H', _) => Settle::Choice,
                     _ => Settle::Unconfirmed,
                 };
-                assert_eq!(
-                    decide(journaled, seen, found),
-                    expected,
-                    "{journaled:?} {seen:?} {found:?}"
-                );
+                let facts = Facts {
+                    ours: Ours::Unproven,
+                    stopped,
+                    rival,
+                    base,
+                };
+                assert_eq!(decide(facts), expected, "{facts:?}");
+                // Rule 1 decides before everything else.
+                for (ours, settled) in [
+                    (Ours::Accepted, Settle::Confirmed),
+                    (Ours::Lost, Settle::ConfirmedLost),
+                ] {
+                    assert_eq!(decide(Facts { ours, ..facts }), settled);
+                }
             }
         }
-        let last = Found::MigratedBase {
-            revision: u32::MAX,
-            digest: D[2],
+        let last = Facts {
+            ours: Ours::Unproven,
+            stopped: false,
+            rival: false,
+            base: Base::Migrated(Some((u32::MAX, D[2]))),
         };
-        assert_eq!(
-            decide(Journaled::OverBase, Seen::Nothing, last),
-            Settle::Choice
-        );
-    }
-
-    fn upload(revision: u32, digest: Hash, base: Option<Hash>) -> Upload {
-        Upload {
-            revision,
-            digest,
-            base,
-            epoch: 1,
-        }
-    }
-
-    fn facts<'a>(epoch: u64, current: Current, saved: &'a Walk) -> Settling<'a> {
-        Settling {
-            epoch,
-            current,
-            saved,
-            base: None,
-            observed: None,
-        }
-    }
-
-    fn drop(revision: u32, digest: Hash, predecessor: Hash) -> Live {
-        Live {
-            dropped: true,
-            ..live(revision, digest, Some(predecessor))
-        }
-    }
-
-    // TEST-S6-02. Rule 1 first: the exact envelope live, a signed edge from
-    // it, or a signed drop of it decides before any absence, withholding or
-    // a Hub behind the reader.
-    #[test]
-    fn our_digest_is_found_before_anything_else() {
-        let saved = upload(4, D[1], Some(D[0]));
-        let unwalked = Walk::from(4, D[1]);
-        let migrated = Walk {
-            revision: 5,
-            digest: D[3],
-            edges: 1,
-            dropped: false,
-            gap: false,
-            conflict: false,
-            origin: 4,
-        };
-        let lost = Walk {
-            dropped: true,
-            ..migrated
-        };
-        let check = |current, walk: &Walk| found(&saved, &facts(2, current, walk));
-        let mine = live(4, D[1], Some(D[0]));
-        assert_eq!(check(Current::Record(mine), &unwalked), Found::Ours);
-        for current in [Current::Withheld, Current::Absent, Current::Behind] {
-            assert_eq!(check(current, &migrated), Found::Migrated);
-            assert_eq!(check(current, &lost), Found::OursDropped);
-        }
-        let edit = live(6, D[2], Some(D[3]));
-        assert_eq!(check(Current::Record(edit), &migrated), Found::Migrated);
-        // A drop reached only across a gap is not ours.
-        let elsewhere = Walk {
-            edges: 0,
-            gap: true,
-            ..lost
-        };
-        assert_eq!(check(Current::Absent, &elsewhere), Found::AbsentRotated);
-        // Without the edge the same edit competes, and withholding is
-        // only withholding.
-        assert_eq!(check(Current::Record(edit), &unwalked), Found::Competing);
-        assert_eq!(check(Current::Withheld, &unwalked), Found::Withheld);
-        // A head older than the upload proves nothing.
-        assert_eq!(
-            found(&saved, &facts(0, Current::Record(edit), &unwalked)),
-            Found::Behind
-        );
-    }
-
-    // TEST-S6-02. The base in the upload's epoch, or after a rotation the
-    // base carried only by replacement edges. Anything else after a
-    // rotation, even the unmigrated base, competes or is a drop.
-    #[test]
-    fn the_base_is_found_by_epoch_and_edges() {
-        let saved = upload(4, D[1], Some(D[0]));
-        let unwalked = Walk::from(4, D[1]);
-        let check = |epoch, base: &Walk, current| {
-            found(
-                &saved,
-                &Settling {
-                    base: Some(base),
-                    ..facts(epoch, current, &unwalked)
-                },
-            )
-        };
-        let at = Walk::from(3, D[0]);
-        assert_eq!(
-            check(1, &at, Current::Record(live(3, D[0], None))),
-            Found::Base
-        );
-        let migrated = Walk {
-            revision: 4,
-            digest: D[2],
-            edges: 1,
-            dropped: false,
-            gap: false,
-            conflict: false,
-            origin: 3,
-        };
-        let copy = live(4, D[2], Some(D[0]));
-        assert_eq!(
-            check(2, &migrated, Current::Record(copy)),
-            Found::MigratedBase {
-                revision: 4,
-                digest: D[2],
-            }
-        );
-        let standing = drop(3, D[0], D[3]);
-        assert_eq!(
-            check(2, &at, Current::Record(standing)),
-            Found::OtherDropped
-        );
-        let dropped = Walk {
-            dropped: true,
-            ..migrated
-        };
-        let base_drop = drop(4, D[2], D[0]);
-        assert_eq!(
-            check(2, &dropped, Current::Record(base_drop)),
-            Found::OtherDropped
-        );
-        // The base itself after a rotation, and an edit over the copy.
-        assert_eq!(
-            check(2, &at, Current::Record(live(3, D[0], None))),
-            Found::Competing
-        );
-        let edit = live(5, D[3], Some(D[2]));
-        assert_eq!(check(2, &migrated, Current::Record(edit)), Found::Competing);
-        // The same copy reached across a gap or past a conflict is no
-        // migration of the base.
-        for broken in [
-            Walk {
-                gap: true,
-                ..migrated
-            },
-            Walk {
-                conflict: true,
-                ..migrated
-            },
-        ] {
-            assert_eq!(check(2, &broken, Current::Record(copy)), Found::Competing);
-        }
-        assert_eq!(check(2, &migrated, Current::Absent), Found::AbsentRotated);
-        assert_eq!(check(1, &at, Current::Absent), Found::Absent);
-        // Signed edges from the base decide before any live reply.
-        let gap = Walk {
-            gap: true,
-            ..migrated
-        };
-        for current in [Current::Withheld, Current::Absent, Current::Behind] {
-            assert_eq!(check(2, &dropped, current), Found::OtherDropped);
-            assert_eq!(check(2, &gap, current), Found::Competing);
-        }
-    }
-
-    // SPEC-REPLAY-1 before SPEC-REPLAY-3. The durable observation against
-    // the current record: a rollback contradicts it, a crossed drop does
-    // not.
-    #[test]
-    fn the_observation_row_follows_the_replay_stops() {
-        let unwalked = Walk::from(1, D[1]);
-        let check = |observed: Option<&Walk>, current| {
-            seen(&Settling {
-                observed,
-                ..facts(1, current, &unwalked)
-            })
-        };
-        let creation = Walk::from(1, D[2]);
-        assert_eq!(check(None, Current::Absent), Seen::Nothing);
-        assert_eq!(check(Some(&creation), Current::Absent), Seen::Contradicted);
-        assert_eq!(
-            check(Some(&creation), Current::Record(live(1, D[3], None))),
-            Seen::Contradicted
-        );
-        assert_eq!(
-            check(Some(&creation), Current::Record(live(1, D[2], None))),
-            Seen::Consistent
-        );
-        let crossed = Walk {
-            revision: 2,
-            digest: D[3],
-            edges: 1,
-            dropped: true,
-            gap: false,
-            conflict: false,
-            origin: 1,
-        };
-        assert_eq!(
-            check(Some(&crossed), Current::Record(drop(2, D[3], D[2]))),
-            Seen::Consistent
-        );
-        // A conflict on the signed path contradicts without any record.
-        let conflict = Walk {
-            dropped: false,
-            conflict: true,
-            ..crossed
-        };
-        for current in [Current::Withheld, Current::Behind] {
-            assert_eq!(check(Some(&crossed), current), Seen::Consistent);
-            assert_eq!(check(Some(&conflict), current), Seen::Contradicted);
-        }
+        assert_eq!(decide(last), Settle::Choice);
     }
 
     fn checkpoint(version: u64, epoch: u64) -> Checkpoint {
@@ -1395,6 +1186,297 @@ mod tests {
             head: [version as u8; 32],
             collection: [0; 32],
         }
+    }
+
+    fn upload(revision: u32, digest: Hash, base: Option<Hash>) -> Upload {
+        Upload {
+            revision,
+            digest,
+            base,
+        }
+    }
+
+    /// A saved upload written in epoch 1, with no signed entry since.
+    fn saved(revision: u32, digest: Hash, base: Option<Hash>) -> Saved {
+        Saved {
+            upload: upload(revision, digest, base),
+            walk: Walk::from(revision, digest),
+            base: base.map(|base| Walk::from(revision - 1, base)),
+            writer: checkpoint(1, 1),
+            path: None,
+        }
+    }
+
+    /// The evidence for `saved` with the head in `epoch`, an observation
+    /// and the walk from it, and what the live read shows.
+    fn evidence(epoch: u64, observed: Option<Walk>, shown: Shown, saved: Saved) -> Evidence {
+        Evidence {
+            head: checkpoint(2, epoch),
+            keyed: true,
+            sent: false,
+            observed: observed.map(|walk| Observed {
+                revision: walk.origin,
+                digest: walk.digest,
+                binding: checkpoint(1, 1),
+            }),
+            path: observed.map(|walk| (walk, checkpoint(2, epoch))),
+            latest: None,
+            shown,
+            saved: Some(saved),
+        }
+    }
+
+    fn drawn(evidence: &Evidence) -> Facts {
+        facts(evidence, evidence.saved.as_ref().unwrap())
+    }
+
+    fn record(live: Live) -> Shown {
+        Shown::Record(live, checkpoint(2, 2))
+    }
+
+    fn drop(revision: u32, digest: Hash, predecessor: Hash) -> Live {
+        Live {
+            dropped: true,
+            ..live(revision, digest, Some(predecessor))
+        }
+    }
+
+    const UNREAD: [Shown; 3] = [
+        Shown::Absent,
+        Shown::Withheld,
+        Shown::Failed(Error::Pending),
+    ];
+
+    // TEST-S6-02. Rule 1 from every source: the exact envelope live, durably
+    // observed, or left by an unbroken signed edge or drop. Any of them
+    // decides whatever else the read shows.
+    #[test]
+    fn rule_one_draws_on_every_source() {
+        let ours = Ours::Accepted;
+        let edit = record(live(5, D[2], Some(D[1])));
+        let check = |observed, shown, saved| drawn(&evidence(1, observed, shown, saved)).ours;
+        let at = || saved(4, D[1], Some(D[0]));
+        assert_eq!(check(None, record(live(4, D[1], Some(D[0]))), at()), ours);
+        let migrated = Walk {
+            revision: 5,
+            digest: D[3],
+            edges: 1,
+            ..Walk::from(4, D[1])
+        };
+        let lost = Walk {
+            dropped: true,
+            ..migrated
+        };
+        let past_gap = Walk {
+            edges: 0,
+            gap: true,
+            ..lost
+        };
+        let walked = |walk| Saved { walk, ..at() };
+        // An observation of the exact envelope, then A's edit over it.
+        let mine = Some(Walk::from(4, D[1]));
+        for shown in UNREAD.into_iter().chain([edit]) {
+            assert_eq!(check(mine, shown, at()), ours, "{shown:?}");
+            assert_eq!(check(None, shown, walked(migrated)), ours, "{shown:?}");
+            assert_eq!(check(None, shown, walked(lost)), Ours::Lost, "{shown:?}");
+            // Negative controls: no source names the upload.
+            assert_eq!(check(None, shown, walked(past_gap)), Ours::Unproven);
+            assert_eq!(check(None, shown, at()), Ours::Unproven);
+        }
+    }
+
+    // TEST-S6-02 and TEST-S6-04. Rule 4 from every source: a live record, a
+    // durable observation or a signed entry that is neither the upload nor
+    // where its base's edges lead. Each holds through a failed read.
+    #[test]
+    fn rule_four_draws_on_every_source() {
+        let check = |observed, shown, saved| drawn(&evidence(2, observed, shown, saved)).rival;
+        let first = || saved(1, D[1], None);
+        // A signed entry for another rev 1 or past it, under a first upload.
+        for walk in [
+            Walk {
+                conflict: true,
+                ..Walk::from(1, D[1])
+            },
+            Walk {
+                gap: true,
+                ..Walk::from(1, D[1])
+            },
+        ] {
+            for shown in UNREAD {
+                assert!(check(None, shown, Saved { walk, ..first() }), "{shown:?}");
+            }
+        }
+        // An observation or a live record other than the upload.
+        let other = Walk::from(1, D[2]);
+        for shown in UNREAD {
+            assert!(check(Some(other), shown, first()));
+            assert!(!check(None, shown, first()), "{shown:?}");
+        }
+        assert!(check(None, record(live(1, D[2], None)), first()));
+        assert!(check(None, record(drop(2, D[3], D[2])), first()));
+
+        // Over a base, signed edges from it that are no clean migration.
+        let over = || saved(4, D[1], Some(D[0]));
+        let migrated = Walk {
+            revision: 4,
+            digest: D[2],
+            edges: 1,
+            ..Walk::from(3, D[0])
+        };
+        for broken in [
+            Walk {
+                dropped: true,
+                ..migrated
+            },
+            Walk {
+                gap: true,
+                ..migrated
+            },
+            Walk {
+                conflict: true,
+                ..migrated
+            },
+        ] {
+            for shown in UNREAD {
+                let saved = Saved {
+                    base: Some(broken),
+                    ..over()
+                };
+                assert!(check(None, shown, saved), "{broken:?} {shown:?}");
+            }
+        }
+        // The base and where its edges lead are known, live or observed.
+        let carried = || Saved {
+            base: Some(migrated),
+            ..over()
+        };
+        assert!(!check(None, record(live(4, D[2], Some(D[0]))), carried()));
+        let copy = Walk::from(4, D[2]);
+        let base = Walk { ..migrated };
+        for shown in UNREAD {
+            assert!(!check(Some(copy), shown, carried()));
+            assert!(!check(Some(base), shown, carried()));
+            assert!(!check(Some(Walk::from(3, D[0])), shown, over()));
+            // A's edit over the base, observed.
+            assert!(check(Some(Walk::from(4, D[3])), shown, over()));
+        }
+        assert!(check(None, record(live(4, D[3], Some(D[0]))), over()));
+        assert!(!check(None, record(live(3, D[0], None)), over()));
+    }
+
+    // TEST-S6-02. Rules 2 and 3: the base stands in the upload's epoch, or
+    // only migrated after a rotation; for a first revision, verified
+    // absence in either.
+    #[test]
+    fn rules_two_and_three_read_where_the_base_stands() {
+        let check = |epoch, shown, saved| drawn(&evidence(epoch, None, shown, saved)).base;
+        let over = || saved(4, D[1], Some(D[0]));
+        let base = record(live(3, D[0], None));
+        assert_eq!(check(1, base, over()), Base::Standing);
+        let carried = || Saved {
+            base: Some(Walk {
+                revision: 4,
+                digest: D[2],
+                edges: 1,
+                ..Walk::from(3, D[0])
+            }),
+            ..over()
+        };
+        let copy = record(live(4, D[2], Some(D[0])));
+        assert_eq!(check(2, copy, carried()), Base::Migrated(Some((4, D[2]))));
+        // The unmigrated base after a rotation, or another record.
+        assert_eq!(check(2, base, over()), Base::Unproven);
+        assert_eq!(
+            check(2, record(live(5, D[3], Some(D[2]))), carried()),
+            Base::Unproven
+        );
+        let first = || saved(1, D[1], None);
+        assert_eq!(check(1, Shown::Absent, first()), Base::Standing);
+        assert_eq!(check(2, Shown::Absent, first()), Base::Migrated(None));
+        for shown in [Shown::Withheld, Shown::Failed(Error::Behind)] {
+            assert_eq!(check(2, shown, first()), Base::Unproven);
+            assert_eq!(check(2, shown, carried()), Base::Unproven);
+        }
+    }
+
+    // SPEC-REPLAY-1 before SPEC-REPLAY-3. The durable observation against
+    // the current record: a rollback contradicts it, a crossed drop does
+    // not, and a conflict on the signed path does without any record.
+    #[test]
+    fn the_observation_stops_by_replay_one() {
+        let check = |observed: Option<Walk>, shown| {
+            stopped(&evidence(1, observed, shown, saved(1, D[1], None)))
+        };
+        let creation = Walk::from(1, D[2]);
+        assert!(!check(None, Shown::Absent));
+        assert!(check(Some(creation), Shown::Absent));
+        assert!(check(Some(creation), record(live(1, D[3], None))));
+        assert!(!check(Some(creation), record(live(1, D[2], None))));
+        let crossed = Walk {
+            revision: 2,
+            digest: D[3],
+            edges: 1,
+            dropped: true,
+            ..Walk::from(1, D[2])
+        };
+        assert!(!check(Some(crossed), record(drop(2, D[3], D[2]))));
+        let conflict = Walk {
+            dropped: false,
+            conflict: true,
+            ..crossed
+        };
+        for shown in [Shown::Withheld, Shown::Failed(Error::Behind)] {
+            assert!(!check(Some(crossed), shown));
+            assert!(check(Some(conflict), shown));
+        }
+    }
+
+    // A send and a seal each need judge: one send per pass, and a plan only
+    // under the head epoch's key.
+    #[test]
+    fn sends_and_seals_come_only_from_judge() {
+        let retry = || evidence(1, None, Shown::Absent, saved(1, D[1], None));
+        assert!(matches!(settle_of(&retry()), Settlement::Retry));
+        let again = Evidence {
+            sent: true,
+            ..retry()
+        };
+        assert!(matches!(
+            settle_of(&again),
+            Settlement::Done(Ok(Settle::Unconfirmed), None)
+        ));
+        let reseal = || evidence(2, None, Shown::Absent, saved(1, D[1], None));
+        assert!(matches!(settle_of(&reseal()), Settlement::Reseal(_)));
+        let rekeyed = Evidence {
+            keyed: false,
+            ..reseal()
+        };
+        assert!(matches!(
+            settle_of(&rekeyed),
+            Settlement::Done(Err(Error::Rekey), None)
+        ));
+        let fresh = Evidence {
+            saved: None,
+            ..rekeyed
+        };
+        assert!(matches!(judge(&fresh).next, Err(Error::Rekey)));
+        assert!(matches!(
+            judge(&Evidence {
+                keyed: true,
+                ..fresh
+            })
+            .next,
+            Ok(Plan {
+                revision: 1,
+                predecessor: None,
+                ..
+            })
+        ));
+    }
+
+    fn settle_of(evidence: &Evidence) -> Settlement {
+        judge(evidence).settle.unwrap()
     }
 
     // Each journal safeguard holds alone. A confirmation judges the upload
@@ -1411,20 +1493,19 @@ mod tests {
         let ours = live(2, D[2], Some(D[0]));
         let path = Some((Walk::from(2, D[1]), at));
         let evidence = Evidence {
-            epoch: 1,
+            head: at,
+            keyed: true,
+            sent: false,
             observed: Some(seen),
             path,
             latest: None,
             shown: Shown::Record(ours, at),
             saved: Some(Saved {
-                upload: upload(2, D[2], Some(D[0])),
-                walk: Walk::from(2, D[2]),
-                base: Some(Walk::from(1, D[0])),
-                writer: at,
                 path,
+                ..saved(2, D[2], Some(D[0]))
             }),
         };
-        let Some((settled, Some(advance))) = judge(&evidence).settle else {
+        let Settlement::Done(settled, Some(advance)) = settle_of(&evidence) else {
             panic!("no confirmation");
         };
         assert_eq!(settled, Ok(Settle::Confirmed));

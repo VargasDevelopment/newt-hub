@@ -10,7 +10,7 @@ use std::vec::Vec;
 
 use super::{
     Hash, Id, Operation,
-    client::{self, Binding, Client, Error, Outcome, Position, Result, Signer, Transport},
+    client::{self, Client, Error, Outcome, Result, Signer, Transport},
 };
 use crate::{
     crypto::{NetworkEntropy, TryCryptoRng, sha256},
@@ -20,7 +20,7 @@ use crate::{
         durable::{DurableRoster, Observation, StoreError},
     },
 };
-use evidence::{Evidence, Reply, judge};
+use evidence::{Evidence, Settlement, judge};
 pub use evidence::{Intent, Journal};
 
 const MAX_JOURNAL: usize = 4096;
@@ -34,6 +34,11 @@ pub struct Session<'a, S, T> {
     pub content_key: &'a [u8; 32],
 }
 
+/// Proof that a catch-up just reached the pinned head and froze nothing:
+/// the only way to read a record, so no read follows a fork or a Hub
+/// behind this reader.
+struct CaughtUp(());
+
 impl<S: Signer, T: Transport> Session<'_, S, T> {
     pub fn journal(&self, book: &Id) -> Result<Journal> {
         let collection = self.head()?.collection;
@@ -43,13 +48,103 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         }
     }
 
+    /// Adopt every verified successor after the durable head, for a caller
+    /// that reads nothing.
+    pub fn catch_up(&mut self) -> Result<()> {
+        self.adopt().map(|CaughtUp(())| ())
+    }
+
+    /// Catch up, read `book`'s live record and judge it against the signed
+    /// path from this reader's observation. A new observation is saved
+    /// before the verdict returns. A stop or a gap keeps the old one.
+    pub fn observe(&mut self, book: &Id) -> Result<Verdict> {
+        let mut journal = self.journal(book)?;
+        let read = self.read(book);
+        let judgement = judge(&self.evidence(book, &journal, Some(read), false)?);
+        if let Some(advance) = judgement.observe
+            && journal.advance(advance)
+        {
+            self.save(book, &journal)?;
+        }
+        judgement.verdict
+    }
+
+    /// Seal `locator` as the next revision `judge` allows and journal it
+    /// before the first send, then settle it.
+    pub fn upload(
+        &mut self,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        book: &Id,
+        locator: &[u8],
+    ) -> Result<Option<Settle>> {
+        let mut journal = self.journal(book)?;
+        let plan = judge(&self.evidence(book, &journal, None, false)?).next?;
+        journal.stage(plan.seal(entropy, self.content_key, book, locator.into())?);
+        self.save(book, &journal)?;
+        self.reconcile(entropy, book)
+    }
+
+    /// Settle `book`'s saved upload by SPEC-REPLAY-3: confirm it, send its
+    /// exact bytes again, or reseal its locator over a verified migrated
+    /// base, journaling the new bytes before they are sent. Reader choice
+    /// and missing evidence keep the intent. A confirmed upload that a
+    /// signed drop removed is reported by the next `observe`. None when
+    /// nothing is saved, and then nothing is read.
+    pub fn reconcile(
+        &mut self,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        book: &Id,
+    ) -> Result<Option<Settle>> {
+        let mut sent = false;
+        loop {
+            let mut journal = self.journal(book)?;
+            let read = journal.intent().is_some().then(|| self.read(book));
+            match judge(&self.evidence(book, &journal, read, sent)?).settle {
+                None => return Ok(None),
+                Some(Settlement::Done(settled, advance)) => {
+                    if let Some(advance) = advance
+                        && journal.advance(advance)
+                    {
+                        self.save(book, &journal)?;
+                    }
+                    return settled.map(Some);
+                }
+                Some(Settlement::Retry) => {}
+                Some(Settlement::Reseal(plan)) => {
+                    let locator = journal.intent().ok_or(Error::Store)?.locator.clone();
+                    journal.stage(plan.seal(entropy, self.content_key, book, locator)?);
+                    self.save(book, &journal)?;
+                }
+            }
+            self.send(book)?;
+            sent = true;
+        }
+    }
+
+    /// Send the durably saved envelope over its base revision. Its outcome
+    /// settles from the record read back, never from the receipt.
+    fn send(&mut self, book: &Id) -> Result<()> {
+        let journal = self.journal(book)?;
+        let intent = journal.intent().ok_or(Error::Store)?;
+        let revision = evidence::header(&intent.envelope)?.0.revision;
+        let base = revision.checked_sub(1).filter(|&base| base != 0);
+        let request = client::record_cas(base, &intent.envelope)?;
+        match self
+            .client
+            .mutate(self.transport, Operation::RecordCas, &request)?
+        {
+            Outcome::Committed(_) | Outcome::Conflict => Ok(()),
+            Outcome::Pending => Err(Error::Pending),
+        }
+    }
+
     /// Fetch and adopt every verified successor after the durable head. A
     /// Hub that no longer serves this head sends its full chain instead, in
     /// which a valid alternate child proves a fork and freezes sync. A
     /// reply that does not end at the durable head, such as a shorter or
     /// repeated chain, is a Hub behind this reader. The tip is the reply's
     /// own: its last successor, else its genesis, else the suffix start.
-    pub fn catch_up(&mut self) -> Result<()> {
+    fn adopt(&mut self) -> Result<CaughtUp> {
         let head = self.head()?;
         let (reply, suffix) = match self.read_roster(Some(&head.head)) {
             Err(Error::Refused) => (self.read_roster(None)?, false),
@@ -72,159 +167,35 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         if tip != self.head()?.head {
             return Err(Error::Behind);
         }
-        Ok(())
-    }
-
-    /// Catch up, read `book`'s live record and judge it against the signed
-    /// path from this reader's observation. A new observation is saved
-    /// before the verdict returns. A stop or a gap keeps the old one.
-    pub fn observe(&mut self, book: &Id) -> Result<Verdict> {
-        let mut journal = self.journal(book)?;
-        let reply = self.reply(book);
-        let judgement = judge(&self.evidence(book, &journal, Some(reply))?);
-        if let Some(advance) = judgement.observe
-            && journal.advance(advance)
-        {
-            self.save(book, &journal)?;
-        }
-        judgement.verdict
-    }
-
-    /// Seal `locator` as the next revision `judge` allows and journal it
-    /// before the first send, then settle it.
-    pub fn upload(
-        &mut self,
-        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
-        book: &Id,
-        locator: &[u8],
-    ) -> Result<Option<Settle>> {
-        let mut journal = self.journal(book)?;
-        let (revision, predecessor) = judge(&self.evidence(book, &journal, None)?).next?;
-        let envelope = client::seal_position(
-            entropy,
-            self.content_key,
-            &Position {
-                book: *book,
-                revision,
-                predecessor,
-                binding: Binding::Writer(self.current()?),
-                locator,
-            },
-        )?;
-        journal.stage(Intent {
-            envelope,
-            locator: locator.into(),
-        });
-        self.save(book, &journal)?;
-        self.reconcile(entropy, book)
-    }
-
-    /// Settle `book`'s saved upload by SPEC-REPLAY-3: confirm it, send its
-    /// exact bytes again, or reseal its locator over a verified migrated
-    /// base, journaling the new bytes before they are sent. Reader choice
-    /// and missing evidence keep the intent. A confirmed upload that a
-    /// signed drop removed is reported by the next `observe`. None when
-    /// nothing is saved.
-    pub fn reconcile(
-        &mut self,
-        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
-        book: &Id,
-    ) -> Result<Option<Settle>> {
-        let mut sent = false;
-        loop {
-            let settled = self.settle(book)?;
-            let Some(Settle::RetryExact | Settle::Reseal { .. }) = settled else {
-                return Ok(settled);
-            };
-            // One send per pass. The record read back settles it.
-            if sent {
-                return Ok(Some(Settle::Unconfirmed));
-            }
-            if let Some(Settle::Reseal {
-                revision,
-                predecessor,
-            }) = settled
-            {
-                self.reseal(entropy, book, revision, predecessor)?;
-            }
-            self.send(book)?;
-            sent = true;
-        }
-    }
-
-    /// Catch up, read the live record and act on `judge`'s settlement of
-    /// the saved upload. With nothing saved, nothing is read.
-    fn settle(&mut self, book: &Id) -> Result<Option<Settle>> {
-        let mut journal = self.journal(book)?;
-        let reply = journal.intent().is_some().then(|| self.reply(book));
-        let Some((settled, advance)) = judge(&self.evidence(book, &journal, reply)?).settle else {
-            return Ok(None);
-        };
-        if let Some(advance) = advance {
-            journal.advance(advance);
-            self.save(book, &journal)?;
-        }
-        settled.map(Some)
-    }
-
-    fn reseal(
-        &mut self,
-        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
-        book: &Id,
-        revision: u32,
-        predecessor: Option<Hash>,
-    ) -> Result<()> {
-        let mut journal = self.journal(book)?;
-        let head = self.current()?;
-        let locator = journal.intent().ok_or(Error::Store)?.locator.clone();
-        let envelope = client::seal_position(
-            entropy,
-            self.content_key,
-            &Position {
-                book: *book,
-                revision,
-                predecessor,
-                binding: Binding::Writer(head),
-                locator: &locator,
-            },
-        )?;
-        journal.stage(Intent { envelope, locator });
-        self.save(book, &journal)
-    }
-
-    /// Send the saved envelope over its base revision. Its outcome settles
-    /// from the record read back, never from the receipt.
-    fn send(&mut self, book: &Id) -> Result<()> {
-        let journal = self.journal(book)?;
-        let intent = journal.intent().ok_or(Error::Store)?;
-        let revision = evidence::header(&intent.envelope)?.0.revision;
-        let base = revision.checked_sub(1).filter(|&base| base != 0);
-        let request = client::record_cas(base, &intent.envelope)?;
-        match self
-            .client
-            .mutate(self.transport, Operation::RecordCas, &request)?
-        {
-            Outcome::Committed(_) | Outcome::Conflict => Ok(()),
-            Outcome::Pending => Err(Error::Pending),
-        }
+        Ok(CaughtUp(()))
     }
 
     /// One live read: catch up to the Hub's chain, then read the record.
-    /// Each outcome, failure included, is evidence for `judge` to weigh.
-    fn reply(&mut self, book: &Id) -> Reply {
-        let roster = self.catch_up();
-        let record = self.client.call(
+    /// A failed catch-up reads nothing, and is evidence for `judge` to
+    /// weigh like any failed read.
+    fn read(&mut self, book: &Id) -> Result<Vec<u8>> {
+        let caught_up = self.adopt()?;
+        self.read_record(caught_up, book)
+    }
+
+    fn read_record(&mut self, _: CaughtUp, book: &Id) -> Result<Vec<u8>> {
+        self.client.call(
             self.transport,
             Operation::RecordRead,
             &client::record_read(book),
-        );
-        Reply { roster, record }
+        )
     }
 
     /// Everything `judge` may use for `book`.
-    fn evidence(&self, book: &Id, journal: &Journal, reply: Option<Reply>) -> Result<Evidence> {
+    fn evidence(
+        &self,
+        book: &Id,
+        journal: &Journal,
+        read: Option<Result<Vec<u8>>>,
+        sent: bool,
+    ) -> Result<Evidence> {
         let key = (self.epoch, self.content_key);
-        Evidence::gather(self.roster, key, book, journal, reply)
+        Evidence::gather(self.roster, key, book, journal, read, sent)
     }
 
     fn read_roster(&mut self, after: Option<&Hash>) -> Result<Vec<u8>> {
@@ -237,15 +208,6 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
 
     fn head(&self) -> Result<Checkpoint> {
         Ok(self.roster.verified().map_err(store)?.checkpoint())
-    }
-
-    /// The verified head, which must be in this session's epoch.
-    fn current(&self) -> Result<Checkpoint> {
-        let head = self.head()?;
-        if head.epoch != self.epoch {
-            return Err(Error::Rekey);
-        }
-        Ok(head)
     }
 
     fn save(&mut self, book: &Id, journal: &Journal) -> Result<()> {
