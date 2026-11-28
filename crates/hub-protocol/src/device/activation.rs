@@ -301,6 +301,9 @@ pub struct Activation<J, K> {
     status: Status,
     sealed: [u8; MAX_RECORD],
     sealed_len: usize,
+    /// A save or erase is unconfirmed, so the status in memory may not be the
+    /// durable one. Nothing reports Saved until a restore reads it again,
+    /// except a Forget, which replaces it.
     uncertain: bool,
 }
 
@@ -351,6 +354,9 @@ impl<J: Journal, K: SealingKey> Activation<J, K> {
         credentials: &DeviceCredentials,
         attempt: Hash,
     ) -> Outcome {
+        if self.uncertain {
+            return Outcome::Refused(Refusal::Uncertain);
+        }
         match self.status {
             Status::Off => {}
             Status::Pending { attempt: saved, .. } if saved == attempt => return Outcome::Saved,
@@ -374,7 +380,10 @@ impl<J: Journal, K: SealingKey> Activation<J, K> {
                 match self.key.create(&fresh) {
                     Saved::Saved => *key = *fresh,
                     Saved::NotSaved => return Outcome::NotSaved,
-                    Saved::Unconfirmed => return Outcome::Unconfirmed,
+                    Saved::Unconfirmed => {
+                        self.uncertain = true;
+                        return Outcome::Unconfirmed;
+                    }
                 }
             }
         }
@@ -384,6 +393,9 @@ impl<J: Journal, K: SealingKey> Activation<J, K> {
 
     /// Record the authority's approved core for the same attempt.
     pub fn record_candidate(&mut self, radio: &mut impl Radio, attempt: Hash, core: Hash) -> Outcome {
+        if self.uncertain {
+            return Outcome::Refused(Refusal::Uncertain);
+        }
         let Status::Pending { attempt: saved, candidate } = self.status else {
             return Outcome::Refused(Refusal::Status);
         };
@@ -430,6 +442,9 @@ impl<J: Journal, K: SealingKey> Activation<J, K> {
 
     /// Turn sync on or off and keep the credentials.
     pub fn set_enabled(&mut self, radio: &mut impl Radio, enabled: bool) -> Outcome {
+        if self.uncertain {
+            return Outcome::Refused(Refusal::Uncertain);
+        }
         match self.status {
             Status::Active { enabled: now } if now == enabled => Outcome::Saved,
             Status::Active { .. } => self.recommit(radio, Status::Active { enabled }),
@@ -473,9 +488,9 @@ impl<J: Journal, K: SealingKey> Activation<J, K> {
         let key = self.key.erase();
         match journal {
             Saved::Saved => self.settle(Status::Off, &[]),
-            Saved::Unconfirmed => self.uncertain = true,
-            Saved::NotSaved => {}
+            Saved::Unconfirmed | Saved::NotSaved => {}
         }
+        self.uncertain |= journal == Saved::Unconfirmed || key == Saved::Unconfirmed;
         // An erased key leaves any sealed copy unopenable, so nothing here
         // can connect again even where the journal write failed.
         if key == Saved::Saved && journal != Saved::Saved {

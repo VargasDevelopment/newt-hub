@@ -14,7 +14,7 @@ use newt_hub_protocol::{
             open_journal,
         },
         credentials::{CollectionKeys, DeviceCredentials, DeviceSecrets, MAX_PAYLOAD, Trust},
-        seal::{self, MAX_RECORD, Purpose},
+        seal::{self, MAX_PLAINTEXT, MAX_RECORD, Purpose},
     },
     roster::Checkpoint,
 };
@@ -89,6 +89,8 @@ struct Disk {
     other_nvs: Vec<(&'static str, [u8; 32])>,
     nvs_full: bool,
     erase_fails: bool,
+    /// The next key write lands, or not, without a confirmed read-back.
+    key_unconfirmed: Option<bool>,
     key_reads: usize,
     key_writes: usize,
 }
@@ -153,6 +155,10 @@ impl SealingKey for Nvs {
             return Saved::NotSaved;
         }
         disk.key_writes += 1;
+        if let Some(lands) = disk.key_unconfirmed.take() {
+            disk.key = lands.then_some(*key);
+            return Saved::Unconfirmed;
+        }
         disk.key = Some(*key);
         Saved::Saved
     }
@@ -161,6 +167,10 @@ impl SealingKey for Nvs {
         disk.key_writes += 1;
         if disk.erase_fails {
             return Saved::NotSaved;
+        }
+        if let Some(lands) = disk.key_unconfirmed.take() {
+            disk.key = disk.key.filter(|_| !lands);
+            return Saved::Unconfirmed;
         }
         disk.key = None;
         Saved::Saved
@@ -273,6 +283,13 @@ fn the_largest_credentials_fit_the_local_bound() {
     let mut buffer = [0; MAX_PAYLOAD];
     let len = credentials.encode(&mut buffer).unwrap().len();
     assert!(len <= MAX_PAYLOAD, "{len}");
+
+    // MAX_RECORD is exact: a full plaintext fills it.
+    let mut record = [0; MAX_RECORD];
+    let full = seal::seal(
+        &mut entropy(), &[9; 32], &COLLECTION, Purpose::Credentials, &mut [0; MAX_PLAINTEXT], &mut record,
+    );
+    assert_eq!(full.unwrap().len(), MAX_RECORD);
 }
 
 #[test]
@@ -379,6 +396,75 @@ fn unsynced_read_back_is_unconfirmed_and_blocks_progress() {
     assert_eq!(outcome, Outcome::Refused(Refusal::Uncertain));
     // The cached write never became durable.
     assert_eq!(boot(&disk, Fault::None).0.status(), Status::Off);
+}
+
+#[test]
+fn an_unconfirmed_save_blocks_the_idempotent_answers_too() {
+    // A lost Off leaves Active in memory; asking for either says so, rather
+    // than calling a status Saved that the card may not hold.
+    let disk = Shared::default();
+    drop(active(&disk));
+    let mut device = armed(&disk, Fault::CutLanded);
+    assert_eq!(device.set_enabled(&mut radio_off(), false), Outcome::Unconfirmed);
+    for enabled in [true, false] {
+        let outcome = device.set_enabled(&mut radio_off(), enabled);
+        assert_eq!(outcome, Outcome::Refused(Refusal::Uncertain), "set_enabled({enabled})");
+    }
+    let Status::Active { enabled: false } = boot(&disk, Fault::None).0.status() else {
+        panic!("the card holds Off, so an earlier Saved for on was wrong");
+    };
+
+    // Pending with a candidate, then an unconfirmed activation.
+    let disk = Shared::default();
+    let mut device = pending(&disk);
+    assert_eq!(device.record_candidate(&mut radio_off(), ATTEMPT, CORE), Outcome::Saved);
+    drop(device);
+    let mut device = armed(&disk, Fault::CutLanded);
+    let outcome =
+        device.activate(&mut radio_off(), &mut entropy(), ATTEMPT, CORE, checkpoint(2), keys());
+    assert_eq!(outcome, Outcome::Unconfirmed);
+    let outcome = device.record_candidate(&mut radio_off(), ATTEMPT, CORE);
+    assert_eq!(outcome, Outcome::Refused(Refusal::Uncertain), "record_candidate");
+    let outcome =
+        device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT);
+    assert_eq!(outcome, Outcome::Refused(Refusal::Uncertain), "begin_pending");
+}
+
+#[test]
+fn an_unconfirmed_key_create_blocks_progress_until_a_restore() {
+    for lands in [true, false] {
+        let disk = Shared::default();
+        let mut device = armed(&disk, Fault::None);
+        disk.borrow_mut().key_unconfirmed = Some(lands);
+        let begin = |device: &mut Activation<Card, Nvs>| {
+            device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT)
+        };
+        assert_eq!(begin(&mut device), Outcome::Unconfirmed);
+        assert_eq!(begin(&mut device), Outcome::Refused(Refusal::Uncertain), "create, lands {lands}");
+        assert_eq!(disk.borrow().writes, 0);
+        drop(device);
+        assert_eq!(begin(&mut boot(&disk, Fault::None).0), Outcome::Saved);
+    }
+}
+
+#[test]
+fn an_unconfirmed_key_erase_blocks_progress_until_a_restore() {
+    for lands in [true, false] {
+        let disk = Shared::default();
+        let mut device = active(&disk);
+        disk.borrow_mut().key_unconfirmed = Some(lands);
+        let report = device.forget(&mut radio_off(), ForgetRole::Member).unwrap();
+        assert_eq!((report.journal, report.key), (Saved::Saved, Saved::Unconfirmed));
+        assert_eq!(device.status(), Status::Off);
+        let begin = |device: &mut Activation<Card, Nvs>| {
+            device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT)
+        };
+        assert_eq!(begin(&mut device), Outcome::Refused(Refusal::Uncertain), "erase, lands {lands}");
+        // Forget itself stays available, and a verified one is enough to stop.
+        assert!(device.forget(&mut radio_off(), ForgetRole::Member).unwrap().verified());
+        drop(device);
+        assert_eq!(begin(&mut boot(&disk, Fault::None).0), Outcome::Saved);
+    }
 }
 
 // ---- Activation boundaries (TEST-S7-02) ----------------------------------
@@ -506,6 +592,28 @@ fn activation_waits_for_the_radio_fence() {
         device.activate(&mut Wifi { on: true }, &mut entropy(), ATTEMPT, CORE, checkpoint(2), keys());
     assert_eq!(outcome, Outcome::Refused(Refusal::RadioOn));
     assert_eq!(disk.borrow().writes, writes);
+}
+
+#[test]
+fn every_other_save_needs_the_radio_fence_and_touches_nothing_without_it() {
+    let on = || Wifi { on: true };
+    let refused = Outcome::Refused(Refusal::RadioOn);
+    let disk = Shared::default();
+    let mut device = pending(&disk);
+    let touched = |disk: &Shared| (disk.borrow().writes, disk.borrow().key_writes);
+    let before = touched(&disk);
+    assert_eq!(device.record_candidate(&mut on(), ATTEMPT, CORE), refused, "record_candidate");
+    assert_eq!(touched(&disk), before);
+
+    let disk = Shared::default();
+    let mut device = active(&disk);
+    let before = touched(&disk);
+    assert_eq!(device.set_enabled(&mut on(), false), refused, "set_enabled");
+    let approved = ApprovedTrust(Trust::Pin([8; 32]));
+    assert_eq!(device.replace_trust(&mut on(), &mut entropy(), approved), refused, "replace_trust");
+    assert_eq!(device.forget(&mut on(), ForgetRole::Member), Err(Refusal::RadioOn), "forget");
+    assert_eq!(touched(&disk), before);
+    assert_eq!(device.status(), Status::Active { enabled: true });
 }
 
 #[test]
