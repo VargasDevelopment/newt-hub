@@ -779,8 +779,9 @@ fn deciding<'a>(evidence: &'a Evidence, saved: &'a Saved) -> Option<&'a (Walk, C
 /// SPEC-REPLAY-3 rule 4's one test of a competing live record, the same
 /// for every action and order. None competes while a signed drop on the
 /// deciding walk decides: it leaves no position to offer, and that
-/// settlement rests on the adopted chain alone. A signed conflict leaves the conflicting record to offer.
-/// Otherwise a record competes unless it is older than the upload, is the
+/// settlement rests on the adopted chain alone. A signed conflict on that
+/// walk is also on the observation's path, so `judge` refuses the reply
+/// and offers nothing. Otherwise a record competes unless it is older than the upload, is the
 /// upload or where its clean signed edges lead or a direct successor of
 /// either, or is the live base its clean signed edges lead to. Revisions
 /// rise along a history, so anything older is the base's past or a
@@ -2438,6 +2439,10 @@ mod tests {
                 "{shown:?}"
             );
             assert_eq!(judgement.drop.map(|drop| drop.digest), drop, "{shown:?}");
+            // A refused reply moves no observation, not even to the drop.
+            if refused {
+                assert_eq!(judgement.observed, [None, None], "{shown:?}");
+            }
         }
         let held = judge(&evidence(at_drop, Walk::from(1, D[0]), record(reupload))).rival;
         assert_eq!(held.map(|rival| rival.record.digest), Some(D[3]));

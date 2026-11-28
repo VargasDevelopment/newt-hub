@@ -4144,8 +4144,8 @@ fn scenario(seed: u64, strict: bool) -> Reached {
             // A fresh reader on B's adopted chain: no observation, no intent.
             20 => {
                 let _ = fs::remove_file(journal_path(&dir, &book));
-                // What it opened goes with it.
-                (opened[b], verifieds[b].read) = Default::default();
+                // What it opened and sealed goes with it.
+                (opened[b], own[b], verifieds[b].read) = Default::default();
                 if shadow.as_ref().is_some_and(|shadow| shadow.book == b) {
                     shadow = None;
                 }
