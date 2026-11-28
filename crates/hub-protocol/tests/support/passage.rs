@@ -223,12 +223,14 @@ pub enum Fault {
 }
 
 /// Durable local progress: survives every reboot in these tests.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Store {
     pub record: Option<(u32, Spot, Option<Hash>)>,
     /// Writes that reached the record.
     pub writes: usize,
     pub faults: VecDeque<Fault>,
+    /// Runs once the next commit is written, to fault what follows it.
+    pub on_commit: Option<fn()>,
 }
 
 impl Store {
@@ -278,6 +280,9 @@ impl Progress for Store {
             }
             None => {
                 self.write(spot, Some(apply));
+                if let Some(then) = self.on_commit.take() {
+                    then();
+                }
                 Commit::Confirmed
             }
         }

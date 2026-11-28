@@ -126,11 +126,18 @@ pub enum Commit {
     Failed,
 }
 
-/// The one approve/decline prompt. The labels are text on it, not another
-/// screen.
+/// The one approve/decline prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prompt<P> {
     pub position: P,
+    pub labels: Labels,
+    /// Binds the answer to this prompt.
+    pub token: Token,
+}
+
+/// Text on the prompt, not another screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Labels {
     /// Placed by chapter fraction only.
     pub approximate: bool,
     /// Past records this reader never saw.
@@ -138,17 +145,14 @@ pub struct Prompt<P> {
     /// Another device's edit competes with this reader's unsent one.
     /// Approving moves there; declining keeps this reader's position.
     pub choice: bool,
-    /// Binds the answer to this prompt.
-    pub token: Token,
 }
 
-/// What a prompt asked: the offered record's apply identity and labels.
-/// An answer to anything else is stale.
+/// What a prompt asked: the offered record's apply identity and every
+/// label shown. An answer to anything else is stale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
     apply: Hash,
-    approximate: bool,
-    choice: bool,
+    labels: Labels,
 }
 
 /// What the reader boot did with the book's accepted position.
@@ -177,13 +181,16 @@ pub enum Reason {
     /// The text could not be read; the next boot tries again.
     Unavailable,
     /// Every attempt is used. The same prompt asks again, and a landed
-    /// write is still seen by its apply identity.
+    /// write is still seen by its apply identity. Text still unreadable
+    /// then holds the prompt back until it reads; nothing was written, so
+    /// nothing is written twice.
     Exhausted,
 }
 
-/// A book's offer as the ordinary reader sees it. A call that fails,
-/// `Err(Frozen)` included, saves nothing and never blocks reading: the book
-/// opens on local progress as before.
+/// A book's offer as the ordinary reader sees it. A call that fails never
+/// blocks reading: the book opens on local progress as before. `Err(Frozen)`
+/// saves nothing; a save left unconfirmed may have landed whole, and the
+/// next call after a reopen sees it.
 pub struct Reader<'a> {
     pub roster: &'a mut DurableRoster,
 }
@@ -217,15 +224,17 @@ impl Reader<'_> {
                 return Ok(None);
             }
         };
-        Ok(Some(Prompt {
-            position,
+        let labels = Labels {
             approximate,
             gap: candidate.gap,
             choice: offer.rival,
+        };
+        Ok(Some(Prompt {
+            position,
+            labels,
             token: Token {
                 apply: identity(book, &candidate.record.digest, &candidate.locator),
-                approximate,
-                choice: offer.rival,
+                labels,
             },
         }))
     }
@@ -234,8 +243,10 @@ impl Reader<'_> {
     /// the reboot into the reader. Either answer observes the offered
     /// record and clears a held rival with its intent in one save. Approval
     /// stages the position with its apply identity and the local progress
-    /// it replaces. Returns false, changing nothing, when `token` is not
-    /// the current prompt's: the current prompt asks instead.
+    /// it replaces. Returns false when `token` is not the current prompt's:
+    /// the current prompt asks instead, and the answer changes nothing. A
+    /// passage the text model now refuses is declined without a word and
+    /// saved, as at the prompt.
     pub fn answer<P: Passage, R: Progress>(
         &mut self,
         book: &Id,
@@ -251,7 +262,7 @@ impl Reader<'_> {
         journal.answer(approve.then(|| Accepted {
             apply: token.apply,
             progress: progress.identity(),
-            approximate: token.approximate,
+            approximate: token.labels.approximate,
             attempts: 0,
         }));
         self.save(book, &journal)?;

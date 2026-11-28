@@ -25,8 +25,8 @@ use crate::{
     },
 };
 pub use apply::{
-    Boot, Commit, Locator, MAX_ATTEMPTS, Passage, Progress, Prompt, Reader, Reason, Resolved,
-    Token, identity,
+    Boot, Commit, Labels, Locator, MAX_ATTEMPTS, Passage, Progress, Prompt, Reader, Reason,
+    Resolved, Token, identity,
 };
 pub use evidence::{Accepted, Candidate, Intent, Journal, Offer, Stage};
 use evidence::{Decision, Evidence, Settlement, judge};
@@ -46,9 +46,9 @@ enum Action {
 
 /// One sync pass holding the content key of `epoch`. A record `observe`
 /// reports as new, a successor or past a gap is journaled as the offer, and
-/// a held rival replaces a waiting offer. A `Choice` blocks further uploads
-/// of the book until the reader answers through `Reader::answer`, and
-/// accepted work blocks them until the reader boot settles it.
+/// a held rival replaces a waiting offer. Any waiting offer blocks further
+/// uploads of the book until the reader answers through `Reader::answer`,
+/// and accepted work blocks them until the reader boot settles it.
 pub struct Session<'a, S, T> {
     pub client: &'a Client<S>,
     pub transport: &'a mut T,
@@ -89,10 +89,10 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     /// Settle `book`'s saved upload by SPEC-REPLAY-3: confirm it, send its
     /// exact bytes again, or reseal its locator over a verified migrated
     /// base, journaling the new bytes before they are sent. Reader choice
-    /// and missing evidence keep the intent; a choice with nothing to offer
-    /// clears it and reports None. A confirmed upload that a signed drop
-    /// removed is reported by the next `observe`. None when nothing is
-    /// saved, and then nothing is read.
+    /// and missing evidence keep the intent; a signed drop that leaves
+    /// nothing to choose clears it as `Kept`. A confirmed upload that a
+    /// signed drop removed is reported by the next `observe`. None when
+    /// nothing is saved, and then nothing is read.
     pub fn reconcile(
         &mut self,
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
