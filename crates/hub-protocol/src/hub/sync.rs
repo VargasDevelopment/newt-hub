@@ -38,7 +38,10 @@ enum Action {
     Reconcile { sent: bool },
 }
 
-/// One sync pass holding the content key of `epoch`.
+/// One sync pass holding the content key of `epoch`. A `Choice` settles
+/// only by the reader's decision, which clears the held rival and its
+/// intent; that action is not built yet, so until it is, `Choice` blocks
+/// every further upload of the book.
 pub struct Session<'a, S, T> {
     pub client: &'a Client<S>,
     pub transport: &'a mut T,

@@ -2454,11 +2454,11 @@ fn an_upload_over_a_standing_drop_reseals_after_a_rotation() {
     }
 }
 
-// SPEC-REPLAY-1: another book's or collection's record is refused at the
-// first read, before any epoch check, and never re-read as if it cited
-// newer roster state. Negative control: the same record for this book and
-// collection, citing an epoch the Hub never published, is re-read and
-// stays pending.
+// SPEC-REPLAY-1: another book's or collection's record or drop proof is
+// refused at the first read, before any epoch check or catch-up, and never
+// re-read as if it cited newer roster state. Negative controls: the same
+// record or proof for this book and collection, citing state the Hub never
+// published, is re-read and stays pending.
 #[test]
 fn a_record_for_another_book_is_refused_at_the_first_read() {
     let [book, other, ..] = BOOKS;
@@ -2480,7 +2480,22 @@ fn a_record_for_another_book_is_refused_at_the_first_read() {
         };
         client::seal_position(&mut fresh(1), &world.keys[0], &position).unwrap()
     };
+    // A rotation from a state this reader never held.
+    let unheld = |collection| {
+        let parent = Checkpoint {
+            collection,
+            head: [8; 32],
+            ..head
+        };
+        let devices: Vec<&[u8]> = world.devices.iter().map(Vec::as_slice).collect();
+        let core = core(&parent, 2, &devices, None);
+        sign(&core, &world.commitments, None, &Key::new(1))
+    };
+    let rotation = unheld(head.collection);
     let cases = [
+        (drop_proof(&rotation, &other), Err(Error::Refused), 1),
+        (drop_proof(&unheld([9; 32]), &book), Err(Error::Refused), 1),
+        (drop_proof(&rotation, &book), Err(Error::Pending), 3),
         (seal(other, ahead), Err(Error::Refused), 1),
         (
             seal(
@@ -2496,8 +2511,16 @@ fn a_record_for_another_book_is_refused_at_the_first_read() {
         (seal(book, ahead), Err(Error::Pending), 3),
     ];
     let read = client::record_read(&book);
-    for (envelope, verdict, reads) in cases {
-        world.plant(book, envelope);
+    let collection = world.collection();
+    for (reply, verdict, reads) in cases {
+        let record = Record {
+            revision: 1,
+            digest: sha256(&reply),
+            envelope: reply,
+        };
+        world
+            .net
+            .store(|tx| tx.save_record(collection, book, record));
         let before = world.net.requests.len();
         assert_eq!(world.b(&mut roster, 0).observe(&book), verdict);
         let requests = world.net.requests[before..].iter();

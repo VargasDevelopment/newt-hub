@@ -53,7 +53,8 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         self.adopt().map(|_| ())
     }
 
-    /// One live read of `book`: catch up, read the record, then admit it.
+    /// One live read of `book`: catch up, read the record, refuse it if it
+    /// is another collection's or book's, then admit it.
     /// A drop proof's rotation goes through the durable roster like any
     /// successor. A record citing state past the head gets another catch-up
     /// and read; it stays pending only once every read still cites state
@@ -63,6 +64,7 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         for _ in 0..READS {
             let caught_up = self.adopt()?;
             let reply = self.read_record(caught_up, book)?;
+            client::scoped(&reply, &self.head()?.collection, book)?;
             let reply = match reply.first() {
                 Some(0xf6) if reply.len() == 1 => Reply::Absent,
                 Some(0x82) => {

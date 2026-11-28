@@ -568,7 +568,8 @@ fn plan(evidence: &Evidence, revision: u32, predecessor: Option<Hash>) -> Result
 /// away: it is reported only when the facts cannot decide, and a Hub
 /// behind the reader is only missing evidence.
 fn settle(evidence: &Evidence, saved: &Saved) -> Settlement {
-    match decide(facts(evidence, saved)) {
+    let facts = facts(evidence, saved);
+    match decide(facts) {
         settled @ (Settle::Confirmed | Settle::ConfirmedLost) => Settlement::Done(Ok(settled)),
         Settle::RetryExact | Settle::Reseal { .. } if evidence.sent => {
             Settlement::Done(Ok(Settle::Unconfirmed))
@@ -581,8 +582,12 @@ fn settle(evidence: &Evidence, saved: &Saved) -> Settlement {
             Ok(plan) => Settlement::Reseal(plan),
             Err(error) => Settlement::Done(Err(error)),
         },
+        // A failed read only leaves the write unproven; a stop the signed
+        // evidence already proved stands, as `observe` reports it.
         Settle::Unconfirmed => match evidence.shown {
-            Shown::Failed(error) if error != Error::Behind => Settlement::Done(Err(error)),
+            Shown::Failed(error) if error != Error::Behind && !facts.stopped => {
+                Settlement::Done(Err(error))
+            }
             _ => Settlement::Done(Ok(Settle::Unconfirmed)),
         },
         Settle::Choice => Settlement::Done(Ok(Settle::Choice)),
@@ -711,10 +716,8 @@ impl Chain<'_> {
     /// drop: SPEC-CUTOVER-2 keeps a drop as the base until a re-upload or a
     /// later manifest entry supersedes it.
     fn dropped(&self, reply: &[u8], latest: Option<(Entry, Checkpoint)>) -> Result<Shown> {
+        // The read already refused another collection's or book's proof.
         let proof = client::drop_proof(reply)?;
-        if proof.book != *self.book {
-            return Err(Error::Refused);
-        }
         let state = self.adopted(&proof)?.ok_or(Error::Pending)?;
         match latest {
             Some((entry, at)) if at == state => Ok(Shown::Record(
@@ -1813,5 +1816,33 @@ mod tests {
         let mine = live(2, D[1], Some(D[0]));
         journal.apply(judge(&evidence(journal.rival, mine)), false);
         assert_eq!((journal.intent.is_none(), journal.rival), (true, None));
+    }
+
+    // SPEC-REPLAY-1 decides on signed evidence before any reply, so a
+    // failed read cannot hide a conflict on the path: `observe` reports it
+    // and `reconcile` settles the upload as unconfirmed, not as the read's
+    // error. Negative control: with a clean path the read's error stands.
+    #[test]
+    fn a_failed_read_never_hides_a_signed_conflict() {
+        let conflict = Walk {
+            conflict: true,
+            ..Walk::from(1, D[0])
+        };
+        for (walk, verdict, settled) in [
+            (conflict, Ok(Verdict::Conflict), Ok(Settle::Unconfirmed)),
+            (
+                Walk::from(1, D[0]),
+                Err(Error::Pending),
+                Err(Error::Pending),
+            ),
+        ] {
+            let shown = Shown::Failed(Error::Pending);
+            let judgement = judge(&evidence(1, Some(walk), shown, saved(2, D[1], Some(D[0]))));
+            assert_eq!(judgement.decision.verdict, verdict);
+            let Some(Settlement::Done(result)) = judgement.decision.settle else {
+                panic!("{walk:?} did not settle");
+            };
+            assert_eq!(result, settled);
+        }
     }
 }

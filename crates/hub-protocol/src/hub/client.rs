@@ -367,6 +367,39 @@ pub fn drop_proof(reply: &[u8]) -> Result<DropProof<'_>> {
     })
 }
 
+/// The one gate every record/read reply passes before anything else reads
+/// it: a record or drop proof for another collection or book is refused
+/// outright, never re-read as if it only cited newer roster state. An
+/// envelope names both in its header; a drop proof names its book and its
+/// rotation's core names the collection. An absent reply names nothing.
+pub fn scoped(reply: &[u8], collection: &Hash, book: &Id) -> Result<()> {
+    let codec = codec();
+    let named: (Hash, Id) = match reply.first() {
+        Some(0xf6) if reply.len() == 1 => return Ok(()),
+        Some(0x82) => {
+            let proof = drop_proof(reply)?;
+            let core = codec
+                .decode(Form::SignedSuccessor, proof.successor)?
+                .field(0)?
+                .view(Form::SignedBody)
+                .field(0)?
+                .view(Form::Core);
+            (fixed(core.field(2)?)?, proof.book)
+        }
+        _ => {
+            let header = codec
+                .decode(Form::Envelope, reply)?
+                .field(0)?
+                .view(Form::RecordHeader);
+            (fixed(header.field(2)?)?, fixed(header.field(3)?)?)
+        }
+    };
+    if named != (*collection, *book) {
+        return Err(Error::Refused);
+    }
+    Ok(())
+}
+
 /// The head of the state a signed successor adopts: the hash of its signed
 /// body.
 pub fn successor_head(signed: &[u8]) -> Result<Hash> {
@@ -489,18 +522,12 @@ pub fn open_position(
     book: &Id,
     bytes: &[u8],
 ) -> Result<Opened> {
+    let head = roster.verified().map_err(|_| Error::Refused)?.checkpoint();
+    scoped(bytes, &head.collection, book)?;
     let envelope = codec().decode(Form::Envelope, bytes)?;
     let digest = sha256(bytes);
     let header = envelope.field(0)?.view(Form::RecordHeader);
     let field = |index| header.field(index);
-    let head = roster.verified().map_err(|_| Error::Refused)?.checkpoint();
-    // Another collection's or book's record is refused outright, never
-    // re-read as if it only cited newer roster state.
-    if fixed::<32>(field(2)?).ok() != Some(head.collection)
-        || fixed::<16>(field(3)?).ok().as_ref() != Some(book)
-    {
-        return Err(Error::Refused);
-    }
     let epoch = field(5)?.uint()?;
     if epoch > head.epoch {
         return Err(Error::Ahead);
