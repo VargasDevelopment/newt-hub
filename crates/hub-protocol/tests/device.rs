@@ -584,6 +584,50 @@ fn a_cut_at_the_active_save_reconciles_to_active() {
 }
 
 #[test]
+fn an_unconfirmed_activation_will_not_open_the_old_credentials() {
+    let disk = Shared::default();
+    drop(pending(&disk));
+    let mut device = armed(&disk, Fault::CutLanded);
+    assert_eq!(
+        device.activate(&mut radio_off(), &mut entropy(), ATTEMPT, CORE, checkpoint(2), keys()),
+        Outcome::Unconfirmed,
+    );
+    assert_eq!(device.open().err(), Some(Refusal::Uncertain));
+    let (mut restored, _) = boot(&disk, Fault::None);
+    assert!(restored.open().unwrap().keys.is_some());
+}
+
+#[test]
+fn uncertainty_takes_precedence_over_activation_status() {
+    let disk = Shared::default();
+    let mut device = armed(&disk, Fault::Unsynced);
+    assert_eq!(
+        device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT),
+        Outcome::Unconfirmed,
+    );
+    assert_eq!(device.status(), Status::Off);
+    assert_eq!(
+        device.activate(&mut radio_off(), &mut entropy(), ATTEMPT, CORE, checkpoint(2), keys()),
+        Outcome::Refused(Refusal::Uncertain),
+    );
+}
+
+#[test]
+fn uncertainty_takes_precedence_over_trust_replacement_status() {
+    let disk = Shared::default();
+    let mut device = armed(&disk, Fault::Unsynced);
+    assert_eq!(
+        device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT),
+        Outcome::Unconfirmed,
+    );
+    assert_eq!(device.status(), Status::Off);
+    assert_eq!(
+        device.replace_trust(&mut radio_off(), &mut entropy(), ApprovedTrust(Trust::Ca)),
+        Outcome::Refused(Refusal::Uncertain),
+    );
+}
+
+#[test]
 fn activation_waits_for_the_radio_fence() {
     let disk = Shared::default();
     let mut device = pending(&disk);

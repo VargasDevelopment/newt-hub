@@ -340,6 +340,9 @@ impl<J: Journal, K: SealingKey> Activation<J, K> {
     /// Open the sealed credentials. Pending credentials carry no keys.
     #[inline(never)]
     pub fn open(&mut self) -> Result<DeviceCredentials, Refusal> {
+        if self.uncertain {
+            return Err(Refusal::Uncertain);
+        }
         let mut record = Zeroizing::new(self.sealed);
         let (collection, plain) =
             unseal(self.status, &mut record[..self.sealed_len], &mut self.key)?;
@@ -432,6 +435,9 @@ impl<J: Journal, K: SealingKey> Activation<J, K> {
         checkpoint: Checkpoint,
         keys: CollectionKeys,
     ) -> Outcome {
+        if self.uncertain {
+            return Outcome::Refused(Refusal::Uncertain);
+        }
         let Status::Pending { attempt: saved, candidate } = self.status else {
             return Outcome::Refused(Refusal::Status);
         };
@@ -472,6 +478,9 @@ impl<J: Journal, K: SealingKey> Activation<J, K> {
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
         approved: ApprovedTrust,
     ) -> Outcome {
+        if self.uncertain {
+            return Outcome::Refused(Refusal::Uncertain);
+        }
         let Status::Active { .. } = self.status else {
             return Outcome::Refused(Refusal::Status);
         };
