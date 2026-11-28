@@ -6,7 +6,11 @@
 
 use std::vec::Vec;
 
-use super::{Journal, evidence::Accepted, load, save};
+use super::{
+    Journal,
+    evidence::{Accepted, Stage},
+    load, save,
+};
 use crate::{
     Encoder,
     crypto::sha256,
@@ -76,8 +80,9 @@ pub trait Passage {
     /// A position in the reader's own terms.
     type Position;
 
-    /// Find `locator`'s passage by SPEC-RECORD-1.
-    fn resolve(&self, locator: &Locator<'_>) -> Resolved<Self::Position>;
+    /// Find `locator`'s passage by SPEC-RECORD-1. It may load or cache the
+    /// chapter as it goes.
+    fn resolve(&mut self, locator: &Locator<'_>) -> Resolved<Self::Position>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,17 +95,22 @@ pub enum Resolved<P> {
     Approximate(P),
     /// Another edition, an invalid locator or no passage.
     Refused,
+    /// The text could not be read now. Never a refusal: what waits keeps
+    /// waiting.
+    Unavailable,
 }
 
 /// The reader's durable progress for the book.
 pub trait Progress {
     type Position;
 
-    /// Identifies the durable progress record. Every commit changes it.
+    /// Identifies the durable progress record. Every commit changes it,
+    /// even one back to an earlier position, so an approval holds only
+    /// for the progress the reader had.
     fn identity(&self) -> Hash;
 
-    /// The apply identity committed with the durable record, if any.
-    fn applied(&self) -> Option<Hash>;
+    /// Durable progress carries the apply `apply` at `target`.
+    fn applied(&self, apply: &Hash, target: &Self::Position) -> bool;
 
     /// Commit `position` and `apply` in one write. Confirmed only after
     /// sync and read-back; read-back alone is unconfirmed.
@@ -128,6 +138,17 @@ pub struct Prompt<P> {
     /// Another device's edit competes with this reader's unsent one.
     /// Approving moves there; declining keeps this reader's position.
     pub choice: bool,
+    /// Binds the answer to this prompt.
+    pub token: Token,
+}
+
+/// What a prompt asked: the offered record's apply identity and labels.
+/// An answer to anything else is stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token {
+    apply: Hash,
+    approximate: bool,
+    choice: bool,
 }
 
 /// What the reader boot did with the book's accepted position.
@@ -142,7 +163,8 @@ pub enum Boot {
     Ask,
     /// The passage was refused. Local progress stays, and nothing is said.
     Kept,
-    /// Not applied, and why. Never shown as applied.
+    /// Not applied, and why. Never shown as applied. The stage waits for
+    /// the next boot, within the bound.
     Unconfirmed(Reason),
 }
 
@@ -152,12 +174,16 @@ pub enum Reason {
     Failed,
     /// The write may have landed; the next boot checks.
     Uncertain,
-    /// Every attempt is used. Only a landed write, seen by its apply
-    /// identity, settles it now.
+    /// The text could not be read; the next boot tries again.
+    Unavailable,
+    /// Every attempt is used. The same prompt asks again, and a landed
+    /// write is still seen by its apply identity.
     Exhausted,
 }
 
-/// A book's offer as the ordinary reader sees it.
+/// A book's offer as the ordinary reader sees it. A call that fails,
+/// `Err(Frozen)` included, saves nothing and never blocks reading: the book
+/// opens on local progress as before.
 pub struct Reader<'a> {
     pub roster: &'a mut DurableRoster,
 }
@@ -167,22 +193,24 @@ impl Reader<'_> {
         load(self.roster, book)
     }
 
-    /// The prompt for `book`'s pending offer. A passage the text model
-    /// refuses is answered as declined without a word: local progress
-    /// stays and nothing is offered. A held signed drop has no position
-    /// to offer; `answer` settles it.
+    /// The prompt for `book`'s waiting offer, once accepted work has
+    /// settled. A passage the text model refuses is answered as declined
+    /// without a word: local progress stays and nothing is offered. Text
+    /// that cannot be read now asks nothing yet.
     pub fn prompt<P: Passage>(
         &mut self,
         book: &Id,
-        passage: &P,
+        passage: &mut P,
     ) -> Result<Option<Prompt<P::Position>>> {
         let mut journal = self.journal(book)?;
-        let Some(candidate) = journal.pending() else {
+        let Some(offer) = journal.offer().filter(|_| journal.staged().is_none()) else {
             return Ok(None);
         };
+        let candidate = &offer.candidate;
         let (position, approximate) = match passage.resolve(&Locator::decode(&candidate.locator)?) {
             Resolved::Exact(position) | Resolved::Recovered(position) => (position, false),
             Resolved::Approximate(position) => (position, true),
+            Resolved::Unavailable => return Ok(None),
             Resolved::Refused => {
                 journal.answer(None);
                 self.save(book, &journal)?;
@@ -193,36 +221,41 @@ impl Reader<'_> {
             position,
             approximate,
             gap: candidate.gap,
-            choice: journal.rival().is_some(),
+            choice: offer.rival,
+            token: Token {
+                apply: identity(book, &candidate.record.digest, &candidate.locator),
+                approximate,
+                choice: offer.rival,
+            },
         }))
     }
 
-    /// The reader's answer to the prompt, saved before the reboot into the
-    /// reader. Either answer observes the offered record and clears a held
-    /// rival with its intent in one save. Approval stages the position
-    /// with its apply identity and the local progress it replaces.
+    /// The reader's answer to the prompt that gave `token`, saved before
+    /// the reboot into the reader. Either answer observes the offered
+    /// record and clears a held rival with its intent in one save. Approval
+    /// stages the position with its apply identity and the local progress
+    /// it replaces. Returns false, changing nothing, when `token` is not
+    /// the current prompt's: the current prompt asks instead.
     pub fn answer<P: Passage, R: Progress>(
         &mut self,
         book: &Id,
+        token: Token,
         approve: bool,
-        passage: &P,
+        passage: &mut P,
         progress: &R,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        if self.prompt(book, passage)?.map(|prompt| prompt.token) != Some(token) {
+            return Ok(false);
+        }
         let mut journal = self.journal(book)?;
-        let accepted = match journal.pending().filter(|_| approve) {
-            Some(candidate) => {
-                let resolved = passage.resolve(&Locator::decode(&candidate.locator)?);
-                (!matches!(resolved, Resolved::Refused)).then(|| Accepted {
-                    apply: identity(book, &candidate.record.digest, &candidate.locator),
-                    progress: progress.identity(),
-                    approximate: matches!(resolved, Resolved::Approximate(_)),
-                    attempts: 0,
-                })
-            }
-            None => None,
-        };
-        journal.answer(accepted);
-        self.save(book, &journal)
+        journal.answer(approve.then(|| Accepted {
+            apply: token.apply,
+            progress: progress.identity(),
+            approximate: token.approximate,
+            attempts: 0,
+        }));
+        self.save(book, &journal)?;
+        Ok(true)
     }
 
     /// Apply `book`'s accepted position in the ordinary reader boot. A
@@ -233,56 +266,70 @@ impl Reader<'_> {
     pub fn boot<P: Passage, R: Progress<Position = P::Position>>(
         &mut self,
         book: &Id,
-        passage: &P,
+        passage: &mut P,
         progress: &mut R,
     ) -> Result<Boot> {
         let mut journal = self.journal(book)?;
-        let Some((candidate, accepted)) = journal
-            .offer()
-            .and_then(|offer| Some((offer.candidate.clone(), offer.accepted?)))
+        let Some(Stage {
+            candidate,
+            accepted,
+        }) = journal.staged().cloned()
         else {
             return Ok(Boot::Idle);
         };
-        let boot = if progress.applied() == Some(accepted.apply) {
-            journal.retire();
-            Boot::Applied
-        } else if progress.identity() != accepted.progress {
-            journal.reask();
-            Boot::Ask
-        } else {
-            match passage.resolve(&Locator::decode(&candidate.locator)?) {
-                Resolved::Refused => {
-                    journal.retire();
-                    Boot::Kept
-                }
-                Resolved::Approximate(_) if !accepted.approximate => {
-                    journal.reask();
-                    Boot::Ask
-                }
-                Resolved::Exact(position)
-                | Resolved::Recovered(position)
-                | Resolved::Approximate(position) => {
-                    return self.commit(book, journal, accepted, position, progress);
-                }
+        let boot = match passage.resolve(&Locator::decode(&candidate.locator)?) {
+            Resolved::Refused => {
+                journal.retire();
+                Boot::Kept
+            }
+            Resolved::Unavailable => return self.commit(book, journal, accepted, None, progress),
+            Resolved::Exact(position)
+            | Resolved::Recovered(position)
+            | Resolved::Approximate(position)
+                if progress.applied(&accepted.apply, &position) =>
+            {
+                journal.retire();
+                Boot::Applied
+            }
+            Resolved::Approximate(_) if !accepted.approximate => {
+                journal.reask();
+                Boot::Ask
+            }
+            _ if progress.identity() != accepted.progress => {
+                journal.reask();
+                Boot::Ask
+            }
+            Resolved::Exact(position)
+            | Resolved::Recovered(position)
+            | Resolved::Approximate(position) => {
+                return self.commit(book, journal, accepted, Some(position), progress);
             }
         };
         self.save(book, &journal)?;
         Ok(boot)
     }
 
+    /// One bounded attempt: the count is saved before the commit is tried,
+    /// so a commit that resets the device is bounded too. Text that cannot
+    /// be read counts as an attempt with nothing written.
     fn commit<R: Progress>(
         &mut self,
         book: &Id,
         mut journal: Journal,
         accepted: Accepted,
-        position: R::Position,
+        position: Option<R::Position>,
         progress: &mut R,
     ) -> Result<Boot> {
         if accepted.attempts >= MAX_ATTEMPTS {
+            journal.reask();
+            self.save(book, &journal)?;
             return Ok(Boot::Unconfirmed(Reason::Exhausted));
         }
         journal.attempt();
         self.save(book, &journal)?;
+        let Some(position) = position else {
+            return Ok(Boot::Unconfirmed(Reason::Unavailable));
+        };
         let reason = match progress.commit(position, accepted.apply) {
             Commit::Confirmed => {
                 journal.retire();
@@ -323,5 +370,16 @@ mod tests {
         assert_ne!(base, identity(&[1; 16], &[9; 32], &[3]));
         assert_ne!(base, identity(&[1; 16], &[2; 32], &[9]));
         assert_eq!(base, identity(&[1; 16], &[2; 32], &[3]));
+    }
+
+    // The purpose keeps an apply identity apart from a bare hash of the
+    // same parts, so no other hash of them can stand in for one. Negative
+    // control: the same input with the purpose is the identity.
+    #[test]
+    fn the_apply_identity_has_its_own_purpose() {
+        let parts = [[1; 16].as_slice(), &[2; 32], &[3]].concat();
+        let apply = identity(&[1; 16], &[2; 32], &[3]);
+        assert_ne!(apply, sha256(&parts));
+        assert_eq!(apply, sha256(&[APPLY, &parts].concat()));
     }
 }

@@ -1,9 +1,10 @@
 //! SPEC-REPLAY-1 to 3 on the host: the network, the durable journal and
 //! acting on verdicts. Each book's journal holds the last verified
-//! observation, at most one saved upload and any competing record verified
-//! while it is saved. Every verdict, and every move
-//! of a journal, comes from `evidence::judge`; a Hub reply or receipt alone
-//! decides nothing.
+//! observation, at most one saved upload, the position waiting for the
+//! reader (a competing record verified while the upload is saved, or a
+//! newer record) and the position the reader accepted. Every verdict, and
+//! every move of a journal, comes from `evidence::judge`; a Hub reply or
+//! receipt alone decides nothing.
 
 mod apply;
 mod evidence;
@@ -25,9 +26,9 @@ use crate::{
 };
 pub use apply::{
     Boot, Commit, Locator, MAX_ATTEMPTS, Passage, Progress, Prompt, Reader, Reason, Resolved,
-    identity,
+    Token, identity,
 };
-pub use evidence::{Accepted, Candidate, Intent, Journal, Offer};
+pub use evidence::{Accepted, Candidate, Intent, Journal, Offer, Stage};
 use evidence::{Decision, Evidence, Settlement, judge};
 
 const MAX_JOURNAL: usize = 4096;
@@ -46,7 +47,8 @@ enum Action {
 /// One sync pass holding the content key of `epoch`. A record `observe`
 /// reports as new, a successor or past a gap is journaled as the offer, and
 /// a held rival replaces a waiting offer. A `Choice` blocks further uploads
-/// of the book until the reader answers through `Reader::answer`.
+/// of the book until the reader answers through `Reader::answer`, and
+/// accepted work blocks them until the reader boot settles it.
 pub struct Session<'a, S, T> {
     pub client: &'a Client<S>,
     pub transport: &'a mut T,
@@ -87,9 +89,10 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     /// Settle `book`'s saved upload by SPEC-REPLAY-3: confirm it, send its
     /// exact bytes again, or reseal its locator over a verified migrated
     /// base, journaling the new bytes before they are sent. Reader choice
-    /// and missing evidence keep the intent. A confirmed upload that a
-    /// signed drop removed is reported by the next `observe`. None when
-    /// nothing is saved, and then nothing is read.
+    /// and missing evidence keep the intent; a choice with nothing to offer
+    /// clears it and reports None. A confirmed upload that a signed drop
+    /// removed is reported by the next `observe`. None when nothing is
+    /// saved, and then nothing is read.
     pub fn reconcile(
         &mut self,
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,

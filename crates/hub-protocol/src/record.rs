@@ -135,7 +135,9 @@ pub enum Settle {
         revision: u32,
         predecessor: Option<Hash>,
     },
-    /// A competing edit, creation or signed drop: the reader chooses.
+    /// A competing edit, creation or signed drop. Reported only with a
+    /// competing record to offer, which the reader chooses on the prompt;
+    /// with none, the reader's position stays and nothing is saved.
     Choice,
     /// Evidence is missing: keep the intent.
     Unconfirmed,

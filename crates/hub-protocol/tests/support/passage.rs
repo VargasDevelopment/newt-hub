@@ -44,6 +44,8 @@ pub struct Spot {
 #[derive(Clone)]
 pub struct Book {
     pub chapters: Vec<(String, Vec<char>)>,
+    /// Resolves that find the text unreadable before it reads again.
+    pub unavailable: usize,
 }
 
 impl Book {
@@ -74,7 +76,10 @@ impl Book {
                 (format!("{prefix}-{spine:03}.xhtml"), text.chars().collect())
             })
             .collect();
-        Self { chapters }
+        Self {
+            chapters,
+            unavailable: 0,
+        }
     }
 
     /// The bounded quote at `spot`: up to 24 code points, cut on a code
@@ -129,7 +134,11 @@ impl Passage for Book {
 
     /// Book, spine, href, text model, length and anchor; then a unique
     /// quote in the same chapter; then the chapter fraction.
-    fn resolve(&self, locator: &Locator<'_>) -> Resolved<Spot> {
+    fn resolve(&mut self, locator: &Locator<'_>) -> Resolved<Spot> {
+        if self.unavailable > 0 {
+            self.unavailable -= 1;
+            return Resolved::Unavailable;
+        }
         let Ok(spine) = usize::try_from(locator.spine) else {
             return Resolved::Refused;
         };
@@ -158,8 +167,24 @@ impl Passage for Book {
         {
             return Resolved::Recovered(Spot { spine, offset });
         }
-        let offset = (locator.offset * text.len() as u64 / locator.length) as usize;
+        let offset =
+            (u128::from(locator.offset) * text.len() as u128 / u128::from(locator.length)) as usize;
         Resolved::Approximate(Spot { spine, offset })
+    }
+}
+
+/// A text model that places every locator where it says, for flows that
+/// test the journal rather than the text.
+pub struct Anywhere;
+
+impl Passage for Anywhere {
+    type Position = Spot;
+
+    fn resolve(&mut self, locator: &Locator<'_>) -> Resolved<Spot> {
+        Resolved::Exact(Spot {
+            spine: locator.spine as usize,
+            offset: locator.offset as usize,
+        })
     }
 }
 
@@ -193,6 +218,8 @@ pub enum Fault {
     Landed,
     /// Not written, and reported as uncertain.
     Lost,
+    /// The device resets mid-commit, before anything is written.
+    Reset,
 }
 
 /// Durable local progress: survives every reboot in these tests.
@@ -235,14 +262,16 @@ impl Progress for Store {
         sha256(format!("{:?}", self.record).as_bytes())
     }
 
-    fn applied(&self) -> Option<Hash> {
-        self.record.and_then(|(.., apply)| apply)
+    fn applied(&self, apply: &Hash, target: &Spot) -> bool {
+        self.record
+            .is_some_and(|(_, spot, applied)| spot == *target && applied == Some(*apply))
     }
 
     fn commit(&mut self, spot: Spot, apply: Hash) -> Commit {
         match self.faults.pop_front() {
             Some(Fault::Fail) => Commit::Failed,
             Some(Fault::Lost) => Commit::Unconfirmed,
+            Some(Fault::Reset) => panic!("the device reset mid-commit"),
             Some(Fault::Landed) => {
                 self.write(spot, Some(apply));
                 Commit::Unconfirmed

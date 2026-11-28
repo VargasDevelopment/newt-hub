@@ -51,6 +51,8 @@ pub(super) struct Evidence {
     standing: Option<Live>,
     /// The held rival.
     rival: Option<Observed>,
+    /// Accepted work waits for the reader boot.
+    staged: bool,
     shown: Shown,
     /// The plaintext locator of the record `shown`, when it opened.
     locator: Option<Vec<u8>>,
@@ -94,14 +96,16 @@ pub(super) struct Judgement {
     decision: Decision,
     /// The confirmed upload's observation, then the live record's.
     observed: [Option<Observed>; 2],
-    /// A verified record competing with the saved upload, where it stands.
-    rival: Option<Observed>,
+    /// A verified record competing with the saved upload, where it stands,
+    /// to offer as the choice.
+    rival: Option<Candidate>,
     /// The saved upload is confirmed.
     clears: bool,
     /// The live record to offer the reader: new, a successor or past a gap.
     offer: Option<Candidate>,
-    /// The rival's locator, when it is a record and not a signed drop.
-    rival_offer: Option<Candidate>,
+    /// A signed drop that decides a choice, under the saved base or
+    /// competing with the upload: there is no position to offer.
+    drop: Option<Observed>,
 }
 
 /// What each action acts on.
@@ -159,23 +163,20 @@ impl Plan {
 /// An upload sealed by a `Plan`: the only thing a journal saves.
 pub(super) struct Staged(Intent);
 
-/// One book's durable sync state. The observation only moves forward, the
-/// rival is only ever set once, and the saved upload only clears, by a
-/// judgement applied to it or by the reader's answer.
+/// One book's durable sync state. The observation only moves forward, a
+/// held rival is never replaced, and the saved upload only clears, by a
+/// judgement applied to it, by the reader's answer, or because a choice
+/// has nothing to offer. Waiting offers and accepted work have their own
+/// slots, so neither ever displaces the other.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Journal {
     observed: Option<Observed>,
     intent: Option<Intent>,
-    /// The first verified record competing with the saved upload. It is
-    /// kept apart from the observation, which moves only once the reader is
-    /// offered a record (SPEC-REPLAY-2). It and the upload clear together,
-    /// only by the reader's choice, whatever the Hub serves or confirms
-    /// later.
-    rival: Option<Observed>,
-    /// The position offered to the reader (SPEC-REPLAY-2), saved with its
-    /// observation before anyone is asked, and kept once accepted until
-    /// the reader boot applies or refuses it.
+    /// The position waiting for the reader's answer (SPEC-REPLAY-2), saved
+    /// with its observation before anyone is asked.
     offer: Option<Offer>,
+    /// The position the reader accepted, waiting for the reader boot.
+    staged: Option<Stage>,
 }
 
 /// A verified record and its plaintext locator. The locator stays outside
@@ -188,11 +189,22 @@ pub struct Candidate {
     pub gap: bool,
 }
 
-/// An offered position and the reader's approval, once given.
+/// A position waiting for the reader.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub candidate: Candidate,
-    pub accepted: Option<Accepted>,
+    /// The first verified record competing with the saved upload. It and
+    /// the upload clear together, only by the reader's answer, whatever the
+    /// Hub serves or confirms later. A rival is always offered, so a held
+    /// rival always has a prompt.
+    pub rival: bool,
+}
+
+/// An accepted position and what the reader approved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stage {
+    pub candidate: Candidate,
+    pub accepted: Accepted,
 }
 
 /// What the reader approved, saved before the reboot into the reader.
@@ -230,66 +242,68 @@ impl Journal {
         self.intent.as_ref()
     }
 
+    /// The held rival.
     pub fn rival(&self) -> Option<Observed> {
-        self.rival
+        self.offer
+            .as_ref()
+            .filter(|offer| offer.rival)
+            .map(|offer| offer.candidate.record)
     }
 
     pub fn offer(&self) -> Option<&Offer> {
         self.offer.as_ref()
     }
 
-    /// The offer still waiting for the reader.
-    pub(super) fn pending(&self) -> Option<&Candidate> {
-        self.offer
-            .as_ref()
-            .filter(|offer| offer.accepted.is_none())
-            .map(|offer| &offer.candidate)
+    pub fn staged(&self) -> Option<&Stage> {
+        self.staged.as_ref()
     }
 
-    /// The reader's answer to the pending offer or the held rival
-    /// (SPEC-REPLAY-2, SPEC-REPLAY-3 rule 4). Either answer observes what
-    /// was offered, so it is never offered again and a later upload builds
-    /// on it, and clears a held rival with its intent. `accepted` keeps the
-    /// offer for the reader boot. Accepted work stays.
+    /// The reader's answer to the waiting offer (SPEC-REPLAY-2,
+    /// SPEC-REPLAY-3 rule 4). Either answer observes the offered record, so
+    /// it is never offered again and a later upload builds on it, and a
+    /// rival clears with its intent. `accepted` stages the position for the
+    /// reader boot. Nothing is answered while a stage waits.
     pub(super) fn answer(&mut self, accepted: Option<Accepted>) {
-        let shown = self.pending().map(|candidate| candidate.record);
-        let rival = self.rival.take();
-        for record in [shown, rival].into_iter().flatten() {
-            rise(&mut self.observed, record);
+        if self.staged.is_some() {
+            return;
         }
-        if rival.is_some() {
+        let Some(offer) = self.offer.take() else {
+            return;
+        };
+        rise(&mut self.observed, offer.candidate.record);
+        if offer.rival {
             self.intent = None;
         }
-        if let Some(offer) = self.offer.take_if(|offer| offer.accepted.is_none()) {
-            self.offer = accepted.map(|accepted| Offer {
-                accepted: Some(accepted),
-                ..offer
-            });
-        }
+        self.staged = accepted.map(|accepted| Stage {
+            candidate: offer.candidate,
+            accepted,
+        });
     }
 
     /// Settle accepted work: applied, or refused without a word.
     pub(super) fn retire(&mut self) {
-        self.offer.take_if(|offer| offer.accepted.is_some());
+        self.staged = None;
     }
 
-    /// Ask the same prompt again: local progress changed or the passage is
-    /// ambiguous.
+    /// Turn accepted work back into the same prompt: local progress
+    /// changed, the passage became approximate or every commit is used. A
+    /// waiting offer is newer and asks in its place.
     pub(super) fn reask(&mut self) {
-        if let Some(offer) = &mut self.offer {
-            offer.accepted = None;
+        if let Some(stage) = self.staged.take()
+            && self.offer.is_none()
+        {
+            self.offer = Some(Offer {
+                candidate: stage.candidate,
+                rival: false,
+            });
         }
     }
 
     /// Count a commit before it is tried, so a commit that resets the
     /// device is bounded too.
     pub(super) fn attempt(&mut self) {
-        if let Some(accepted) = self
-            .offer
-            .as_mut()
-            .and_then(|offer| offer.accepted.as_mut())
-        {
-            accepted.attempts = accepted.attempts.saturating_add(1);
+        if let Some(stage) = &mut self.staged {
+            stage.accepted.attempts = stage.accepted.attempts.saturating_add(1);
         }
     }
 
@@ -299,54 +313,75 @@ impl Journal {
     }
 
     /// Keep everything `judgement` proves, then open its decision: a
-    /// confirmation and a rival always, and the live record's observation
-    /// only when `observes`, for the caller that reports it so the reader
-    /// is offered it first (SPEC-REPLAY-2). A held rival is never replaced,
-    /// so it is the same whichever action or order found one. Returns
-    /// whether the journal changed.
+    /// confirmation and a rival always, and the live record's offer and
+    /// observation only when `observes`, for the caller that reports it
+    /// (SPEC-REPLAY-2). The observation rises past a position only with its
+    /// offer saved, and a held rival is never replaced, so it is the same
+    /// whichever action or order found one. A choice with nothing to offer
+    /// keeps the reader's own position: the upload clears with no prompt,
+    /// over the signed drop that decided it (SPEC-CUTOVER-2), and the
+    /// settlement reads as nothing saved. Returns whether the journal
+    /// changed.
     pub(super) fn apply(&mut self, judgement: Judgement, observes: bool) -> (bool, Decision) {
         let [own, live] = judgement.observed;
-        let mut grew = false;
-        for next in [own, live.filter(|_| observes)].into_iter().flatten() {
-            grew |= rise(&mut self.observed, next);
-        }
+        let mut grew = own.is_some_and(|own| rise(&mut self.observed, own));
         // `judge` clears nothing while a rival is held.
-        let cleared = judgement.clears && self.intent.take().is_some();
-        let pending = self
-            .offer
-            .as_ref()
-            .is_none_or(|offer| offer.accepted.is_none());
-        if self.intent.is_some() && self.rival.is_none() && judgement.rival.is_some() {
-            self.rival = judgement.rival;
-            grew = true;
-            // The rival is the one prompt now; a signed drop has nothing
-            // to apply.
-            if pending {
-                self.offer = judgement.rival_offer.map(Offer::new);
-            }
-        }
-        // An offer is journaled with the observation it reports. A held
-        // rival is answered first, and accepted work is never superseded
-        // by an observation.
-        if let Some(candidate) = judgement.offer.filter(|_| observes)
-            && pending
-            && self.rival.is_none()
-            && self.pending() != Some(&candidate)
+        grew |= judgement.clears && self.intent.take().is_some();
+        if self.intent.is_some()
+            && self.rival().is_none()
+            && let Some(candidate) = judgement.rival
         {
-            self.offer = Some(Offer::new(candidate));
+            self.offer = Some(Offer {
+                candidate,
+                rival: true,
+            });
             grew = true;
         }
-        (grew || cleared, judgement.decision)
+        if observes
+            && self.rival().is_none()
+            && let Some(candidate) = &judgement.offer
+            && self.offer.as_ref().map(|offer| &offer.candidate) != Some(candidate)
+        {
+            self.offer = Some(Offer {
+                candidate: candidate.clone(),
+                rival: false,
+            });
+            grew = true;
+        }
+        // A position rises only once offered; a migration or drop has
+        // none. Behind a held rival another record waits for the answer,
+        // then shows again.
+        let offered = |live: &Observed| {
+            judgement.offer.is_none()
+                || self
+                    .offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.candidate.record == *live)
+        };
+        if let Some(live) = live.filter(|live| observes && offered(live)) {
+            grew |= rise(&mut self.observed, live);
+        }
+        let mut decision = judgement.decision;
+        if matches!(decision.settle, Some(Settlement::Done(Ok(Settle::Choice))))
+            && self.rival().is_none()
+        {
+            if let Some(drop) = judgement.drop {
+                rise(&mut self.observed, drop);
+            }
+            grew |= self.intent.take().is_some();
+            decision.settle = None;
+        }
+        (grew, decision)
     }
 
     /// MAGIC; an observation flag and the observation (revision, digest,
     /// roster_version, key_epoch, head); an intent flag and the intent
-    /// (envelope and locator, each after a two-byte length); a rival flag
-    /// and the rival, laid out like the observation; an offer flag and the
-    /// offer (its record laid out like the observation, its locator after a
-    /// two-byte length, a gap byte, then an accepted flag and the apply
-    /// identity, progress identity, approximation byte and attempts); then
-    /// a SHA-256 of everything before it.
+    /// (envelope and locator, each after a two-byte length); an offer flag
+    /// and the offer (its candidate, then a rival byte); a stage flag and
+    /// the stage (its candidate, then the apply identity, progress
+    /// identity, approximation byte and attempts); then a SHA-256 of
+    /// everything before it. A candidate is its record laid out like the
+    /// observation, its locator after a two-byte length and a gap byte.
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
         let mut out = MAGIC.to_vec();
         put(&mut out, self.observed);
@@ -354,33 +389,30 @@ impl Journal {
             Some(intent) => {
                 out.push(1);
                 for part in [&intent.envelope, &intent.locator] {
-                    let length = u16::try_from(part.len()).map_err(|_| Error::Invalid)?;
-                    out.extend_from_slice(&length.to_be_bytes());
-                    out.extend_from_slice(part);
+                    put_part(&mut out, part)?;
                 }
             }
             None => out.push(0),
         }
-        put(&mut out, self.rival);
         match &self.offer {
             Some(offer) => {
                 out.push(1);
-                let candidate = &offer.candidate;
-                put(&mut out, Some(candidate.record));
-                let length = u16::try_from(candidate.locator.len()).map_err(|_| Error::Invalid)?;
-                out.extend_from_slice(&length.to_be_bytes());
-                out.extend_from_slice(&candidate.locator);
-                out.push(candidate.gap.into());
-                match offer.accepted {
-                    Some(accepted) => {
-                        out.push(1);
-                        out.extend_from_slice(&accepted.apply);
-                        out.extend_from_slice(&accepted.progress);
-                        out.push(accepted.approximate.into());
-                        out.push(accepted.attempts);
-                    }
-                    None => out.push(0),
-                }
+                put_candidate(&mut out, &offer.candidate)?;
+                out.push(offer.rival.into());
+            }
+            None => out.push(0),
+        }
+        match &self.staged {
+            Some(Stage {
+                candidate,
+                accepted,
+            }) => {
+                out.push(1);
+                put_candidate(&mut out, candidate)?;
+                out.extend_from_slice(&accepted.apply);
+                out.extend_from_slice(&accepted.progress);
+                out.push(accepted.approximate.into());
+                out.push(accepted.attempts);
             }
             None => out.push(0),
         }
@@ -397,9 +429,9 @@ impl Journal {
         }
         let mut rest = body.strip_prefix(MAGIC).ok_or(Error::Store)?;
         let observed = get(&mut rest, collection)?;
-        let intent = match take(&mut rest)? {
-            [0] => None,
-            [1] => {
+        let intent = match flag(&mut rest)? {
+            false => None,
+            true => {
                 let envelope = part(&mut rest)?;
                 let locator = part(&mut rest)?;
                 codec()
@@ -411,59 +443,64 @@ impl Journal {
                     locator: locator.into(),
                 })
             }
-            _ => return Err(Error::Store),
         };
-        let rival = get(&mut rest, collection)?;
-        let offer = match take(&mut rest)? {
-            [0] => None,
-            [1] => Some(offer(&mut rest, collection)?),
-            _ => return Err(Error::Store),
+        let offer = match flag(&mut rest)? {
+            false => None,
+            true => Some(Offer {
+                candidate: candidate(&mut rest, collection)?,
+                rival: flag(&mut rest)?,
+            }),
         };
-        // A rival only ever holds a saved upload.
-        if !rest.is_empty() || (rival.is_some() && intent.is_none()) {
-            return Err(Error::Store);
-        }
-        Ok(Self {
+        let staged = match flag(&mut rest)? {
+            false => None,
+            true => Some(Stage {
+                candidate: candidate(&mut rest, collection)?,
+                accepted: Accepted {
+                    apply: *take(&mut rest)?,
+                    progress: *take(&mut rest)?,
+                    approximate: flag(&mut rest)?,
+                    attempts: take::<1>(&mut rest)?[0],
+                },
+            }),
+        };
+        let journal = Self {
             observed,
             intent,
-            rival,
             offer,
-        })
-    }
-}
-
-impl Offer {
-    fn new(candidate: Candidate) -> Self {
-        Self {
-            candidate,
-            accepted: None,
+            staged,
+        };
+        // A rival only ever holds a saved upload.
+        if !rest.is_empty() || (journal.rival().is_some() && journal.intent.is_none()) {
+            return Err(Error::Store);
         }
+        Ok(journal)
     }
 }
 
-fn offer(rest: &mut &[u8], collection: Hash) -> Result<Offer> {
+fn put_part(out: &mut Vec<u8>, part: &[u8]) -> Result<()> {
+    let length = u16::try_from(part.len()).map_err(|_| Error::Invalid)?;
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(part);
+    Ok(())
+}
+
+fn put_candidate(out: &mut Vec<u8>, candidate: &Candidate) -> Result<()> {
+    put(out, Some(candidate.record));
+    put_part(out, &candidate.locator)?;
+    out.push(candidate.gap.into());
+    Ok(())
+}
+
+fn candidate(rest: &mut &[u8], collection: Hash) -> Result<Candidate> {
     let record = get(rest, collection)?.ok_or(Error::Store)?;
     let locator = part(rest)?;
     codec()
         .validate(Form::Locator, locator)
         .map_err(|_| Error::Store)?;
-    let gap = flag(rest)?;
-    let accepted = match flag(rest)? {
-        false => None,
-        true => Some(Accepted {
-            apply: *take(rest)?,
-            progress: *take(rest)?,
-            approximate: flag(rest)?,
-            attempts: take::<1>(rest)?[0],
-        }),
-    };
-    Ok(Offer {
-        candidate: Candidate {
-            record,
-            locator: locator.into(),
-            gap,
-        },
-        accepted,
+    Ok(Candidate {
+        record,
+        locator: locator.into(),
+        gap: flag(rest)?,
     })
 }
 
@@ -578,7 +615,8 @@ impl Evidence {
             path: chain.path(journal.observed, head.version)?,
             latest,
             standing,
-            rival: journal.rival,
+            rival: journal.rival(),
+            staged: journal.staged.is_some(),
             shown,
             locator,
             saved,
@@ -620,7 +658,7 @@ pub(super) fn judge(evidence: &Evidence) -> Judgement {
         rival: None,
         clears: unread.clears,
         offer: None,
-        rival_offer: None,
+        drop: unread.drop,
     }
 }
 
@@ -650,7 +688,8 @@ fn weigh(evidence: &Evidence) -> Judgement {
             Settle::Confirmed | Settle::ConfirmedLost
         )))
     );
-    let rival = saved.and_then(|(saved, _)| competing(evidence, saved));
+    let competing = saved.and_then(|(saved, _)| competing(evidence, saved));
+    let live_drop = matches!(evidence.shown, Shown::Record(live, _) if live.dropped);
     let candidate = |record: Observed, gap| {
         Some(Candidate {
             record,
@@ -658,20 +697,27 @@ fn weigh(evidence: &Evidence) -> Judgement {
             gap,
         })
     };
+    let gap = verdict == Ok(Verdict::Gap);
     let offer = match (verdict, evidence.shown) {
-        (
-            Ok(verdict @ (Verdict::New | Verdict::Successor | Verdict::Gap)),
-            Shown::Record(live, at),
-        ) => {
+        (Ok(Verdict::New | Verdict::Successor | Verdict::Gap), Shown::Record(live, at)) => {
             let record = Observed {
                 revision: live.revision,
                 digest: live.digest,
                 binding: at,
             };
-            candidate(record, verdict == Verdict::Gap)
+            candidate(record, gap)
         }
         _ => None,
     };
+    let drop = saved
+        .and_then(|(saved, _)| saved.base)
+        .filter(|(walk, _)| walk.dropped && !walk.gap)
+        .map(|(walk, at)| Observed {
+            revision: walk.revision,
+            digest: walk.digest,
+            binding: at,
+        })
+        .or(competing.filter(|_| live_drop));
     Judgement {
         decision: Decision {
             verdict,
@@ -679,28 +725,30 @@ fn weigh(evidence: &Evidence) -> Judgement {
             settle,
         },
         observed: [own.map(|(seen, _)| seen), observed],
-        rival,
+        // A live drop carries no locator, so it is never a rival.
+        rival: competing.and_then(|rival| candidate(rival, gap)),
         clears,
         offer,
-        rival_offer: rival.and_then(|rival| candidate(rival, false)),
+        drop,
     }
 }
 
 /// SPEC-REPLAY-3 rule 4's one test of a competing live record, the same
-/// for every action and order. None competes while a signed drop or
-/// conflict under the saved base (for a first revision, on the upload's
-/// own walk) decides: that choice rests on the adopted chain alone, which
-/// never moves with the observation. Otherwise a record competes unless it
-/// is older than the upload, is the upload or where its clean signed edges
-/// lead or a direct successor of either, or is the live base its clean
-/// signed edges lead to. Revisions rise along a history, so anything older
-/// is the base's past or a regression, never a rival.
+/// for every action and order. None competes while a signed drop of the
+/// saved base decides: it leaves no position to offer, and that settlement
+/// rests on the adopted chain alone, which never moves with the
+/// observation. A signed conflict leaves the conflicting record to offer.
+/// Otherwise a record competes unless it is older than the upload, is the
+/// upload or where its clean signed edges lead or a direct successor of
+/// either, or is the live base its clean signed edges lead to. Revisions
+/// rise along a history, so anything older is the base's past or a
+/// regression, never a rival.
 fn competing(evidence: &Evidence, saved: &Saved) -> Option<Observed> {
     let Shown::Record(live, binding) = evidence.shown else {
         return None;
     };
     let signed = saved.base.as_ref().map_or(&saved.walk, |(walk, _)| walk);
-    if signed.dropped || signed.conflict {
+    if signed.dropped {
         return None;
     }
     let upload = &saved.upload;
@@ -803,9 +851,10 @@ fn verdict(
 /// upload goes over the observation only where it is itself the live base,
 /// so a migrated copy is observed first. With no observation, the book must
 /// have no signed history: a drop or replacement is observed first. A saved
-/// upload settles first.
+/// upload settles first, and accepted work applies first: an upload now
+/// would cite progress the reader boot is about to replace.
 fn next_upload(evidence: &Evidence) -> Result<Plan> {
-    if evidence.saved.is_some() {
+    if evidence.saved.is_some() || evidence.staged {
         return Err(Error::Pending);
     }
     match (evidence.observed, &evidence.path) {
@@ -1620,8 +1669,20 @@ mod tests {
             path: observed.map(|walk| (walk, checkpoint(2, epoch))),
             latest: None,
             standing: None,
-            locator: None,
+            locator: Some(
+                super::super::Locator {
+                    text_model: 1,
+                    spine: 0,
+                    href: "a.xhtml",
+                    offset: 0,
+                    length: 1,
+                    quote: "a",
+                }
+                .encode()
+                .unwrap(),
+            ),
             rival: None,
+            staged: false,
             shown,
             saved: Some(saved),
         }
@@ -1954,6 +2015,7 @@ mod tests {
             standing: None,
             locator: None,
             rival: None,
+            staged: false,
             shown,
             saved: Some(Saved {
                 path: Some((Walk::from(observed.revision, observed.digest), at)),
@@ -1970,8 +2032,8 @@ mod tests {
                 envelope: Vec::new(),
                 locator: Vec::new(),
             }),
-            rival: None,
             offer: None,
+            staged: None,
         };
         let before = journal.clone();
         let (grew, decision) = journal.apply(judgement, true);
@@ -2013,8 +2075,8 @@ mod tests {
         let mut journal = Journal {
             observed: Some(rival),
             intent: None,
-            rival: None,
             offer: None,
+            staged: None,
         };
         let to = |revision, digest| Judgement {
             observed: [
@@ -2066,8 +2128,8 @@ mod tests {
                 envelope: Vec::new(),
                 locator: Vec::new(),
             }),
-            rival: None,
             offer: None,
+            staged: None,
         };
         let shown = live(2, D[3], Some(D[0]));
         let (grew, decision) = journal.apply(judge(&evidence(None, shown)), false);
@@ -2076,18 +2138,21 @@ mod tests {
             decision.settle,
             Some(Settlement::Done(Ok(Settle::Choice)))
         ));
-        assert_eq!((journal.observed, journal.rival), (Some(base), Some(edit)));
+        assert_eq!(
+            (journal.observed, journal.rival()),
+            (Some(base), Some(edit))
+        );
 
         let unread = |rival| Evidence {
             shown: Shown::Failed(Error::Pending),
             ..evidence(rival, shown)
         };
-        assert_eq!(decide(drawn(&unread(journal.rival))), Settle::Choice);
+        assert_eq!(decide(drawn(&unread(journal.rival()))), Settle::Choice);
         assert_eq!(decide(drawn(&unread(None))), Settle::Unconfirmed);
 
         let rolled_back = live(1, D[0], None);
         assert_eq!(
-            decide(drawn(&evidence(journal.rival, rolled_back))),
+            decide(drawn(&evidence(journal.rival(), rolled_back))),
             Settle::Choice
         );
         assert!(matches!(
@@ -2102,7 +2167,7 @@ mod tests {
             digest: D[1],
             ..edit
         };
-        let (grew, decision) = journal.apply(judge(&evidence(journal.rival, mine)), false);
+        let (grew, decision) = journal.apply(judge(&evidence(journal.rival(), mine)), false);
         assert!(grew);
         assert!(matches!(
             decision.settle,
@@ -2110,7 +2175,7 @@ mod tests {
         ));
         assert_eq!(journal.observed, Some(confirmed));
         assert_eq!(
-            (journal.intent.is_some(), journal.rival),
+            (journal.intent.is_some(), journal.rival()),
             (true, Some(edit))
         );
         assert!(matches!(
@@ -2148,13 +2213,13 @@ mod tests {
                     envelope: Vec::new(),
                     locator: Vec::new(),
                 }),
-                rival: None,
                 offer: None,
+                staged: None,
             };
             for (live, observes) in [first, later].into_iter().zip(order) {
-                journal.apply(judge(&shown(live, journal.rival)), observes);
+                journal.apply(judge(&shown(live, journal.rival())), observes);
             }
-            journal.rival
+            journal.rival()
         };
         let rival = held([false, false]);
         assert_eq!(rival.map(|rival| rival.digest), Some(D[2]));
@@ -2162,7 +2227,9 @@ mod tests {
             assert_eq!(held(order), rival);
         }
         assert_eq!(
-            judge(&shown(later, None)).rival.map(|rival| rival.digest),
+            judge(&shown(later, None))
+                .rival
+                .map(|rival| rival.record.digest),
             Some(D[3])
         );
     }
@@ -2191,8 +2258,8 @@ mod tests {
                 envelope: [7].to_vec(),
                 locator: [8].to_vec(),
             }),
-            rival: None,
             offer: None,
+            staged: None,
         };
         let ancestor = live(2, D[2], None);
         let judgement = judge(&evidence(ancestor));
@@ -2219,7 +2286,7 @@ mod tests {
         let edit = live(4, D[3], Some(D[0]));
         let mut held = journal();
         assert!(held.apply(judge(&evidence(edit)), true).0);
-        assert_eq!(held.rival.map(|rival| rival.digest), Some(D[3]));
+        assert_eq!(held.rival().map(|rival| rival.digest), Some(D[3]));
     }
 
     // SPEC-REPLAY-1 decides on signed evidence before any reply, so a
@@ -2313,7 +2380,7 @@ mod tests {
             );
         }
         let held = judge(&evidence(at_drop, Walk::from(1, D[0]), record(reupload))).rival;
-        assert_eq!(held.map(|rival| rival.digest), Some(D[3]));
+        assert_eq!(held.map(|rival| rival.record.digest), Some(D[3]));
     }
 
     // Rule 4 never holds a record on the upload's own line: a direct
@@ -2336,12 +2403,40 @@ mod tests {
         assert_eq!(rule(live(4, D[3], Some(D[1]))), Some(D[3]));
     }
 
+    /// Fixed bytes for a sealed test envelope.
+    struct Fixed;
+
+    impl crate::crypto::TryRng for Fixed {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
+            Ok(7)
+        }
+
+        fn try_next_u64(&mut self) -> core::result::Result<u64, Self::Error> {
+            Ok(7)
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> core::result::Result<(), Self::Error> {
+            dst.fill(7);
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for Fixed {}
+
     // SPEC-REPLAY-2. An offer is journaled only by the action that reports
-    // its observation, a held rival replaces a waiting offer, either answer
-    // observes it and clears the rival with its intent, and an observation
-    // never supersedes accepted work. The offer survives encoding.
+    // its observation, and the observation rises past a position only with
+    // it. A held rival replaces a waiting offer; either answer observes it
+    // and clears the rival with its intent. Accepted work and a waiting
+    // offer have their own slots: a newer record or a rival arriving while
+    // a stage waits is kept as the offer, and the stage stays; asking again
+    // gives way to that newer offer. A rival is held only beside its
+    // upload, and a stored rival without one is refused. The real state
+    // survives encoding. Negative control: a record held back behind a
+    // rival does not move the observation.
     #[test]
-    fn offers_are_journaled_with_their_observation_and_kept_once_accepted() {
+    fn offers_are_journaled_with_their_observation_and_kept_beside_a_stage() {
         let at = checkpoint(1, 0);
         let locator = super::super::Locator {
             text_model: 1,
@@ -2363,11 +2458,11 @@ mod tests {
             gap: false,
         };
         let judged = |offer: Option<Candidate>, rival: Option<Candidate>| Judgement {
-            observed: [None, None],
-            rival: rival.as_ref().map(|rival| rival.record),
+            observed: [None, offer.as_ref().map(|offer| offer.record)],
+            rival,
             clears: false,
             offer,
-            rival_offer: rival,
+            drop: None,
             ..judge(&evidence(
                 1,
                 None,
@@ -2375,19 +2470,41 @@ mod tests {
                 saved(2, D[1], Some(D[0])),
             ))
         };
+        let plan = || Plan {
+            revision: 2,
+            predecessor: Some(D[0]),
+            writer: at,
+        };
+        let intent = || {
+            plan()
+                .seal(
+                    &mut NetworkEntropy::from_ready_source(Fixed),
+                    &[1; 32],
+                    &[2; 16],
+                    locator.clone(),
+                )
+                .unwrap()
+        };
         let mut journal = Journal::default();
         journal.apply(judged(Some(candidate(1, D[0])), None), false);
-        assert_eq!(journal.offer, None);
+        assert_eq!((journal.offer(), journal.observed), (None, None));
         journal.apply(judged(Some(candidate(1, D[0])), None), true);
-        assert_eq!(journal.pending(), Some(&candidate(1, D[0])));
+        let plain = |candidate| {
+            Some(Offer {
+                candidate,
+                rival: false,
+            })
+        };
+        assert_eq!(journal.offer, plain(candidate(1, D[0])));
+        assert_eq!(journal.observed, Some(candidate(1, D[0]).record));
+        journal.apply(judged(None, Some(candidate(2, D[2]))), true);
+        assert_eq!(journal.offer, plain(candidate(1, D[0])));
 
-        journal.intent = Some(Intent {
-            envelope: Vec::new(),
-            locator: Vec::new(),
-        });
+        journal.stage(intent());
         let rival = candidate(2, D[2]);
         journal.apply(judged(Some(candidate(3, D[3])), Some(rival.clone())), true);
-        assert_eq!(journal.pending(), Some(&rival));
+        assert_eq!(journal.rival(), Some(rival.record));
+        assert_eq!(journal.observed, Some(candidate(1, D[0]).record));
 
         let accepted = Accepted {
             apply: [5; 32],
@@ -2397,22 +2514,40 @@ mod tests {
         };
         journal.answer(Some(accepted));
         assert_eq!(
-            (journal.observed, journal.intent.is_some(), journal.rival),
+            (journal.observed, journal.intent.is_some(), journal.rival()),
             (Some(rival.record), false, None)
         );
-        journal.apply(judged(Some(candidate(3, D[3])), None), true);
-        journal.intent = Some(Intent {
-            envelope: Vec::new(),
-            locator: Vec::new(),
+        let stage = Some(Stage {
+            candidate: rival,
+            accepted,
         });
+        assert_eq!((&journal.offer, &journal.staged), (&None, &stage));
+
+        journal.apply(judged(Some(candidate(3, D[3])), None), true);
+        assert_eq!(journal.offer, plain(candidate(3, D[3])));
+        assert_eq!(journal.observed, Some(candidate(3, D[3]).record));
+        journal.stage(intent());
         journal.apply(judged(None, Some(candidate(4, D[3]))), true);
-        journal.intent = None;
-        journal.rival = None;
-        let offer = journal.offer.clone().unwrap();
-        assert_eq!((offer.candidate, offer.accepted), (rival, Some(accepted)));
+        assert_eq!(journal.rival(), Some(candidate(4, D[3]).record));
+        assert_eq!(journal.staged, stage);
+        // Nothing is answered while the stage waits.
+        let before = journal.clone();
+        journal.answer(None);
+        assert_eq!(journal, before);
         assert_eq!(
             Journal::decode(&journal.encode().unwrap(), at.collection),
-            Ok(journal)
+            Ok(journal.clone())
         );
+        let unheld = Journal {
+            intent: None,
+            ..journal.clone()
+        };
+        assert_eq!(
+            Journal::decode(&unheld.encode().unwrap(), at.collection),
+            Err(Error::Store)
+        );
+        let rival = journal.offer.clone();
+        journal.reask();
+        assert_eq!((journal.offer, journal.staged), (rival, None));
     }
 }
