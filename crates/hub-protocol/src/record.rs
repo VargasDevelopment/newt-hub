@@ -135,8 +135,12 @@ pub enum Settle {
         revision: u32,
         predecessor: Option<Hash>,
     },
-    /// A competing edit, creation or signed drop: the reader chooses.
+    /// A competing edit or creation, offered as the reader's choice.
     Choice,
+    /// A signed drop decided rule 4 and left nothing to choose: the
+    /// reader's position stays with no prompt, the upload clears, and local
+    /// progress uploads again over the drop.
+    Kept,
     /// Evidence is missing: keep the intent.
     Unconfirmed,
 }
