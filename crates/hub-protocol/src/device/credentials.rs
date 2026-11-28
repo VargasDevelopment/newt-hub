@@ -14,7 +14,6 @@ use crate::{
 };
 
 pub const MAX_ORIGIN: usize = 267;
-pub const MAX_HOST: usize = 253;
 
 /// Endpoint trust, fixed at enrollment. A pin binds the credential origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

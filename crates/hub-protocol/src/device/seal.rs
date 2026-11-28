@@ -22,8 +22,8 @@ pub enum Purpose {
 /// The v1 bound on local ciphertext, excluding the tag.
 pub const MAX_PLAINTEXT: usize = 874;
 /// The largest canonical sealed record: array and tag (3), header (40),
-/// nonce (14), ciphertext head (3) and body, and the tag (18).
-pub const MAX_RECORD: usize = 3 + 40 + 14 + 3 + MAX_PLAINTEXT + 18;
+/// nonce (13), ciphertext head (3) and body, and the tag (17).
+pub const MAX_RECORD: usize = 3 + 40 + 13 + 3 + MAX_PLAINTEXT + 17;
 
 /// Canonical [34, 1, 1, collection, purpose].
 fn header(collection: &Hash, purpose: Purpose) -> [u8; 40] {
