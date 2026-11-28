@@ -173,6 +173,9 @@ pub struct Net {
     pub forge_after: usize,
     // When set, the faults above apply only to this operation.
     pub faulty: Option<Operation>,
+    // Replaces the Hub's store right after the next roster read, as when
+    // the roster moves between a catch-up and the next request.
+    pub staged: Option<MemoryStorage>,
 }
 
 impl Net {
@@ -199,6 +202,7 @@ impl Net {
             forged: None,
             forge_after: 0,
             faulty: None,
+            staged: None,
         }
     }
 
@@ -260,6 +264,11 @@ impl Transport for Net {
         if challenge {
             self.challenges.push(reply[3..].try_into().unwrap());
             return Ok(reply);
+        }
+        if operation == Operation::RosterRead
+            && let Some(next) = self.staged.take()
+        {
+            *self.store.0.borrow_mut() = next;
         }
         self.replies.push(reply.clone());
         if targeted && self.lose_replies > 0 {
