@@ -13,6 +13,10 @@ client-crypto = [
     "dep:aes", "dep:aes-gcm", "dep:polyval",
 ]
 host-verify = ["dep:p256"]
+# Accept CA certificates without a date check when no trusted time exists
+# (SPEC-NET-1 reviewed exception). Private test builds only; shippable
+# builds never enable it.
+reviewed-ca-date-exception = ["client-crypto"]
 # Host-test failure injection only; no shipped build enables it.
 test-faults = ["host-verify"]
 
