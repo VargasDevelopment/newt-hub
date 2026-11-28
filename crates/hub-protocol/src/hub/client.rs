@@ -494,14 +494,18 @@ pub fn open_position(
     let header = envelope.field(0)?.view(Form::RecordHeader);
     let field = |index| header.field(index);
     let head = roster.verified().map_err(|_| Error::Refused)?.checkpoint();
+    // Another collection's or book's record is refused outright, never
+    // re-read as if it only cited newer roster state.
+    if fixed::<32>(field(2)?).ok() != Some(head.collection)
+        || fixed::<16>(field(3)?).ok().as_ref() != Some(book)
+    {
+        return Err(Error::Refused);
+    }
     let epoch = field(5)?.uint()?;
     if epoch > head.epoch {
         return Err(Error::Ahead);
     }
-    if fixed::<32>(field(2)?).ok() != Some(head.collection)
-        || fixed::<16>(field(3)?).ok().as_ref() != Some(book)
-        || epoch != head.epoch
-    {
+    if epoch != head.epoch {
         return Err(Error::Refused);
     }
     let revision = u32::try_from(field(4)?.uint()?).map_err(|_| Error::Invalid)?;

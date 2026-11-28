@@ -6,7 +6,7 @@ mod support;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use support::hub::*;
@@ -15,9 +15,9 @@ use newt_hub_protocol::{
     crypto::{open_record, sha256},
     hub::{
         Hash, Id, Operation,
-        client::{self, Binding, Client, Error, Outcome, Position},
+        client::{self, Binding, Client, Error, Failure, Outcome, Position, Transport},
         storage::{Record, Storage, Transaction},
-        sync::{Intent, Journal, Session},
+        sync::{Journal, Session},
     },
     record::{Settle, Verdict},
     roster::{Checkpoint, P256, VerifiedRoster, durable::DurableRoster},
@@ -59,6 +59,8 @@ struct World {
     commitments: Vec<(Id, u64, Hash)>,
     /// The content key of each epoch.
     keys: Vec<[u8; 32]>,
+    /// A's and B's grants, which every republished Hub keeps.
+    grants: [Id; 2],
     a: Client<Key>,
     b: Client<Key>,
 }
@@ -95,8 +97,10 @@ impl World {
             .collect();
         let mut net = Net::new(ORIGIN);
         let collection = net.preload(&genesis, vec![add.clone()], false);
-        let a = net.device(collection, A, 2);
-        let b = net.device(collection, B, 4);
+        let grants = [A, B].map(|device| net.hub.issue_grant(collection, device).unwrap());
+        let client = |grant, scalar| {
+            Client::new(ORIGIN, &ca(), grant, collection, Key::new(scalar)).unwrap()
+        };
         Self {
             net,
             genesis,
@@ -104,8 +108,9 @@ impl World {
             devices,
             commitments,
             keys: vec![[2; 32]],
-            a,
-            b,
+            grants,
+            a: client(grants[0], 2),
+            b: client(grants[1], 4),
         }
     }
 
@@ -281,17 +286,27 @@ impl World {
         self.republish(records);
     }
 
-    /// A fresh Hub holding the current chain and exactly `records`: the
-    /// cutover's new live set, or a Hub that withholds a record.
+    /// A fresh Hub holding the current chain, A's and B's grants and
+    /// exactly `records`: the cutover's new live set, or a Hub that
+    /// withholds a record. Its request log and faults start empty; changes
+    /// waiting for a request still land.
     fn republish(&mut self, records: Vec<(Id, Record)>) {
-        let mut net = Net::new(ORIGIN);
-        let collection = net.preload(&self.genesis, self.chain.clone(), false);
-        for (book, record) in records {
-            net.store(|tx| tx.save_record(collection, book, record));
-        }
-        self.a = net.device(collection, A, 2);
-        self.b = net.device(collection, B, 4);
-        self.net = net;
+        let collection = self.collection();
+        let grants = self
+            .grants
+            .map(|id| (id, self.net.store(|tx| tx.grant(&id)).unwrap()));
+        let hooks = std::mem::take(&mut self.net.hooks);
+        self.net = Net::new(ORIGIN);
+        self.net.hooks = hooks;
+        self.net.preload(&self.genesis, self.chain.clone(), false);
+        self.net.store(|tx| {
+            for (id, grant) in grants {
+                tx.save_grant(id, grant)?;
+            }
+            records
+                .into_iter()
+                .try_for_each(|(book, record)| tx.save_record(collection, book, record))
+        });
     }
 
     fn withhold(&mut self, book: &Id, books: &[Id]) {
@@ -303,11 +318,11 @@ impl World {
         self.republish(records);
     }
 
-    /// The Hub's live record, counting a staged change.
+    /// The Hub's live record, counting every change still to land.
     fn record(&self, book: &Id) -> Option<Record> {
         let collection = self.collection();
-        match &self.net.staged {
-            Some(staged) => staged
+        match self.net.hooks.back() {
+            Some((_, last)) => last
                 .clone()
                 .transaction(|tx| tx.record(&collection, book))
                 .unwrap(),
@@ -315,13 +330,26 @@ impl World {
         }
     }
 
-    /// Make `change` on the Hub land right after B's next roster read: B's
-    /// catch-up sees the Hub before it, and every later request after it.
-    fn after_next_catch_up(&mut self, change: impl FnOnce(&mut Self)) {
-        let before = self.net.store.0.borrow().clone();
+    /// Make `change` on the Hub land right after the next `after` request
+    /// is served, on top of every change already waiting. Until then the
+    /// Hub serves what it holds now. An empty change is a rollback to now.
+    fn later(&mut self, after: Operation, change: impl FnOnce(&mut Self)) {
+        let hooks = std::mem::take(&mut self.net.hooks);
+        let now = match hooks.back() {
+            Some((_, last)) => std::mem::replace(&mut *self.net.store.0.borrow_mut(), last.clone()),
+            None => self.net.store.0.borrow().clone(),
+        };
         change(self);
-        let after = std::mem::replace(&mut *self.net.store.0.borrow_mut(), before);
-        self.net.staged = Some(after);
+        let next = std::mem::replace(&mut *self.net.store.0.borrow_mut(), now);
+        self.net.hooks = hooks;
+        self.net.hooks.push_back((after, next));
+    }
+
+    /// Land every change still waiting, as if its request had come.
+    fn land(&mut self) {
+        if let Some((_, last)) = self.net.hooks.drain(..).next_back() {
+            *self.net.store.0.borrow_mut() = last;
+        }
     }
 
     fn stored(envelope: Vec<u8>) -> Record {
@@ -406,16 +434,18 @@ impl World {
 
     /// The envelopes of every record/cas request sent so far.
     fn sent(&self) -> Vec<Vec<u8>> {
-        self.net
-            .requests
-            .iter()
-            .filter_map(|request| {
-                let envelope = request.strip_prefix(&[0x82])?.get(1..)?;
-                codec().decode(Form::Envelope, envelope).ok()?;
-                Some(envelope.to_vec())
-            })
+        let requests = self.net.requests.iter();
+        requests
+            .filter_map(|request| cas_envelope(request))
             .collect()
     }
+}
+
+/// The envelope a record/cas request body carries.
+fn cas_envelope(request: &[u8]) -> Option<Vec<u8>> {
+    let envelope = request.strip_prefix(&[0x82])?.get(1..)?;
+    codec().decode(Form::Envelope, envelope).ok()?;
+    Some(envelope.to_vec())
 }
 
 /// A record/read drop proof: [signed rotation, book ID].
@@ -666,8 +696,9 @@ fn a_migrated_base_reseals_the_saved_locator_after_the_key_is_retired() {
 }
 
 // TEST-S6-02 and TEST-S6-04. A competing edit, before or after a rotation,
-// and a signed drop of the base go to reader choice; nothing is sent. A
-// withheld record or an unreachable chain leaves the intent unconfirmed.
+// and a signed drop of the base go to reader choice; nothing is sent, and
+// the competing record is held beside the unmoved observation. A withheld
+// record or an unreachable chain leaves the intent unconfirmed.
 #[test]
 fn competing_records_and_missing_evidence_keep_the_intent() {
     let [same, edited, dropped, withheld, ..] = BOOKS;
@@ -724,7 +755,16 @@ fn competing_records_and_missing_evidence_keep_the_intent() {
     );
     assert!(world.sent().is_empty());
     for (book, journal) in BOOKS.iter().zip(&journals) {
-        assert_eq!(&world.b(&mut roster, 1).journal(book).unwrap(), journal);
+        let now = world.b(&mut roster, 1).journal(book).unwrap();
+        assert_eq!(
+            (now.observed(), now.intent()),
+            (journal.observed(), journal.intent())
+        );
+        assert_eq!(
+            now.rival().is_some(),
+            [same, edited, dropped].contains(book),
+            "{book:?}"
+        );
     }
 }
 
@@ -2097,12 +2137,18 @@ fn a_fork_stops_sync_before_the_record_read() {
 
 /// A copy of B's durable state, taking the evidence on its own path.
 fn copy_reader(world: &World, dir: &Scratch) -> (Scratch, DurableRoster) {
+    copy_roster(&dir.0, &world.collection())
+}
+
+/// A reader opened on a copy of the durable state in `dir`, as after a
+/// reboot.
+fn copy_roster(dir: &Path, collection: &Hash) -> (Scratch, DurableRoster) {
     let copy = Scratch::new();
-    for entry in fs::read_dir(&dir.0).unwrap() {
+    for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         fs::copy(&path, copy.0.join(path.file_name().unwrap())).unwrap();
     }
-    let roster = DurableRoster::open(&copy.0, &world.collection()).unwrap();
+    let roster = DurableRoster::open(&copy.0, collection).unwrap();
     (copy, roster)
 }
 
@@ -2112,7 +2158,7 @@ fn advance_after_catch_up(world: &mut World, pinned: usize) {
     world
         .net
         .preload(&world.genesis, world.chain[..pinned].to_vec(), false);
-    world.after_next_catch_up(|world| {
+    world.later(Operation::RosterRead, |world| {
         world
             .net
             .preload(&world.genesis, world.chain.clone(), false);
@@ -2187,7 +2233,7 @@ fn a_roster_advance_after_the_catch_up_is_fetched_before_judging() {
     let (_dir, mut roster) = world.reader();
     world.write(book, &locator(0), 1);
     assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
-    world.after_next_catch_up(|world| {
+    world.later(Operation::RosterRead, |world| {
         world.add(X, 9);
         world.write(book, &locator(1), 2);
     });
@@ -2283,6 +2329,184 @@ fn the_same_evidence_settles_the_same_by_any_path() {
     );
 }
 
+// SPEC-REPLAY-3 rule 4: a verified competing edit holds the upload, and
+// nothing that later hides it lets B send. B's upload never reached the
+// Hub; A edited over the same base, and B's reconcile verified the edit.
+// The Hub then rolls back to the base, loses the record, or rolls back and
+// rotates the base into a new epoch. B sends nothing, and ends as a copy
+// of B that observed the edit first. Negative control: a copy of B from
+// before it saw the edit retries or reseals over the same Hub.
+#[test]
+fn a_verified_rival_holds_the_upload_after_it_disappears() {
+    let book = BOOKS[0];
+    for hide in ["rollback", "loss", "rollback and rotation"] {
+        let mut world = World::new();
+        world.add(C, 7);
+        let (dir, mut roster) = world.reader();
+        world.write(book, &locator(0), 1);
+        let base = world.record(&book).unwrap();
+        assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload = world
+            .b(&mut roster, 0)
+            .upload(&mut fresh(2), &book, &locator(1));
+        assert_eq!(upload, Err(Error::Pending));
+        world.fault(Operation::RecordCas, 0, 0);
+        let (_unseen, mut unseen) = copy_reader(&world, &dir);
+        world.write(book, &locator(1), 3);
+        let (_observer, mut observer) = copy_reader(&world, &dir);
+        assert_eq!(
+            world.b(&mut observer, 0).observe(&book),
+            Ok(Verdict::Successor)
+        );
+        assert_eq!(
+            world.b(&mut roster, 0).reconcile(&mut fresh(4), &book),
+            Ok(Some(Settle::Choice))
+        );
+        let held = world.b(&mut roster, 0).journal(&book).unwrap();
+        assert!(held.rival().is_some());
+        let epoch = match hide {
+            "rollback" => {
+                world.republish(vec![(book, base.clone())]);
+                0
+            }
+            "loss" => {
+                world.republish(Vec::new());
+                0
+            }
+            _ => {
+                world.republish(vec![(book, base.clone())]);
+                world.remove(C, &BOOKS[..1], &[]);
+                1
+            }
+        };
+        let mut settled = Vec::new();
+        for reader in [&mut roster, &mut observer] {
+            settled.push(world.b(reader, epoch).reconcile(&mut fresh(5), &book));
+            let journal = world.b(reader, epoch).journal(&book).unwrap();
+            assert_eq!(journal.intent(), held.intent(), "{hide}");
+            assert!(journal.rival().is_some(), "{hide}");
+        }
+        // The edit's disappearance is a stop on the held rival's path.
+        assert_eq!(settled, [Ok(Some(Settle::Unconfirmed)); 2], "{hide}");
+        assert!(world.sent().is_empty(), "{hide}");
+        let control = world.b(&mut unseen, epoch).reconcile(&mut fresh(5), &book);
+        let retried = (control, world.sent().len());
+        if hide == "loss" {
+            // Absence after an observation is a stop with or without a rival.
+            assert_eq!(retried, (Ok(Some(Settle::Unconfirmed)), 0));
+        } else {
+            assert_eq!(retried, (Ok(Some(Settle::Confirmed)), 1), "{hide}");
+        }
+    }
+}
+
+// SPEC-CUTOVER-2 and SPEC-REPLAY-3 rule 3: a signed drop stands as the base
+// across later rotations. B observes a drop and uploads over it with every
+// send failing; a later rotation carries the drop with no manifest entry.
+// B reseals the locator at the drop's next revision in the new epoch, and
+// the upload confirms. Negative control: once A re-uploaded over the drop
+// and the rotation migrated A's record, the drop no longer stands, and B's
+// upload goes to reader choice with nothing sent.
+#[test]
+fn an_upload_over_a_standing_drop_reseals_after_a_rotation() {
+    let book = BOOKS[0];
+    for competing in [false, true] {
+        let mut world = World::new();
+        world.add(C, 7);
+        let (_dir, mut roster) = world.reader();
+        world.write(book, &locator(0), 1);
+        world.remove(C, &BOOKS[..1], &[book]);
+        world.add(C, 7);
+        let drop = world.record(&book).unwrap();
+        assert_eq!(world.b(&mut roster, 1).observe(&book), Ok(Verdict::Dropped));
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload = world
+            .b(&mut roster, 1)
+            .upload(&mut fresh(2), &book, &locator(1));
+        assert_eq!(upload, Err(Error::Pending));
+        let old = saved(&world.b(&mut roster, 1).journal(&book).unwrap());
+        if competing {
+            world.fault(Operation::RecordCas, 0, 0);
+            world.write(book, &locator(0), 3);
+        }
+        world.remove(C, &BOOKS[..1], &[]);
+        let settled = world.b(&mut roster, 2).reconcile(&mut fresh(4), &book);
+        let journal = world.b(&mut roster, 2).journal(&book).unwrap();
+        if competing {
+            assert_eq!(settled, Ok(Some(Settle::Choice)));
+            assert_eq!(saved(&journal), old);
+            assert!(world.sent().is_empty());
+            continue;
+        }
+        assert_eq!(settled, Ok(Some(Settle::Confirmed)));
+        let sent = world.sent();
+        assert_eq!(sent.len(), 1);
+        let header = codec().decode(Form::Envelope, &sent[0]).unwrap();
+        let header = nested(&header, 0, Form::RecordHeader);
+        assert_eq!(
+            header.field(4).unwrap().uint().unwrap(),
+            u64::from(drop.revision + 1)
+        );
+        assert_eq!(header.field(5).unwrap().uint().unwrap(), 2);
+        assert_eq!(header.field(6).unwrap().bytes().unwrap(), drop.digest);
+        assert_eq!(world.record(&book).unwrap().envelope, sent[0]);
+    }
+}
+
+// SPEC-REPLAY-1: another book's or collection's record is refused at the
+// first read, before any epoch check, and never re-read as if it cited
+// newer roster state. Negative control: the same record for this book and
+// collection, citing an epoch the Hub never published, is re-read and
+// stays pending.
+#[test]
+fn a_record_for_another_book_is_refused_at_the_first_read() {
+    let [book, other, ..] = BOOKS;
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    let head = world.head().checkpoint();
+    let ahead = Checkpoint {
+        epoch: head.epoch + 1,
+        ..head
+    };
+    let seal = |book, binding| {
+        let position = Position {
+            book,
+            revision: 1,
+            predecessor: None,
+            binding: Binding::Writer(binding),
+            locator: &locator(0),
+        };
+        client::seal_position(&mut fresh(1), &world.keys[0], &position).unwrap()
+    };
+    let cases = [
+        (seal(other, ahead), Err(Error::Refused), 1),
+        (
+            seal(
+                book,
+                Checkpoint {
+                    collection: [9; 32],
+                    ..ahead
+                },
+            ),
+            Err(Error::Refused),
+            1,
+        ),
+        (seal(book, ahead), Err(Error::Pending), 3),
+    ];
+    let read = client::record_read(&book);
+    for (envelope, verdict, reads) in cases {
+        world.plant(book, envelope);
+        let before = world.net.requests.len();
+        assert_eq!(world.b(&mut roster, 0).observe(&book), verdict);
+        let requests = world.net.requests[before..].iter();
+        assert_eq!(requests.filter(|request| **request == read).count(), reads);
+        let journal = world.b(&mut roster, 0).journal(&book).unwrap();
+        assert_eq!(journal, Journal::default());
+    }
+}
+
 /// A small xorshift generator: deterministic scenarios without a dependency.
 struct Rng(u64);
 
@@ -2295,14 +2519,11 @@ impl Rng {
     }
 }
 
-/// One record of the book's true history: revision, base, the roster
-/// state it is bound to (its writer, or the rotation that adopted it), and
-/// whether it is a signed drop.
+/// One record of the book's true history: its base, and whether it is a
+/// signed drop.
 #[derive(Clone, Copy, Debug)]
 struct Rec {
-    revision: u32,
     base: Option<Hash>,
-    binding: Checkpoint,
     dropped: bool,
 }
 
@@ -2310,90 +2531,57 @@ struct Rec {
 #[derive(Clone, Copy, Debug)]
 struct Sig {
     epoch: u64,
-    revision: u32,
     source: Hash,
     out: Hash,
     dropped: bool,
 }
 
-/// Where the signed entries lead from a record.
-#[derive(Clone, Copy, Debug)]
-struct Trail {
-    origin: u32,
-    revision: u32,
-    digest: Hash,
-    epoch: u64,
-    edges: usize,
-    gap: bool,
-    stop: Option<Verdict>,
-}
-
-/// What B's read of the Hub shows, before any judgement.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Shown {
-    Record(Hash),
-    Absent,
-    Withheld,
-    /// Roster reads fail, or end before B's pin.
-    Failed(Error),
-}
-
-/// An observation: revision, digest and binding.
-type Obs = (u32, Hash, Checkpoint);
-
-/// The book's true history: every record, envelopes for rollbacks, the
-/// signed entries in chain order, every record the Hub committed, and every
-/// record a read showed B. B adopts every rotation before its record read,
-/// so the reference judges against all of them.
+/// The book's true history, from the test's own writes, B's sends and the
+/// rotations, never from the rules: every record, every envelope by epoch
+/// for rollbacks, the signed entries in chain order and every record the
+/// Hub held.
 #[derive(Default)]
 struct History {
     records: HashMap<Hash, Rec>,
     envelopes: Vec<(u64, Vec<u8>)>,
     signed: Vec<Sig>,
     committed: HashSet<Hash>,
-    verified: HashSet<Hash>,
 }
 
 impl History {
-    /// Record a stored or sent envelope when it is first seen, written by
-    /// `binding`.
-    fn learn(&mut self, envelope: &[u8], binding: Checkpoint) -> (Hash, Rec) {
+    /// Record an envelope when it is first seen.
+    fn learn(&mut self, envelope: &[u8]) -> Hash {
         let header = codec().decode(Form::Envelope, envelope).unwrap();
         let header = nested(&header, 0, Form::RecordHeader);
-        let rec = Rec {
-            revision: header.field(4).unwrap().uint().unwrap() as u32,
-            base: header
-                .field(6)
-                .unwrap()
-                .bytes()
-                .ok()
-                .map(|digest| digest.try_into().unwrap()),
-            binding,
-            dropped: false,
-        };
+        let epoch = header.field(5).unwrap().uint().unwrap();
+        let base = header.field(6).unwrap().bytes().ok();
         let digest = sha256(envelope);
-        let rec = *self.records.entry(digest).or_insert_with(|| {
-            self.envelopes.push((binding.epoch, envelope.to_vec()));
-            rec
+        self.records.entry(digest).or_insert_with(|| {
+            self.envelopes.push((epoch, envelope.to_vec()));
+            Rec {
+                base: base.map(|digest| digest.try_into().unwrap()),
+                dropped: false,
+            }
         });
-        (digest, rec)
+        digest
     }
 
-    /// Remember what a read showed B.
-    fn shown(&mut self, view: Shown) {
-        if let Shown::Record(digest) = view {
-            self.verified.insert(digest);
+    /// The record and every base under it.
+    fn ancestry(&self, digest: Hash) -> Vec<Hash> {
+        let mut path = vec![digest];
+        while let Some(base) = self
+            .records
+            .get(path.last().unwrap())
+            .and_then(|rec| rec.base)
+        {
+            path.push(base);
         }
+        path
     }
 
-    /// Whether any read showed B the upload itself, and whether any showed
-    /// a live record naming it as predecessor.
-    fn accepted(&self, digest: Hash) -> (bool, bool) {
-        let successor = self.verified.iter().any(|record| {
-            let rec = self.records.get(record);
-            rec.is_some_and(|rec| !rec.dropped && rec.base == Some(digest))
-        });
-        (self.verified.contains(&digest), successor)
+    /// Whether one record is the other or descends from it.
+    fn related(&self, one: Hash, other: Hash) -> bool {
+        self.ancestry(one).contains(&other) || self.ancestry(other).contains(&one)
     }
 
     /// The records strictly between `to` and its ancestor `from`; None if
@@ -2409,9 +2597,9 @@ impl History {
         Some(path)
     }
 
-    /// From the true history, not the rules: an automatic send's base is
-    /// the observation while no rotation listed it, its migrated copy, or
-    /// none while nothing was observed or signed.
+    /// An automatic send's base is the observation while no rotation
+    /// listed it, its migrated copy, or none while nothing was observed or
+    /// signed.
     fn authorizes(&self, base: Option<Hash>, seen: Option<Hash>) -> bool {
         let Some(mut base) = base else {
             return seen.is_none() && self.signed.is_empty();
@@ -2432,366 +2620,305 @@ impl History {
         false
     }
 
-    /// The signed entries after epoch `after`, followed one by one from
-    /// (`revision`, `digest`).
-    fn trail(&self, (revision, digest): (u32, Hash), after: u64) -> Trail {
-        let mut trail = Trail {
-            origin: revision,
-            revision,
-            digest,
-            epoch: after,
-            edges: 0,
-            gap: false,
-            stop: None,
-        };
-        for sig in self.signed.iter().filter(|sig| sig.epoch > after) {
-            if (sig.revision, sig.source) != (trail.revision, trail.digest) {
-                if sig.revision <= trail.revision {
-                    trail.stop = Some(Verdict::Conflict);
-                    break;
-                }
-                trail.gap = true;
+    /// Take in the Hub's live record, as it stands once every waiting
+    /// change lands.
+    fn hold(&mut self, world: &World) {
+        if let Some(record) = world.record(&BOOKS[0]) {
+            self.committed.insert(record.digest);
+            if record.envelope[0] != 0x82 {
+                self.learn(&record.envelope);
             }
-            trail.edges += usize::from(!trail.gap);
-            (trail.revision, trail.digest, trail.epoch) = (sig.revision + 1, sig.out, sig.epoch);
-            if sig.dropped {
-                trail.stop = Some(Verdict::Dropped);
-                break;
-            }
-        }
-        trail
-    }
-
-    /// What B's read shows: nothing if catching up failed, else the Hub's
-    /// record, or what the signed entries make of its absence.
-    fn view(&self, hub: Option<Hash>, seen: Option<Obs>, failed: Option<Error>) -> Shown {
-        match (hub, failed, self.signed.last()) {
-            (_, Some(error), _) => Shown::Failed(error),
-            (Some(digest), ..) => Shown::Record(digest),
-            (None, None, None) => Shown::Absent,
-            (None, None, Some(sig)) if seen.is_some_and(|seen| seen.0 > sig.revision + 1) => {
-                Shown::Absent
-            }
-            (None, None, Some(sig)) if sig.dropped => Shown::Record(sig.out),
-            (None, None, Some(_)) => Shown::Withheld,
         }
     }
 
-    /// SPEC-REPLAY-1 the plain way, up to epoch `until`: the first stop on
-    /// the signed path from the observation, or from the first entry for a
-    /// first read; then the record against that path. Returns the verdict
-    /// and the observation it moves to.
-    fn judge(
-        &self,
-        seen: Option<Obs>,
-        view: Shown,
-        until: u64,
-    ) -> (Result<Verdict, Error>, Option<Obs>) {
-        use Verdict::*;
-        let signed = History {
-            signed: self
-                .signed
-                .iter()
-                .filter(|sig| sig.epoch <= until)
-                .copied()
-                .collect(),
-            ..History::default()
-        };
-        let start = match seen {
-            Some((revision, digest, binding)) => Some(((revision, digest), binding.epoch)),
-            None => signed
-                .signed
-                .first()
-                .map(|sig| ((sig.revision, sig.source), sig.epoch - 1)),
-        };
-        let trail = start.map(|(from, after)| signed.trail(from, after));
-        if let Some(trail) = trail
-            && let Some(stop) = trail.stop
-        {
-            let next = (stop == Dropped && !trail.gap).then(|| {
-                let drop = self.records[&trail.digest];
-                (trail.revision, trail.digest, drop.binding)
-            });
-            return (Ok(stop), next);
-        }
-        let live = match view {
-            Shown::Failed(error) => return (Err(error), None),
-            Shown::Withheld => return (Ok(Absent), None),
-            Shown::Absent => None,
-            Shown::Record(digest) => Some((digest, self.records[&digest])),
-        };
-        let verdict = match (trail, live) {
-            (None, None) => Nothing,
-            (None, Some(_)) => New,
-            (Some(_), None) => Absent,
-            (Some(trail), Some((digest, rec))) => {
-                let verdict = if digest == trail.digest {
-                    if trail.gap {
-                        Gap
-                    } else if trail.edges == 0 {
-                        Repeat
-                    } else {
-                        Migrated
-                    }
-                } else if rec.revision == trail.revision || rec.revision == trail.origin {
-                    Conflict
-                } else if rec.revision < trail.revision {
-                    Regression
-                } else if rec.revision > trail.revision + 1 {
-                    Gap
-                } else if rec.base == Some(trail.digest) {
-                    if trail.gap { Gap } else { Successor }
-                } else {
-                    Conflict
-                };
-                match verdict {
-                    Repeat | Successor | Migrated | Gap if seen.is_none() => New,
-                    verdict => verdict,
-                }
-            }
-        };
-        let verdict = match (verdict, live) {
-            (New | Successor | Migrated, Some((_, rec))) if rec.dropped => Dropped,
-            (verdict, _) => verdict,
-        };
-        let observes = matches!(verdict, New | Successor | Migrated | Dropped);
-        let next = live
-            .filter(|_| observes)
-            .map(|(digest, rec)| (rec.revision, digest, rec.binding));
-        (Ok(verdict), next)
+    /// Whether `verified` proves `upload` accepted: it holds the upload,
+    /// or a record whose base it is, a later edit, migration or drop.
+    fn proves(&self, verified: &HashSet<Hash>, upload: Hash) -> bool {
+        verified.contains(&upload)
+            || verified.iter().any(|record| {
+                let rec = self.records.get(record);
+                rec.is_some_and(|rec| rec.base == Some(upload))
+            })
     }
+}
 
-    /// SPEC-REPLAY-3 rules 1 to 4 read straight from the spec, for the
-    /// saved upload `up` with B's head in `epoch`, over what B holds: this
-    /// read, every earlier one, its observation and the signed entries
-    /// since `up` was written. Rule 1 asks only whether the evidence exists,
-    /// never when or how it came.
-    fn settle(
-        &self,
-        (digest, up): (Hash, Rec),
-        seen: Option<Obs>,
-        view: Shown,
-        epoch: u64,
-    ) -> Settle {
-        use Settle::*;
-        let since: Vec<&Sig> = self
-            .signed
-            .iter()
-            .filter(|sig| sig.epoch > up.binding.epoch)
-            .collect();
-        // The records those entries lead to from `from`, and whether the
-        // last one is a drop.
-        let follow = |from: Hash| {
-            let mut reached = vec![from];
-            let mut dropped = false;
-            while !dropped
-                && let Some(sig) = since.iter().find(|sig| Some(&sig.source) == reached.last())
-            {
-                reached.push(sig.out);
-                dropped = sig.dropped;
-            }
-            (reached, dropped)
-        };
-        // Rule 1: B saw the exact envelope, live or observed, or a live
-        // record over it, or an entry carried it on.
-        let (ours, lost) = follow(digest);
-        if ours.len() > 1 && lost {
-            return ConfirmedLost;
+/// A rotation that migrates or drops the book, then adds C back, with its
+/// manifest entry in the true history. A standing drop is carried with no
+/// entry.
+fn rotate(world: &mut World, history: &mut History, dropped: bool) {
+    let book = BOOKS[0];
+    let source = world.record(&book);
+    world.remove(C, &BOOKS[..1], if dropped { &BOOKS[..1] } else { &[] });
+    let epoch = world.epoch();
+    world.add(C, 7);
+    let target = world.record(&book);
+    if let (Some(source), Some(target)) = (source, target)
+        && source.envelope[0] != 0x82
+    {
+        let dropped = target.envelope[0] == 0x82;
+        if dropped {
+            let rec = Rec {
+                base: Some(source.digest),
+                dropped,
+            };
+            history.records.insert(target.digest, rec);
+        } else {
+            history.learn(&target.envelope);
         }
-        let (exact, successor) = self.accepted(digest);
-        if ours.len() > 1 || exact || successor || seen.is_some_and(|seen| seen.1 == digest) {
-            return Confirmed;
-        }
-        // SPEC-REPLAY-1 stops automatic action.
-        let contradicted = seen.is_some_and(|(revision, digest, binding)| match view {
-            Shown::Withheld | Shown::Failed(_) => {
-                self.trail((revision, digest), binding.epoch).stop == Some(Verdict::Conflict)
-            }
-            view => matches!(
-                self.judge(seen, view, epoch).0,
-                Ok(Verdict::Conflict | Verdict::Regression | Verdict::Absent)
-            ),
+        history.signed.push(Sig {
+            epoch,
+            source: source.digest,
+            out: target.digest,
+            dropped,
         });
-        if contradicted {
-            return Unconfirmed;
+    }
+}
+
+/// What B's transport carried, judged when it happened.
+enum Seen {
+    /// A live record B could open, as its roster and key then stood.
+    Read(Vec<u8>),
+    /// A send, with B's roster epoch then.
+    Send(Vec<u8>, u64),
+}
+
+/// B's transport, watched from outside the rules: each record reply is
+/// opened against a copy of B's roster as it stands, under B's key.
+struct Watched<'a> {
+    net: &'a mut Net,
+    dir: &'a Path,
+    collection: Hash,
+    key: [u8; 32],
+    seen: Vec<Seen>,
+}
+
+impl Transport for Watched<'_> {
+    fn post(&mut self, operation: Operation, body: &[u8]) -> Result<Vec<u8>, Failure> {
+        if operation == Operation::RecordCas {
+            // Grant (17 B), challenge (34 B) and signature (66 B) wrap it.
+            let envelope = cas_envelope(&body[1 + 17 + 34..body.len() - 66]).unwrap();
+            let (_copy, roster) = copy_roster(self.dir, &self.collection);
+            self.seen.push(Seen::Send(envelope, epoch_of(&roster)));
         }
-        // Rule 4: B holds a record that is neither the upload nor the base
-        // or where the entries carried it, or the base was dropped.
-        let (from_base, base_dropped) = up.base.map(follow).unwrap_or_default();
-        let live = match view {
-            Shown::Record(record) => Some(record),
-            _ => None,
-        };
-        let mut held = since
-            .iter()
-            .map(|sig| sig.source)
-            .chain(seen.map(|seen| seen.1))
-            .chain(live);
-        if base_dropped || held.any(|record| !from_base.contains(&record)) {
-            return Choice;
+        let reply = self.net.post(operation, body)?;
+        if operation == Operation::RecordRead {
+            let (_copy, roster) = copy_roster(self.dir, &self.collection);
+            if client::open_position(&roster, &self.key, &BOOKS[0], &reply).is_ok() {
+                self.seen.push(Seen::Read(reply.clone()));
+            }
         }
-        // Rules 2 and 3: the base still stands, or after a rotation only
-        // migrated; for a first revision, verified absence.
-        let rotated = epoch > up.binding.epoch;
-        match (up.base, view) {
-            (None, Shown::Absent) if rotated => Reseal {
-                revision: 1,
-                predecessor: None,
-            },
-            (None, Shown::Absent) => RetryExact,
-            (Some(base), Shown::Record(live)) if !rotated && live == base => RetryExact,
-            (Some(_), Shown::Record(live))
-                if rotated && from_base.len() > 1 && from_base.last() == Some(&live) =>
-            {
-                Reseal {
-                    revision: self.records[&live].revision + 1,
-                    predecessor: Some(live),
+        Ok(reply)
+    }
+
+    fn pause(&mut self, seconds: u64) {
+        self.net.pause(seconds);
+    }
+}
+
+/// A B action.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    Observe,
+    Upload,
+    Reconcile,
+}
+
+/// What a B action returned.
+#[derive(Clone, Debug, PartialEq)]
+enum Done {
+    Verdict(Result<Verdict, Error>),
+    Settled(Result<Option<Settle>, Error>),
+}
+
+/// Run `act` as the reader in `dir`, with the content key of `epoch` and
+/// entropy from `seed`, over the watched transport.
+fn run(
+    world: &mut World,
+    (roster, dir): (&mut DurableRoster, &Path),
+    epoch: u64,
+    act: Act,
+    seed: u64,
+) -> (Done, Vec<Seen>) {
+    let (book, entropy) = (BOOKS[0], &mut fresh(seed));
+    let key = world.keys[epoch as usize];
+    let mut transport = Watched {
+        net: &mut world.net,
+        dir,
+        collection: sha256(&world.genesis),
+        key,
+        seen: Vec::new(),
+    };
+    let mut session = Session {
+        client: &world.b,
+        transport: &mut transport,
+        roster,
+        epoch,
+        content_key: &key,
+    };
+    let done = match act {
+        Act::Observe => Done::Verdict(session.observe(&book)),
+        Act::Upload => Done::Settled(session.upload(entropy, &book, &locator(1))),
+        Act::Reconcile => Done::Settled(session.reconcile(entropy, &book)),
+    };
+    (done, transport.seen)
+}
+
+fn journal(world: &mut World, roster: &mut DurableRoster) -> Journal {
+    world.b(roster, 0).journal(&BOOKS[0]).unwrap()
+}
+
+fn epoch_of(roster: &DurableRoster) -> u64 {
+    roster.verified().unwrap().checkpoint().epoch
+}
+
+/// Run `steps` on a copy of B against the Hub as it stands, then put the
+/// Hub back: the same evidence, taken by another path after a reboot.
+fn fork<R>(
+    world: &mut World,
+    dir: &Scratch,
+    steps: impl FnOnce(&mut World, (&mut DurableRoster, &Path)) -> R,
+) -> R {
+    let store = world.net.store.0.borrow().clone();
+    let (copy, mut roster) = copy_roster(&dir.0, &world.collection());
+    let out = steps(world, (&mut roster, &copy.0));
+    *world.net.store.0.borrow_mut() = store;
+    out
+}
+
+fn sends(seen: &[Seen]) -> Vec<Vec<u8>> {
+    let sends = seen.iter().filter_map(|seen| match seen {
+        Seen::Send(envelope, _) => Some(envelope.clone()),
+        Seen::Read(_) => None,
+    });
+    let mut sends: Vec<_> = sends.collect();
+    sends.dedup();
+    sends
+}
+
+/// What B has verified since its saved upload was sealed: each record it
+/// opened from a live reply, and every signed entry it adopted past the
+/// epoch it sealed in.
+#[derive(Clone, Default)]
+struct Verified {
+    sealed: u64,
+    read: HashSet<Hash>,
+}
+
+impl Verified {
+    /// Everything verified once B's roster reached `epoch`.
+    fn at(&self, history: &History, epoch: u64) -> HashSet<Hash> {
+        let signed = history.signed.iter();
+        let signed = signed.filter(|sig| (self.sealed + 1..=epoch).contains(&sig.epoch));
+        let signed = signed.flat_map(|sig| [sig.source, sig.out]);
+        self.read.iter().copied().chain(signed).collect()
+    }
+
+    /// Take in what B saw, in order. Never send over a record verified
+    /// since sealing that is not in the send's own history: that is the
+    /// reader's choice, and nothing B sees later takes it back.
+    fn take(&mut self, history: &mut History, seen: &[Seen]) -> Result<(), String> {
+        for seen in seen {
+            match seen {
+                Seen::Read(envelope) => {
+                    self.read.insert(history.learn(envelope));
+                }
+                Seen::Send(envelope, epoch) => {
+                    let send = history.learn(envelope);
+                    let ancestry = history.ancestry(send);
+                    if self
+                        .at(history, *epoch)
+                        .iter()
+                        .any(|r| !ancestry.contains(r))
+                    {
+                        return Err("a send over a verified competing record".into());
+                    }
                 }
             }
-            _ => Unconfirmed,
         }
-    }
-
-    /// The observation after a confirmation: the upload judged as a record
-    /// at its own writer state.
-    fn confirmed(&self, seen: Option<Obs>, (digest, up): (Hash, Rec)) -> Option<Obs> {
-        self.judge(seen, Shown::Record(digest), up.binding.epoch)
-            .1
-            .or(seen)
+        Ok(())
     }
 }
 
-/// A saved upload as the history learned it when it was sealed.
-fn upload_of(history: &History, intent: &Intent) -> (Hash, Rec) {
-    let digest = sha256(&intent.envelope);
-    (digest, history.records[&digest])
-}
-
-fn broken(seed: u64, log: &[String], why: &str) -> ! {
-    panic!("seed {seed}: {why}\nsteps: {log:#?}")
-}
-
-/// One B step that settles an upload, as the reference sees it.
-struct Step<'a> {
-    seed: u64,
-    log: &'a [String],
-    seen: Option<Obs>,
-    view: Shown,
-    /// B's verified head.
-    head: Checkpoint,
-    failed: Option<Error>,
-    faulted: bool,
-    sends: &'a [Vec<u8>],
-}
-
-/// What a step's journal should hold: the observation and the intent.
-type Expected = (Option<Obs>, Option<Intent>);
-
-/// The reference for reconcile: the first settle on the Hub B read and,
-/// after one send of the exact or resealed bytes, a second on the Hub that
-/// send left. A failed send keeps the intent.
-fn settled(
+/// Settle a copy of B against the Hub as it stands, faults cleared, with
+/// the head's key. An honest Hub never deadlocks an upload: it ends
+/// confirmed, or kept for a record the Hub really held outside the
+/// upload's own history.
+fn drain(
+    world: &mut World,
+    dir: &Scratch,
     history: &mut History,
-    world: &World,
-    up: (Hash, Rec),
-    intent: Intent,
-    step: &Step<'_>,
-    reached: &mut Reached,
-) -> (Result<Option<Settle>, Error>, Expected) {
-    // A failed read is reported unless the signed evidence decides.
-    let epoch = step.head.epoch;
-    history.shown(step.view);
-    let first = history.settle(up, step.seen, step.view, epoch);
-    reached.predecessor += usize::from(history.accepted(up.0) == (false, true));
-    reached.signed_choice +=
-        usize::from(first == Settle::Choice && matches!(step.view, Shown::Failed(_)));
-    if let (Settle::Unconfirmed, Some(error)) = (first, step.failed)
-        && error != Error::Behind
-    {
-        return (Err(error), (step.seen, Some(intent)));
-    }
-    let resend = match first {
-        Settle::Confirmed | Settle::ConfirmedLost => {
-            return (Ok(Some(first)), (history.confirmed(step.seen, up), None));
+    verified: &Verified,
+) -> Result<bool, String> {
+    let epoch = world.epoch();
+    let mut verified = verified.clone();
+    fork(world, dir, |world, (roster, path)| {
+        for pass in 0..3 {
+            let (_, seen) = run(world, (&mut *roster, path), epoch, Act::Reconcile, pass);
+            verified.take(history, &seen)?;
+            let Some(intent) = journal(world, roster).intent().cloned() else {
+                return Ok(false);
+            };
+            let upload = history.learn(&intent.envelope);
+            let committed = history.committed.iter();
+            if pass == 2 && !committed.clone().any(|r| !history.related(*r, upload)) {
+                return Err("an honest Hub left an upload unsettled".into());
+            }
         }
-        Settle::RetryExact => intent.envelope.clone(),
-        Settle::Reseal { .. } => {
-            reached.reseal += 1;
-            step.sends.last().cloned().unwrap_or_default()
-        }
-        _ => return (Ok(Some(first)), (step.seen, Some(intent))),
-    };
-    if resend.is_empty() || step.sends.iter().any(|sent| *sent != resend) {
-        broken(
-            step.seed,
-            step.log,
-            &format!("{first:?} sent {} other requests", step.sends.len()),
-        );
-    }
-    let up = history.learn(&resend, step.head);
-    if let Settle::Reseal {
-        revision,
-        predecessor,
-    } = first
-        && (up.1.revision, up.1.base, up.1.binding) != (revision, predecessor, step.head)
-    {
-        broken(step.seed, step.log, "a reseal over another base");
-    }
-    let intent = Intent {
-        envelope: resend,
-        ..intent
-    };
-    if step.faulted {
-        return (Err(Error::Pending), (step.seen, Some(intent)));
-    }
-    let hub = world.record(&BOOKS[0]);
-    if let Some(record) = &hub
-        && record.envelope[0] != 0x82
-    {
-        history.learn(&record.envelope, step.head);
-    }
-    let read = history.view(hub.map(|record| record.digest), step.seen, None);
-    history.shown(read);
-    match history.settle(up, step.seen, read, epoch) {
-        second @ (Settle::Confirmed | Settle::ConfirmedLost) => {
-            (Ok(Some(second)), (history.confirmed(step.seen, up), None))
-        }
-        Settle::RetryExact | Settle::Reseal { .. } => {
-            (Ok(Some(Settle::Unconfirmed)), (step.seen, Some(intent)))
-        }
-        second => (Ok(Some(second)), (step.seen, Some(intent))),
-    }
+        Ok(true)
+    })
 }
 
-/// How often the rare cases came up: a reseal, a B step against a Hub
-/// behind its pin, a withheld replacement, a reader with no observation
-/// facing two first revisions, an observation that confirms a saved upload,
-/// reader choice from durable evidence alone, a roster advance between
-/// B's catch-up and record read, and a confirmation shown only by a record
-/// over the upload.
-#[derive(Clone, Copy, Debug, Default)]
-struct Reached {
-    reseal: usize,
-    behind: usize,
-    withheld: usize,
-    two_roots: usize,
-    observe_confirms: usize,
-    signed_choice: usize,
-    advanced: usize,
-    predecessor: usize,
-}
+type Reached = HashMap<&'static str, usize>;
 
-// A model check of SPEC-REPLAY-1 and 3. Seeded scenarios mix A's writes,
-// B's observations, uploads and reconciles with failed or lost requests,
-// up to three rotations that migrate or drop the book, roster advances and
-// A's edits landing between B's catch-up and record read, withheld reads,
-// a Hub behind B's pin or failing roster reads, a Hub that loses the record
-// or rolls back, B forgetting the book, and two first revisions before B
-// reads. After each step: (1) every verdict, settle result and observation
-// equals a plain reference that judges the test's own history, never the
-// roster or the manifests; (2) from the true history, every send is over
-// the observation or its migrated copy, and the observation only moves to
-// a descendant without skipping a drop. Each rare case must come up.
+/// Every case the generator must reach.
+const CASES: [&str; 22] = [
+    "reseal",
+    "reseal over a standing drop",
+    "Hub behind",
+    "withheld read",
+    "two first revisions",
+    "observe confirms",
+    "choice from signed evidence",
+    "roster advance before the read",
+    "second advance during re-reads",
+    "rotation before the read",
+    "edit before the send",
+    "rollback after the send",
+    "send fault in reconcile",
+    "stale key",
+    "reboot",
+    "held rival outlives its record",
+    "confirmed by a later record",
+    "same sends after observe first",
+    "same verdict after reconcile first",
+    "drain confirms",
+    "drain keeps for a competing record",
+    "Hub rollback",
+];
+
+// A model check of SPEC-REPLAY-1 and 3 as safety properties over the true
+// history and what B verified, never over the rules. Seeded scenarios mix
+// A's writes, B's observations, uploads and reconciles with failed or lost
+// sends, up to three rotations that migrate or drop the book, roster
+// advances, rotations and A's edits landing between B's requests, withheld
+// reads, a Hub behind B's pin or failing roster reads, a Hub that loses the
+// record or rolls back (even right after B's send), stale content keys, B
+// rebooting or forgetting the book, and two first revisions before B reads.
+// After each step:
+// 1. B never sends over a record verified since sealing outside the
+//    send's own history, and never loses a held rival while the upload
+//    stays.
+// 2. No saved upload survives a step after B verified its acceptance; an
+//    intent clears only once the Hub committed it; the observation only
+//    moves to a descendant without skipping a drop; every send is over
+//    the observation or its migrated copy.
+// 3. On clean steps, a copy of B that observes before reconciling sends
+//    the same and keeps the same intent; one that reconciles first and
+//    sends nothing observes the same.
+// 4. While the Hub has been honest, a copy of B with the head's key
+//    settles every upload within three passes, unless the Hub held a
+//    competing record.
+// Each listed case must come up.
 #[test]
 fn generated_scenarios_keep_the_replay_rules() {
     const SEEDS: u64 = 192;
@@ -2799,47 +2926,29 @@ fn generated_scenarios_keep_the_replay_rules() {
         let runs: Vec<_> = (1..=SEEDS)
             .map(|seed| scope.spawn(move || scenario(seed)))
             .collect();
-        runs.into_iter()
-            .map(|run| run.join().unwrap())
-            .fold(Reached::default(), |sum, run| Reached {
-                reseal: sum.reseal + run.reseal,
-                behind: sum.behind + run.behind,
-                withheld: sum.withheld + run.withheld,
-                two_roots: sum.two_roots + run.two_roots,
-                observe_confirms: sum.observe_confirms + run.observe_confirms,
-                signed_choice: sum.signed_choice + run.signed_choice,
-                advanced: sum.advanced + run.advanced,
-                predecessor: sum.predecessor + run.predecessor,
-            })
+        let mut sum = Reached::new();
+        for run in runs {
+            for (case, count) in run.join().unwrap() {
+                *sum.entry(case).or_default() += count;
+            }
+        }
+        sum
     });
-    let Reached {
-        reseal,
-        behind,
-        withheld,
-        two_roots,
-        observe_confirms,
-        signed_choice,
-        advanced,
-        predecessor,
-    } = reached;
-    assert!(
-        [
-            reseal,
-            behind,
-            withheld,
-            two_roots,
-            observe_confirms,
-            signed_choice,
-            advanced,
-            predecessor
-        ]
+    let missing: Vec<_> = CASES
         .iter()
-        .all(|&count| count > 0),
-        "{reached:?}"
+        .filter(|case| !reached.contains_key(*case))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "never reached: {missing:?}\n{reached:#?}"
     );
 }
 
-/// Runs one seed; returns which rare cases it reached.
+fn broken(seed: u64, log: &[String], why: &str) -> ! {
+    panic!("seed {seed}: {why}\nsteps: {log:#?}")
+}
+
+/// Runs one seed; returns how often it reached each case.
 fn scenario(seed: u64) -> Reached {
     let book = BOOKS[0];
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -2847,60 +2956,60 @@ fn scenario(seed: u64) -> Reached {
     world.add(C, 7);
     let (dir, mut roster) = world.reader();
     let mut history = History::default();
+    let mut verified = Verified::default();
     let mut log = Vec::new();
     let mut rotations = 0;
-    let mut reached = Reached::default();
+    let mut advances = 0;
+    let mut honest = true;
+    let mut reached = Reached::new();
+    let mut reach = |case: &'static str, now: bool| {
+        if now {
+            debug_assert!(CASES.contains(&case), "{case}");
+            *reached.entry(case).or_default() += 1;
+        }
+    };
     // Scripted openings: a first record B observes, one it does not, two
     // first revisions, an upload that fails until a rotation migrates its
-    // base, or an accepted upload with its reply lost that A then edits
-    // over, before or after B observes it. Past the random picks: 16 B
-    // observes, 17 B uploads and every send fails, 18 a rotation keeps the
-    // book, 19 B reconciles, 21 B uploads and every reply is lost.
-    let opening: &[u64] = match rng.below(6) {
+    // base, an accepted upload with its reply lost that A then edits over
+    // (before or after B observes it), a held rival whose record a Hub
+    // rolls back or loses, and an upload over a standing drop that a later
+    // rotation carries. Past the random picks: 16 B observes, 17 B uploads
+    // and every send fails, 18 a rotation keeps the book, 19 B reconciles,
+    // 21 B uploads and every reply is lost, 23 a rotation drops the book.
+    let opening: &[u64] = match rng.below(9) {
         0 => &[0, 16],
         1 => &[0],
         2 => &[0, 15, 0],
         3 => &[0, 16, 17, 18, 19],
         4 => &[0, 16, 21, 0, 19],
-        _ => &[0, 16, 21, 16, 0, 16, 19],
+        5 => &[0, 16, 21, 16, 0, 16, 19],
+        6 => &[0, 16, 17, 0, 19, 14, 19],
+        7 => &[0, 16, 17, 0, 19, 15, 19],
+        _ => &[0, 16, 23, 16, 17, 18, 19],
     };
     let mut adopted = 0;
-    let mut advances = 0;
     for index in 0..16 {
-        // B adopts each new successor before it steps.
-        if adopted != world.chain.len() {
+        let scripted = opening.get(index).copied();
+        // Sometimes B steps without catching up first, on its own key.
+        let stale = scripted.is_none() && rng.below(6) == 0;
+        if adopted != world.chain.len() && !stale {
             if let Err(error) = world.b(&mut roster, 0).catch_up() {
                 broken(seed, &log, &format!("catch-up: {error:?}"));
             }
             adopted = world.chain.len();
         }
-        let mut head = world.head().checkpoint();
-        let epoch = head.epoch;
-        let journal = |world: &mut World, roster: &mut DurableRoster| {
-            world.b(roster, epoch).journal(&book).unwrap()
-        };
         let before = journal(&mut world, &mut roster);
-        let seen = before
-            .observed()
-            .map(|seen| (seen.revision, seen.digest, seen.binding));
-        let entropy = &mut fresh(rng.below(1 << 32));
-        let scripted = opening.get(index).copied();
+        let seen = before.observed().map(|seen| seen.digest);
         let pick = scripted.unwrap_or_else(|| match rng.below(16) {
             0..=2 => 0,
             3..=8 => 2,
             9 => 20,
             10..=12 => 11,
             13 => 14,
-            _ => 15,
+            14 => 15,
+            _ => 22,
         });
-        let restore = world.record(&book);
-        let held = scripted.is_none() && rng.below(4) == 0 && restore.is_some();
-        let failed = match scripted.map_or(rng.below(12), |_| 12) {
-            0 | 1 => Some(Error::Behind),
-            2 => Some(Error::Pending),
-            _ => None,
-        };
-        let mut sends = Vec::new();
+        let mut seen_now = Vec::new();
         let step = match pick {
             0..=1 => {
                 world.write(book, &locator(rng.below(2) as usize), rng.below(1 << 32));
@@ -2908,31 +3017,78 @@ fn scenario(seed: u64) -> Reached {
             }
             pick @ (2..=10 | 16 | 17 | 19 | 21) => {
                 // Observe, upload, or settle a saved upload most of the time.
-                let choice = match (pick, before.intent(), rng.below(20)) {
-                    (16, ..) | (2..=10, None, 0..=10) | (2..=10, Some(_), 10..=16) => 0,
-                    (19, ..) | (2..=10, Some(_), 0..=9) => 2,
-                    _ => 1,
+                let act = match (pick, before.intent(), rng.below(20)) {
+                    (16, ..) | (2..=10, None, 0..=10) | (2..=10, Some(_), 10..=16) => Act::Observe,
+                    (19, ..) | (2..=10, Some(_), 0..=9) => Act::Reconcile,
+                    _ => Act::Upload,
+                };
+                let restore = world.record(&book);
+                let held = scripted.is_none() && rng.below(4) == 0 && restore.is_some();
+                let failed = match scripted.map_or(rng.below(12), |_| 12) {
+                    0 | 1 => Some(Error::Behind),
+                    2 => Some(Error::Pending),
+                    _ => None,
                 };
                 // Upload faults its own sends, so its roster reads succeed.
-                let failed = failed.filter(|error| *error == Error::Behind || choice != 1);
+                let failed = failed.filter(|error| *error == Error::Behind || act != Act::Upload);
                 if held {
                     world.withhold(&book, &BOOKS[..1]);
+                    honest = false;
                 }
-                // A new device joins and A edits after B's catch-up, so B's
-                // read cites a head B has not adopted yet.
-                let reads = choice == 0 || (choice == 2 && before.intent().is_some());
-                if reads && !held && failed.is_none() && advances < 3 && rng.below(4) == 0 {
-                    let (id, signing) = ([0x70 + advances; 16], 0x20 + 2 * advances);
+                // Changes landing between B's requests. At most two land
+                // after roster reads, so the bounded re-reads can end.
+                let calm = !held && failed.is_none() && scripted.is_none();
+                let mut hooks = Vec::new();
+                let mut catch_ups = 0;
+                if calm && advances < 3 && rng.below(4) == 0 {
+                    for _ in 0..1 + rng.below(2) {
+                        let (id, signing) = ([0x70 + advances; 16], 0x20 + 2 * advances);
+                        let (at, writer) = (rng.below(2) as usize, rng.below(1 << 32));
+                        world.later(Operation::RosterRead, |world| {
+                            world.add(id, signing);
+                            world.write(book, &locator(at), writer);
+                        });
+                        history.hold(&world);
+                        advances += 1;
+                        catch_ups += 1;
+                    }
+                    reach("roster advance before the read", true);
+                    reach("second advance during re-reads", catch_ups == 2);
+                    hooks.push(format!("{catch_ups} roster advances"));
+                }
+                if calm && catch_ups < 2 && rotations < 3 && rng.below(6) == 0 {
+                    let dropped = rng.below(2) == 0;
+                    world.later(Operation::RosterRead, |world| {
+                        rotate(world, &mut history, dropped);
+                    });
+                    rotations += 1;
+                    reach("rotation before the read", true);
+                    hooks.push(format!("a rotation (dropped: {dropped})"));
+                }
+                if calm && act != Act::Observe && rng.below(6) == 0 {
                     let (at, writer) = (rng.below(2) as usize, rng.below(1 << 32));
-                    world.after_next_catch_up(|world| {
-                        world.add(id, signing);
+                    world.later(Operation::RecordRead, |world| {
                         world.write(book, &locator(at), writer);
                     });
-                    head = world.head().checkpoint();
-                    let record = world.record(&book).unwrap();
-                    history.learn(&record.envelope, head);
-                    advances += 1;
-                    reached.advanced += 1;
+                    history.hold(&world);
+                    reach("edit before the send", true);
+                    hooks.push("A's edit after B's read".into());
+                }
+                if calm && act != Act::Observe && rng.below(8) == 0 {
+                    world.later(Operation::RecordCas, |_| {});
+                    honest = false;
+                    reach("rollback after the send", true);
+                    hooks.push("a rollback after B's send".into());
+                }
+                let mut faults = (0, 0);
+                if failed.is_none() && (act == Act::Upload || rng.below(4) == 0) {
+                    faults = match pick {
+                        17 => (4, 0),
+                        21 => (0, 4),
+                        19 => (0, 0),
+                        _ => [(0, 0), (4, 0), (0, 4)][rng.below(3) as usize],
+                    };
+                    world.fault(Operation::RecordCas, faults.0, faults.1);
                 }
                 match failed {
                     Some(Error::Behind) => {
@@ -2942,239 +3098,117 @@ fn scenario(seed: u64) -> Reached {
                     Some(_) => world.fault(Operation::RosterRead, 4, 0),
                     None => {}
                 }
-                let view = history.view(
-                    world.record(&book).map(|record| record.digest),
-                    seen,
-                    failed,
-                );
-                let roots = history
-                    .records
-                    .values()
-                    .filter(|rec| rec.base.is_none())
-                    .count();
-                reached.behind += usize::from(failed == Some(Error::Behind));
-                reached.withheld += usize::from(view == Shown::Withheld);
-                reached.two_roots += usize::from(seen.is_none() && roots > 1);
-                let sent = world.sent().len();
-                let (step, expected) = match choice {
-                    0 => {
-                        let verdict = world.b(&mut roster, epoch).observe(&book);
-                        // A saved upload this read proves accepted is
-                        // observed first, and the read judged from it.
-                        history.shown(view);
-                        let confirmed = before.intent().and_then(|intent| {
-                            let up = upload_of(&history, intent);
-                            let settle = history.settle(up, seen, view, epoch);
-                            matches!(settle, Settle::Confirmed | Settle::ConfirmedLost)
-                                .then(|| history.confirmed(seen, up))
-                        });
-                        reached.observe_confirms += usize::from(confirmed.is_some());
-                        let from = confirmed.unwrap_or(seen);
-                        let (expected, next) = history.judge(from, view, epoch);
-                        if verdict != expected {
-                            broken(
-                                seed,
-                                &log,
-                                &format!("observe: {verdict:?}, reference {expected:?}"),
-                            );
-                        }
-                        let intent = before.intent().filter(|_| confirmed.is_none());
-                        (
-                            format!("B observes: {verdict:?}"),
-                            (next.or(from), intent.cloned()),
-                        )
-                    }
-                    1 => {
-                        let (fail, lost) = match pick {
-                            17 => (4, 0),
-                            21 => (0, 4),
-                            _ => [(0, 0), (4, 0), (0, 4)][rng.below(3) as usize],
-                        };
-                        world.fault(Operation::RecordCas, fail, lost);
-                        let upload =
-                            world
-                                .b(&mut roster, epoch)
-                                .upload(entropy, &book, &locator(1));
-                        world.fault(Operation::RecordCas, 0, 0);
-                        sends = world.sent().split_off(sent);
-                        let standing = history.signed.last().filter(|sig| sig.dropped);
-                        let based = match seen {
-                            _ if before.intent().is_some() => Err(Error::Pending),
-                            Some((_, _, at)) if at.epoch == epoch => Ok(()),
-                            Some((revision, digest, _))
-                                if standing.is_some_and(|sig| {
-                                    (sig.revision + 1, sig.out) == (revision, digest)
-                                }) =>
-                            {
-                                Ok(())
-                            }
-                            None if history.signed.is_empty() => Ok(()),
-                            _ => Err(Error::Refused),
-                        };
-                        let after = journal(&mut world, &mut roster);
-                        let sealed = sends
-                            .first()
-                            .or(after.intent().map(|intent| &intent.envelope));
-                        let expected = match (based, sealed) {
-                            // Without a read, only signed entries confirm.
-                            (Err(error), _) => match before.intent() {
-                                Some(intent)
-                                    if matches!(
-                                        history.settle(
-                                            upload_of(&history, intent),
-                                            seen,
-                                            Shown::Failed(error),
-                                            epoch
-                                        ),
-                                        Settle::Confirmed | Settle::ConfirmedLost
-                                    ) =>
-                                {
-                                    let up = upload_of(&history, intent);
-                                    (Err(error), (history.confirmed(seen, up), None))
-                                }
-                                intent => (Err(error), (seen, intent.cloned())),
-                            },
-                            (Ok(()), Some(envelope)) => {
-                                let up = history.learn(envelope, head);
-                                let intent = Intent {
-                                    envelope: envelope.clone(),
-                                    locator: locator(1),
-                                };
-                                let step = Step {
-                                    seed,
-                                    log: &log,
-                                    seen,
-                                    view,
-                                    head,
-                                    failed,
-                                    faulted: fail + lost > 0,
-                                    sends: &sends,
-                                };
-                                settled(&mut history, &world, up, intent, &step, &mut reached)
-                            }
-                            (Ok(()), None) => {
-                                broken(seed, &log, &format!("upload sealed nothing: {upload:?}"))
-                            }
-                        };
-                        if upload != expected.0 {
-                            broken(
-                                seed,
-                                &log,
-                                &format!("upload: {upload:?}, reference {:?}", expected.0),
-                            );
-                        }
-                        (
-                            format!("B uploads ({fail} failed, {lost} lost): {upload:?}"),
-                            expected.1,
-                        )
-                    }
-                    _ => {
-                        let settled_now = world.b(&mut roster, epoch).reconcile(entropy, &book);
-                        sends = world.sent().split_off(sent);
-                        let expected = match before.intent() {
-                            None => (Ok(None), (seen, None)),
-                            Some(intent) => {
-                                let up = upload_of(&history, intent);
-                                let step = Step {
-                                    seed,
-                                    log: &log,
-                                    seen,
-                                    view,
-                                    head,
-                                    failed,
-                                    faulted: false,
-                                    sends: &sends,
-                                };
-                                settled(
-                                    &mut history,
-                                    &world,
-                                    up,
-                                    intent.clone(),
-                                    &step,
-                                    &mut reached,
-                                )
-                            }
-                        };
-                        if settled_now != expected.0 {
-                            broken(
-                                seed,
-                                &log,
-                                &format!("reconcile: {settled_now:?}, reference {:?}", expected.0),
-                            );
-                        }
-                        (format!("B reconciles: {settled_now:?}"), expected.1)
-                    }
+                let epoch = if stale {
+                    epoch_of(&roster)
+                } else {
+                    world.epoch()
                 };
+                reach("stale key", stale && epoch < world.epoch());
+                reach("Hub behind", failed == Some(Error::Behind));
+                reach("withheld read", held);
+                let roots = history.records.values().filter(|rec| rec.base.is_none());
+                reach("two first revisions", seen.is_none() && roots.count() > 1);
+                reach(
+                    "send fault in reconcile",
+                    act == Act::Reconcile && faults != (0, 0),
+                );
+                let rival = before.rival().map(|rival| rival.digest);
+                let live = world.record(&book).map(|record| record.digest);
+                reach(
+                    "held rival outlives its record",
+                    rival.is_some() && rival != live,
+                );
+                let clean = calm && faults == (0, 0) && hooks.is_empty();
+                let entropy = rng.below(1 << 32);
+                let compare = clean && before.intent().is_some() && rng.below(3) == 0;
+                // Property 3: the same evidence by another path.
+                let alternative = (compare && act != Act::Upload).then(|| {
+                    fork(&mut world, &dir, |world, (roster, path)| {
+                        let mut alt = Vec::new();
+                        let order = match act {
+                            Act::Reconcile => [(Act::Observe, 0), (Act::Reconcile, entropy)],
+                            _ => [(Act::Reconcile, entropy), (Act::Observe, 0)],
+                        };
+                        let mut done = None;
+                        for (act, seed) in order {
+                            let (result, seen) = run(world, (&mut *roster, path), epoch, act, seed);
+                            alt.extend(seen);
+                            done = Some(result);
+                        }
+                        (alt, done.unwrap(), journal(world, roster))
+                    })
+                });
+                if act == Act::Upload && before.intent().is_none() {
+                    verified = Verified {
+                        sealed: epoch_of(&roster),
+                        read: HashSet::new(),
+                    };
+                }
+                let (done, seen) = run(&mut world, (&mut roster, &dir.0), epoch, act, entropy);
+                seen_now = seen;
+                let after = journal(&mut world, &mut roster);
+                if let Some((alt, alt_done, alt_journal)) = alternative {
+                    let mut copy = verified.clone();
+                    if let Err(why) = copy.take(&mut history, &alt) {
+                        broken(seed, &log, &format!("other path: {why}"));
+                    }
+                    let main = (sends(&seen_now), after.intent(), after.rival().is_some());
+                    let other = (
+                        sends(&alt),
+                        alt_journal.intent(),
+                        alt_journal.rival().is_some(),
+                    );
+                    if act == Act::Reconcile {
+                        if main != other {
+                            broken(seed, &log, "observing first changed what B sent or kept");
+                        }
+                        reach("same sends after observe first", true);
+                    } else if other.0.is_empty() {
+                        if (&done, &after) != (&alt_done, &alt_journal) {
+                            broken(seed, &log, "reconciling first changed the observation");
+                        }
+                        reach("same verdict after reconcile first", true);
+                    }
+                }
+                reach(
+                    "choice from signed evidence",
+                    failed.is_some() && done == Done::Settled(Ok(Some(Settle::Choice))),
+                );
+                reach(
+                    "observe confirms",
+                    act == Act::Observe && before.intent().is_some() && after.intent().is_none(),
+                );
+                world.land();
                 // Before a withheld read is restored over it.
                 history
                     .committed
                     .extend(world.record(&book).map(|record| record.digest));
-                let after = journal(&mut world, &mut roster);
-                let now = after
-                    .observed()
-                    .map(|seen| (seen.revision, seen.digest, seen.binding));
-                if (now, after.intent().cloned()) != expected {
-                    broken(
-                        seed,
-                        &log,
-                        &format!("{step}: journal {now:?}, reference {:?}", expected.0),
-                    );
-                }
-                assert!(world.net.staged.is_none(), "seed {seed}: B never caught up");
                 if held {
                     world.republish(restore.into_iter().map(|record| (book, record)).collect());
                 } else if failed == Some(Error::Behind) {
                     world
                         .net
                         .preload(&world.genesis, world.chain.clone(), false);
-                } else {
-                    world.fault(Operation::RosterRead, 0, 0);
                 }
-                let roster = match failed {
+                world.net.faulty = None;
+                (world.net.fail_before, world.net.lose_replies) = (0, 0);
+                let reads = match failed {
                     Some(Error::Behind) => " (Hub behind)",
                     Some(_) => " (roster reads fail)",
                     None => "",
                 };
-                format!(
-                    "{step}{}{roster}",
-                    if held { " (read withheld)" } else { "" }
-                )
+                let held = if held { " (read withheld)" } else { "" };
+                let stale = if stale { " (stale)" } else { "" };
+                format!("B {act:?}s: {done:?}{held}{reads}{stale} {hooks:?} {faults:?}")
             }
-            pick @ (11..=13 | 18) if rotations < 3 => {
+            pick @ (11..=13 | 18 | 23) if rotations < 3 => {
                 rotations += 1;
-                let dropped = pick != 18 && rng.below(2) == 0;
-                let source = world.record(&book);
-                world.remove(C, &BOOKS[..1], if dropped { &BOOKS[..1] } else { &[] });
-                // The rotation adopts the migrated copy or signs the drop.
-                let adopting = world.head().checkpoint();
-                world.add(C, 7);
-                let target = world.record(&book);
-                if let (Some(source), Some(target)) = (source, target)
-                    && source.envelope[0] != 0x82
-                {
-                    let dropped = target.envelope[0] == 0x82;
-                    if dropped {
-                        let rec = Rec {
-                            revision: target.revision,
-                            base: Some(source.digest),
-                            binding: adopting,
-                            dropped,
-                        };
-                        history.records.insert(target.digest, rec);
-                    } else {
-                        history.learn(&target.envelope, adopting);
-                    }
-                    history.signed.push(Sig {
-                        epoch: adopting.epoch,
-                        revision: source.revision,
-                        source: source.digest,
-                        out: target.digest,
-                        dropped,
-                    });
-                }
+                let dropped = pick == 23 || (pick != 18 && rng.below(2) == 0);
+                rotate(&mut world, &mut history, dropped);
                 format!("rotation, dropped: {dropped}")
             }
             14 => {
+                let epoch = world.epoch();
                 let current: Vec<_> = history
                     .envelopes
                     .iter()
@@ -3186,10 +3220,13 @@ fn scenario(seed: u64) -> Reached {
                 }
                 let older = current[rng.below(current.len() as u64) as usize].clone();
                 world.plant(book, older);
+                honest = false;
+                reach("Hub rollback", true);
                 "Hub rolls back".to_string()
             }
             15 => {
                 world.withhold(&book, &BOOKS[..1]);
+                honest = false;
                 "Hub loses the record".to_string()
             }
             // A fresh reader on B's adopted chain: no observation, no intent.
@@ -3197,30 +3234,27 @@ fn scenario(seed: u64) -> Reached {
                 let _ = fs::remove_file(journal_path(&dir, &book));
                 "B forgets the book".to_string()
             }
+            22 => {
+                roster = world.reboot(&dir, roster);
+                reach("reboot", true);
+                "B reboots".to_string()
+            }
             _ => continue,
         };
         log.push(step);
-        if let Some(record) = world.record(&book) {
-            history.committed.insert(record.digest);
-            if record.envelope[0] != 0x82 {
-                history.learn(&record.envelope, world.head().checkpoint());
+        history.hold(&world);
+        let check = |why: Result<(), String>, log: &[String]| {
+            if let Err(why) = why {
+                broken(seed, log, &why);
             }
-        }
-        // From the Hub's own store, not the rules: an intent clears only
-        // once the Hub committed its last sealed bytes.
-        let cleared = sends
-            .last()
-            .or(before.intent().map(|intent| &intent.envelope));
-        if pick != 20
-            && journal(&mut world, &mut roster).intent().is_none()
-            && let Some(envelope) = cleared
-            && !history.committed.contains(&sha256(envelope))
-        {
-            broken(seed, &log, "an intent cleared that the Hub never committed");
-        }
-        let seen = seen.map(|(_, digest, _)| digest);
-        for envelope in &sends {
-            let base = history.learn(envelope, head).1.base;
+        };
+        // Property 1, sends: in the order B saw and sent.
+        check(verified.take(&mut history, &seen_now), &log);
+        let sent = sends(&seen_now);
+        let after = journal(&mut world, &mut roster);
+        for envelope in &sent {
+            let digest = history.learn(envelope);
+            let base = history.records[&digest].base;
             if !history.authorizes(base, seen) {
                 broken(
                     seed,
@@ -3228,17 +3262,67 @@ fn scenario(seed: u64) -> Reached {
                     "a send over a base the observation does not reach",
                 );
             }
+            let resealed = before
+                .intent()
+                .is_some_and(|intent| intent.envelope != *envelope);
+            reach("reseal", resealed);
+            let dropped = base.is_some_and(|base| history.records[&base].dropped);
+            reach("reseal over a standing drop", resealed && dropped);
         }
-        let now = journal(&mut world, &mut roster)
-            .observed()
-            .map(|seen| seen.digest);
-        if now != seen && pick != 20 {
+        if pick == 20 {
+            continue;
+        }
+        // Property 1, the held rival; property 2, proven acceptance once B
+        // acts on it.
+        let acted = matches!(pick, 2..=10 | 16 | 17 | 19 | 21);
+        if let Some(intent) = after.intent().filter(|_| acted) {
+            if before.rival().is_some() && after.rival().is_none() {
+                broken(seed, &log, "a held rival was lost while the upload stayed");
+            }
+            let upload = history.learn(&intent.envelope);
+            if history.proves(&verified.at(&history, epoch_of(&roster)), upload) {
+                broken(
+                    seed,
+                    &log,
+                    "an upload stayed after B verified its acceptance",
+                );
+            }
+        }
+        if let Some(intent) = before.intent().filter(|_| after.intent().is_none()) {
+            let upload = history.learn(&intent.envelope);
+            let verified = verified.at(&history, epoch_of(&roster));
+            let later = !verified.contains(&upload) && history.proves(&verified, upload);
+            reach("confirmed by a later record", later);
+        }
+        // From the Hub's own store: an intent clears only once the Hub
+        // committed its last sealed bytes.
+        let cleared = sent
+            .last()
+            .or(before.intent().map(|intent| &intent.envelope));
+        if after.intent().is_none()
+            && let Some(envelope) = cleared
+            && !history.committed.contains(&sha256(envelope))
+        {
+            broken(seed, &log, "an intent cleared that the Hub never committed");
+        }
+        let now = after.observed().map(|seen| seen.digest);
+        if now != seen {
             match now.and_then(|now| history.between(now, seen)) {
                 None => broken(seed, &log, "the observation moved off its history"),
                 Some(path) if path.iter().any(|digest| history.records[digest].dropped) => {
                     broken(seed, &log, "the observation skipped a signed drop")
                 }
                 Some(_) => {}
+            }
+        }
+        // Property 4: no deadlock while the Hub is honest.
+        if honest && after.intent().is_some() && (index == 15 || rng.below(4) == 0) {
+            match drain(&mut world, &dir, &mut history, &verified) {
+                Ok(kept) => {
+                    reach("drain confirms", !kept);
+                    reach("drain keeps for a competing record", kept);
+                }
+                Err(why) => broken(seed, &log, &format!("drain: {why}")),
             }
         }
     }

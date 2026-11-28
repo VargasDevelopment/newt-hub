@@ -5,11 +5,11 @@
 //! `judge` is a pure function of the result. A saved upload is settled from
 //! one set of facts, each drawn from every source at once, so no rule reads
 //! a source on its own. The journal's fields are private here: its
-//! observation rises and its saved upload clears only as a `Judgement`
-//! proves, and an upload is journaled only when sealed by a `Plan` from
-//! `judge`. A judgement's decision opens only by applying its proofs to the
-//! journal, so what this reader has proved never depends on which action
-//! learned it.
+//! observation and held rival rise, and its saved upload clears, only as a
+//! `Judgement` proves, and an upload is journaled only when sealed by a
+//! `Plan` from `judge`. A judgement's decision opens only by applying its
+//! proofs to the journal, so what this reader has proved never depends on
+//! which action learned it.
 
 use std::vec::Vec;
 
@@ -44,6 +44,10 @@ pub(super) struct Evidence {
     path: Option<(Walk, Checkpoint)>,
     /// The book's last adopted manifest entry and the state that signed it.
     latest: Option<(Entry, Checkpoint)>,
+    /// The signed drop that entry makes the live record, if it is one.
+    standing: Option<Live>,
+    /// The held rival and the signed path from it to the head.
+    rival: Option<(Observed, (Walk, Checkpoint))>,
     shown: Shown,
     saved: Option<Saved>,
 }
@@ -69,8 +73,9 @@ struct Saved {
     walk: Walk,
     /// The state that adopted `walk`'s last edge.
     walk_at: Checkpoint,
-    /// Walked from its base; None for a first revision.
-    base: Option<Walk>,
+    /// Walked from its base, and the state that adopted the walk's last
+    /// edge; None for a first revision.
+    base: Option<(Walk, Checkpoint)>,
     /// The adopted writer state the upload cites. A confirmed upload is
     /// judged like any record at this state, after the path up to it.
     writer: Checkpoint,
@@ -83,6 +88,8 @@ pub(super) struct Judgement {
     decision: Decision,
     /// The confirmed upload's observation, then the live record's.
     observed: [Option<Observed>; 2],
+    /// A verified record competing with the saved upload, where it stands.
+    rival: Option<Observed>,
     /// The saved upload is confirmed.
     clears: bool,
 }
@@ -142,12 +149,18 @@ impl Plan {
 /// An upload sealed by a `Plan`: the only thing a journal saves.
 pub(super) struct Staged(Intent);
 
-/// One book's durable sync state. The observation only moves forward, and
-/// the saved upload only clears, by a judgement applied to it.
+/// One book's durable sync state. The observation and the held rival only
+/// move forward, and the saved upload only clears, by a judgement applied
+/// to it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Journal {
     observed: Option<Observed>,
     intent: Option<Intent>,
+    /// A verified record competing with the saved upload. It is kept apart
+    /// from the observation, which moves only once the reader is offered a
+    /// record (SPEC-REPLAY-2), and it holds the upload until the intent
+    /// clears, whatever the Hub serves later.
+    rival: Option<Observed>,
 }
 
 /// A saved upload. The plaintext locator lets it be resealed after the old
@@ -170,52 +183,45 @@ impl Journal {
         self.intent.as_ref()
     }
 
+    pub fn rival(&self) -> Option<Observed> {
+        self.rival
+    }
+
     /// Save an upload before its first send, or its resealed bytes.
     pub(super) fn stage(&mut self, staged: Staged) {
         self.intent = Some(staged.0);
     }
 
     /// Keep everything `judgement` proves, then open its decision: a
-    /// confirmation always, and the live record's observation only when
-    /// `observes`, for the caller that reports it so the reader is offered
-    /// it first (SPEC-REPLAY-2). Returns whether the journal changed.
-    /// Revisions rise along a record's history, migrations and drops
-    /// included, so a lower revision or another digest at the same one
-    /// would lower the high-water mark and is ignored.
+    /// confirmation and a rival always, and the live record's observation
+    /// only when `observes`, for the caller that reports it so the reader
+    /// is offered it first (SPEC-REPLAY-2). A confirmation also ends the
+    /// rival, which only held the upload. Returns whether the journal
+    /// changed.
     pub(super) fn apply(&mut self, judgement: Judgement, observes: bool) -> (bool, Decision) {
         let [own, live] = judgement.observed;
         let mut grew = false;
         for next in [own, live.filter(|_| observes)].into_iter().flatten() {
-            let rises = self.observed.is_none_or(|seen| {
-                next.revision > seen.revision
-                    || (next.revision == seen.revision && next.digest == seen.digest)
-            });
-            if rises && self.observed != Some(next) {
-                self.observed = Some(next);
-                grew = true;
-            }
+            grew |= rise(&mut self.observed, next);
+        }
+        if let Some(next) = judgement.rival.filter(|_| self.intent.is_some()) {
+            grew |= rise(&mut self.rival, next);
         }
         let cleared = judgement.clears && self.intent.take().is_some();
+        if cleared {
+            self.rival = None;
+        }
         (grew || cleared, judgement.decision)
     }
 
     /// MAGIC; an observation flag and the observation (revision, digest,
     /// roster_version, key_epoch, head); an intent flag and the intent
-    /// (envelope and locator, each after a two-byte length); then a SHA-256
-    /// of everything before it.
+    /// (envelope and locator, each after a two-byte length); a rival flag
+    /// and the rival, laid out like the observation; then a SHA-256 of
+    /// everything before it.
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
         let mut out = MAGIC.to_vec();
-        match &self.observed {
-            Some(seen) => {
-                out.push(1);
-                out.extend_from_slice(&seen.revision.to_be_bytes());
-                out.extend_from_slice(&seen.digest);
-                out.extend_from_slice(&seen.binding.version.to_be_bytes());
-                out.extend_from_slice(&seen.binding.epoch.to_be_bytes());
-                out.extend_from_slice(&seen.binding.head);
-            }
-            None => out.push(0),
-        }
+        put(&mut out, self.observed);
         match &self.intent {
             Some(intent) => {
                 out.push(1);
@@ -227,6 +233,7 @@ impl Journal {
             }
             None => out.push(0),
         }
+        put(&mut out, self.rival);
         let digest = sha256(&out);
         out.extend_from_slice(&digest);
         Ok(out)
@@ -239,20 +246,7 @@ impl Journal {
             return Err(Error::Store);
         }
         let mut rest = body.strip_prefix(MAGIC).ok_or(Error::Store)?;
-        let observed = match take(&mut rest)? {
-            [0] => None,
-            [1] => Some(Observed {
-                revision: u32::from_be_bytes(*take(&mut rest)?),
-                digest: *take(&mut rest)?,
-                binding: Checkpoint {
-                    version: u64::from_be_bytes(*take(&mut rest)?),
-                    epoch: u64::from_be_bytes(*take(&mut rest)?),
-                    head: *take(&mut rest)?,
-                    collection,
-                },
-            }),
-            _ => return Err(Error::Store),
-        };
+        let observed = get(&mut rest, collection)?;
         let intent = match take(&mut rest)? {
             [0] => None,
             [1] => {
@@ -269,11 +263,63 @@ impl Journal {
             }
             _ => return Err(Error::Store),
         };
-        if !rest.is_empty() {
+        let rival = get(&mut rest, collection)?;
+        // A rival only ever holds a saved upload.
+        if !rest.is_empty() || (rival.is_some() && intent.is_none()) {
             return Err(Error::Store);
         }
-        Ok(Self { observed, intent })
+        Ok(Self {
+            observed,
+            intent,
+            rival,
+        })
     }
+}
+
+/// Move `slot` to `next` if that raises it. Revisions rise along a record's
+/// history, migrations and drops included, so a lower revision or another
+/// digest at the same one would lower the high-water mark and is ignored.
+/// Returns whether `slot` moved.
+fn rise(slot: &mut Option<Observed>, next: Observed) -> bool {
+    let rises = slot.is_none_or(|seen| {
+        next.revision > seen.revision
+            || (next.revision == seen.revision && next.digest == seen.digest)
+    });
+    let moved = rises && *slot != Some(next);
+    if moved {
+        *slot = Some(next);
+    }
+    moved
+}
+
+fn put(out: &mut Vec<u8>, seen: Option<Observed>) {
+    let Some(seen) = seen else {
+        out.push(0);
+        return;
+    };
+    out.push(1);
+    out.extend_from_slice(&seen.revision.to_be_bytes());
+    out.extend_from_slice(&seen.digest);
+    out.extend_from_slice(&seen.binding.version.to_be_bytes());
+    out.extend_from_slice(&seen.binding.epoch.to_be_bytes());
+    out.extend_from_slice(&seen.binding.head);
+}
+
+fn get(rest: &mut &[u8], collection: Hash) -> Result<Option<Observed>> {
+    Ok(match take(rest)? {
+        [0] => None,
+        [1] => Some(Observed {
+            revision: u32::from_be_bytes(*take(rest)?),
+            digest: *take(rest)?,
+            binding: Checkpoint {
+                version: u64::from_be_bytes(*take(rest)?),
+                epoch: u64::from_be_bytes(*take(rest)?),
+                head: *take(rest)?,
+                collection,
+            },
+        }),
+        _ => return Err(Error::Store),
+    })
 }
 
 fn take<'a, const N: usize>(rest: &mut &'a [u8]) -> Result<&'a [u8; N]> {
@@ -318,6 +364,14 @@ impl Evidence {
             Some(intent) => Some(chain.saved(&intent.envelope, journal.observed)?),
             None => None,
         };
+        let standing = match &latest {
+            Some((entry, _)) => signed_drop(entry)?,
+            None => None,
+        };
+        let rival = match journal.rival {
+            Some(rival) => Some((rival, chain.walk_from(rival, head.version)?)),
+            None => None,
+        };
         Ok(Self {
             head,
             keyed,
@@ -325,6 +379,8 @@ impl Evidence {
             observed: journal.observed,
             path: chain.path(journal.observed, head.version)?,
             latest,
+            standing,
+            rival,
             shown,
             saved,
         })
@@ -360,8 +416,38 @@ pub(super) fn judge(evidence: &Evidence) -> Judgement {
             settle,
         },
         observed: [own.map(|(seen, _)| seen), observed],
+        rival: evidence
+            .saved
+            .as_ref()
+            .and_then(|saved| rival(evidence, saved)),
         clears,
     }
+}
+
+/// The rival this evidence proves for the saved upload: a held rival walked
+/// on like an observation, or a live record that competes with it.
+fn rival(evidence: &Evidence, saved: &Saved) -> Option<Observed> {
+    match &evidence.rival {
+        Some((_, path)) => verdict(Some(path), false, evidence.shown).1,
+        None => live_rival(evidence, saved),
+    }
+}
+
+/// A live record or standing drop that is neither the upload nor the live
+/// base its clean signed edges lead to.
+fn live_rival(evidence: &Evidence, saved: &Saved) -> Option<Observed> {
+    let Shown::Record(live, binding) = evidence.shown else {
+        return None;
+    };
+    let base = saved
+        .base
+        .and_then(|(walk, at)| live_base(evidence, &walk, at));
+    let ours = live.digest == saved.upload.digest || base.is_some_and(|(_, at)| at == live.digest);
+    (!ours).then_some(Observed {
+        revision: live.revision,
+        digest: live.digest,
+        binding,
+    })
 }
 
 /// A confirmed upload judged like any record at its writer state, after
@@ -430,32 +516,39 @@ fn verdict(
 }
 
 /// SPEC-REPLAY-3 before a first send, from durable evidence alone: a new
-/// upload goes over an observation in the head's epoch, or over the drop
-/// that still stands. With no observation, the book must have no signed
-/// history: a drop or replacement is observed first. A saved upload
-/// settles first.
+/// upload goes over the observation only where it is itself the live base,
+/// so a migrated copy is observed first. With no observation, the book must
+/// have no signed history: a drop or replacement is observed first. A saved
+/// upload settles first.
 fn next_upload(evidence: &Evidence) -> Result<Plan> {
     if evidence.saved.is_some() {
         return Err(Error::Pending);
     }
-    let standing = match &evidence.latest {
-        Some((entry, _)) => signed_drop(entry)?,
-        None => None,
-    };
-    let base = match (evidence.observed, standing) {
-        (Some(seen), _) if seen.binding.epoch == evidence.head.epoch => {
-            (seen.revision, seen.digest)
-        }
-        (Some(seen), Some(drop))
-            if (seen.revision, seen.digest) == (drop.revision, drop.digest) =>
+    match (evidence.observed, &evidence.path) {
+        (Some(seen), Some((walk, at)))
+            if live_base(evidence, walk, *at) == Some((seen.revision, seen.digest)) =>
         {
-            (drop.revision, drop.digest)
+            let revision = seen.revision.checked_add(1).ok_or(Error::Refused)?;
+            plan(evidence, revision, Some(seen.digest))
         }
-        (None, None) if evidence.latest.is_none() => return plan(evidence, 1, None),
-        _ => return Err(Error::Refused),
-    };
-    let revision = base.0.checked_add(1).ok_or(Error::Refused)?;
-    plan(evidence, revision, Some(base.1))
+        (None, _) if evidence.latest.is_none() => plan(evidence, 1, None),
+        _ => Err(Error::Refused),
+    }
+}
+
+/// The one rule for the live base after rotations: the record a write in
+/// the head's epoch names as its predecessor, from a signed walk whose last
+/// edge was adopted at `at`. Clean edges reach it once they reach the
+/// head's epoch, and a signed drop stands as the base across later
+/// rotations until something supersedes it (SPEC-CUTOVER-2). A gap,
+/// conflict or drop on the walk leaves no base.
+fn live_base(evidence: &Evidence, walk: &Walk, at: Checkpoint) -> Option<(u32, Hash)> {
+    if walk.dropped || walk.gap || walk.conflict {
+        return None;
+    }
+    let position = (walk.revision, walk.digest);
+    let standing = evidence.standing.map(|drop| (drop.revision, drop.digest));
+    (at.epoch == evidence.head.epoch || standing == Some(position)).then_some(position)
 }
 
 /// An upload is written by the verified head, under that epoch's key.
@@ -536,7 +629,7 @@ impl Chain<'_> {
         let base = match upload.base {
             Some(digest) => {
                 let revision = upload.revision.checked_sub(1).ok_or(Error::Invalid)?;
-                Some(self.walk(revision, digest, &writer, until)?.0)
+                Some(self.walk(revision, digest, &writer, until)?)
             }
             None => None,
         };
@@ -555,14 +648,19 @@ impl Chain<'_> {
     /// The signed path up to version `until`: walked from the observation,
     /// or with none from the earliest manifest entry.
     fn path(&self, observed: Option<Observed>, until: u64) -> Result<Option<(Walk, Checkpoint)>> {
-        let (revision, digest, from) = match observed {
-            Some(seen) => (seen.revision, seen.digest, seen.binding.head),
-            None => match self.earliest_entry(until)? {
-                Some((entry, from)) => (entry.revision, entry.digest, from),
-                None => return Ok(None),
-            },
-        };
-        self.walk(revision, digest, &from, until).map(Some)
+        if let Some(seen) = observed {
+            return self.walk_from(seen, until).map(Some);
+        }
+        match self.earliest_entry(until)? {
+            Some((entry, from)) => self
+                .walk(entry.revision, entry.digest, &from, until)
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn walk_from(&self, seen: Observed, until: u64) -> Result<(Walk, Checkpoint)> {
+        self.walk(seen.revision, seen.digest, &seen.binding.head, until)
     }
 
     /// The live record an admitted read shows, checked against this chain.
@@ -883,8 +981,9 @@ struct Facts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ours {
     Unproven,
-    /// It is live or durably observed, a verified live record names it as
-    /// its predecessor, or an unbroken signed edge leaves it.
+    /// It is live or durably observed, a verified live record at the next
+    /// revision names it as its predecessor, or an unbroken signed edge
+    /// leaves it.
     Accepted,
     /// An unbroken signed path from it ends in a drop.
     Lost,
@@ -896,9 +995,9 @@ enum Base {
     /// In the upload's epoch the base still stands: the live record is the
     /// base, or for a first revision there is verified absence.
     Standing,
-    /// The epoch advanced and the base only migrated: clean replacement
-    /// edges reach the live record at this revision and digest, or for a
-    /// first revision (None) there is verified absence.
+    /// The epoch advanced and the base only migrated or stood as a signed
+    /// drop: the live base is the live record at this revision and digest,
+    /// or for a first revision (None) there is verified absence.
     Migrated(Option<(u32, Hash)>),
     Unproven,
 }
@@ -919,10 +1018,14 @@ fn facts(evidence: &Evidence, saved: &Saved) -> Facts {
         (Some(seen), Some((walk, _))) => Some((seen, walk)),
         _ => None,
     };
+    let successor = upload.revision.checked_add(1);
     let ours = if saved.walk.dropped && !saved.walk.gap {
         Ours::Lost
     } else if live.is_some_and(|live| {
-        live.digest == upload.digest || (!live.dropped && live.predecessor == Some(upload.digest))
+        live.digest == upload.digest
+            || (!live.dropped
+                && live.predecessor == Some(upload.digest)
+                && Some(live.revision) == successor)
     }) || observed.is_some_and(|(seen, _)| seen.digest == upload.digest)
         || saved.walk.edges > 0
     {
@@ -931,26 +1034,26 @@ fn facts(evidence: &Evidence, saved: &Saved) -> Facts {
         Ours::Unproven
     };
     let clean = |walk: &Walk| !(walk.dropped || walk.gap || walk.conflict);
-    let reached = saved.base.map(|base| (base.revision, base.digest));
+    let reached = saved.base.map(|(base, _)| (base.revision, base.digest));
     let rival = match &saved.base {
-        Some(base) => !clean(base),
+        Some((base, _)) => !clean(base),
         None => saved.walk.conflict || saved.walk.gap,
-    } || live.is_some_and(|live| {
-        live.digest != upload.digest && reached.map(|(_, digest)| digest) != Some(live.digest)
-    }) || observed.is_some_and(|(seen, walk)| {
-        seen.digest != upload.digest && reached != Some((walk.revision, walk.digest))
-    });
+    } || evidence.rival.is_some()
+        || live_rival(evidence, saved).is_some()
+        || observed.is_some_and(|(seen, walk)| {
+            seen.digest != upload.digest && reached != Some((walk.revision, walk.digest))
+        });
     let rotated = evidence.head.epoch > saved.writer.epoch;
     let base = match (&saved.base, evidence.shown) {
         (None, Shown::Absent) if rotated => Base::Migrated(None),
         (None, Shown::Absent) => Base::Standing,
-        (Some(base), Shown::Record(live, _)) if clean(base) && base.digest == live.digest => {
-            match (rotated, base.edges > 0) {
-                (false, _) => Base::Standing,
-                (true, true) => Base::Migrated(Some((base.revision, base.digest))),
-                (true, false) => Base::Unproven,
+        (Some((base, at)), Shown::Record(live, _)) => match live_base(evidence, base, *at) {
+            Some(position) if position.1 == live.digest && rotated => {
+                Base::Migrated(Some(position))
             }
-        }
+            Some(position) if position.1 == live.digest => Base::Standing,
+            _ => Base::Unproven,
+        },
         _ => Base::Unproven,
     };
     Facts {
@@ -961,21 +1064,23 @@ fn facts(evidence: &Evidence, saved: &Saved) -> Facts {
     }
 }
 
-/// SPEC-REPLAY-1 for the durable observation against the current record.
+/// SPEC-REPLAY-1 for each verified record this reader holds, the
+/// observation and the rival alike, against the current record.
 fn stopped(evidence: &Evidence) -> bool {
-    let (Some(_), Some((walk, _))) = (evidence.observed, &evidence.path) else {
-        return false;
-    };
-    let live = match &evidence.shown {
-        Shown::Record(live, _) => Some(live),
-        Shown::Absent => None,
-        // Only the signed path can contradict without a record.
-        Shown::Withheld | Shown::Failed(_) => return walk.conflict,
-    };
-    matches!(
-        compare(Some(walk), live),
-        Verdict::Conflict | Verdict::Regression | Verdict::Absent
-    )
+    let observed = evidence.observed.and(evidence.path.as_ref());
+    let rival = evidence.rival.as_ref().map(|(_, path)| path);
+    [observed, rival].into_iter().flatten().any(|(walk, _)| {
+        let live = match &evidence.shown {
+            Shown::Record(live, _) => Some(live),
+            Shown::Absent => None,
+            // Only the signed path can contradict without a record.
+            Shown::Withheld | Shown::Failed(_) => return walk.conflict,
+        };
+        matches!(
+            compare(Some(walk), live),
+            Verdict::Conflict | Verdict::Regression | Verdict::Absent
+        )
+    })
 }
 
 /// SPEC-REPLAY-3 rules 1 to 4 over the facts, in the spec's order. Every
@@ -1229,7 +1334,7 @@ mod tests {
             upload: upload(revision, digest, base),
             walk: Walk::from(revision, digest),
             walk_at: checkpoint(1, 1),
-            base: base.map(|base| Walk::from(revision - 1, base)),
+            base: base.map(|base| (Walk::from(revision - 1, base), checkpoint(1, 1))),
             writer: checkpoint(1, 1),
             path: None,
         }
@@ -1249,6 +1354,8 @@ mod tests {
             }),
             path: observed.map(|walk| (walk, checkpoint(2, epoch))),
             latest: None,
+            standing: None,
+            rival: None,
             shown,
             saved: Some(saved),
         }
@@ -1276,7 +1383,8 @@ mod tests {
     ];
 
     // TEST-S6-02. Rule 1 from every source: the exact envelope live or
-    // named as a live record's predecessor, durably observed, or left by an
+    // named as the predecessor of a live record at the next revision,
+    // durably observed, or left by an
     // unbroken signed edge or drop. Any of them decides whatever else the
     // read shows.
     #[test]
@@ -1287,6 +1395,11 @@ mod tests {
         let at = || saved(4, D[1], Some(D[0]));
         assert_eq!(check(None, record(live(4, D[1], Some(D[0]))), at()), ours);
         assert_eq!(check(None, record(live(5, D[2], Some(D[1]))), at()), ours);
+        // Negative control: a predecessor named past the next revision.
+        assert_eq!(
+            check(None, record(live(6, D[2], Some(D[1]))), at()),
+            Ours::Unproven
+        );
         // Only a record names a predecessor: a drop of the upload is rule 1
         // only along its signed walk.
         assert_eq!(
@@ -1376,7 +1489,7 @@ mod tests {
         ] {
             for shown in UNREAD {
                 let saved = Saved {
-                    base: Some(broken),
+                    base: Some((broken, checkpoint(2, 2))),
                     ..over()
                 };
                 assert!(check(None, shown, saved), "{broken:?} {shown:?}");
@@ -1384,7 +1497,7 @@ mod tests {
         }
         // The base and where its edges lead are known, live or observed.
         let carried = || Saved {
-            base: Some(migrated),
+            base: Some((migrated, checkpoint(2, 2))),
             ..over()
         };
         assert!(!check(None, record(live(4, D[2], Some(D[0]))), carried()));
@@ -1398,7 +1511,11 @@ mod tests {
             assert!(check(Some(Walk::from(4, D[3])), shown, over()));
         }
         assert!(check(None, record(live(4, D[3], Some(D[0]))), over()));
-        assert!(!check(None, record(live(3, D[0], None)), over()));
+        let standing = Saved {
+            base: Some((Walk::from(3, D[0]), checkpoint(2, 2))),
+            ..over()
+        };
+        assert!(!check(None, record(live(3, D[0], None)), standing));
     }
 
     // TEST-S6-02. Rules 2 and 3: the base stands in the upload's epoch, or
@@ -1411,12 +1528,15 @@ mod tests {
         let base = record(live(3, D[0], None));
         assert_eq!(check(1, base, over()), Base::Standing);
         let carried = || Saved {
-            base: Some(Walk {
-                revision: 4,
-                digest: D[2],
-                edges: 1,
-                ..Walk::from(3, D[0])
-            }),
+            base: Some((
+                Walk {
+                    revision: 4,
+                    digest: D[2],
+                    edges: 1,
+                    ..Walk::from(3, D[0])
+                },
+                checkpoint(2, 2),
+            )),
             ..over()
         };
         let copy = record(live(4, D[2], Some(D[0])));
@@ -1427,6 +1547,21 @@ mod tests {
             check(2, record(live(5, D[3], Some(D[2]))), carried()),
             Base::Unproven
         );
+        // A signed drop stands as the base across a later rotation, and is
+        // the same live base an upload goes over. Negative control: the
+        // same walk with no standing drop.
+        let over_drop = || saved(5, D[1], Some(D[2]));
+        let dropped = record(drop(4, D[2], D[0]));
+        let standing = |standing| Evidence {
+            standing,
+            ..evidence(2, None, dropped, over_drop())
+        };
+        let walk = Walk::from(4, D[2]);
+        let held = standing(Some(drop(4, D[2], D[0])));
+        assert_eq!(drawn(&held).base, Base::Migrated(Some((4, D[2]))));
+        assert_eq!(live_base(&held, &walk, checkpoint(1, 1)), Some((4, D[2])));
+        assert_eq!(drawn(&standing(None)).base, Base::Unproven);
+        assert_eq!(live_base(&standing(None), &walk, checkpoint(1, 1)), None);
         let first = || saved(1, D[1], None);
         assert_eq!(check(1, Shown::Absent, first()), Base::Standing);
         assert_eq!(check(2, Shown::Absent, first()), Base::Migrated(None));
@@ -1536,6 +1671,8 @@ mod tests {
             observed: Some(observed),
             path: Some((Walk::from(observed.revision, observed.digest), at)),
             latest: None,
+            standing: None,
+            rival: None,
             shown,
             saved: Some(Saved {
                 path: Some((Walk::from(observed.revision, observed.digest), at)),
@@ -1552,6 +1689,7 @@ mod tests {
                 envelope: Vec::new(),
                 locator: Vec::new(),
             }),
+            rival: None,
         };
         let before = journal.clone();
         let (grew, decision) = journal.apply(judgement, true);
@@ -1591,6 +1729,7 @@ mod tests {
         let mut journal = Journal {
             observed: Some(rival),
             intent: None,
+            rival: None,
         };
         let to = |revision, digest| Judgement {
             observed: [
@@ -1609,5 +1748,70 @@ mod tests {
         }
         assert!(journal.apply(to(3, D[3]), true).0);
         assert_eq!(journal.observed.map(|seen| seen.revision), Some(3));
+    }
+
+    // A rival is kept by every action, apart from the observation, and it
+    // holds the upload once the Hub serves the base again: a rollback is a
+    // stop against it, like against an observation, and a failed read
+    // leaves it deciding. Negative controls: the same reads with no rival
+    // held retry the upload or report the failure.
+    #[test]
+    fn a_held_rival_holds_the_upload() {
+        let at = checkpoint(1, 1);
+        let base = Observed {
+            revision: 1,
+            digest: D[0],
+            binding: at,
+        };
+        let edit = Observed {
+            revision: 2,
+            digest: D[3],
+            ..base
+        };
+        let evidence = |rival: Option<Observed>, live: Live| Evidence {
+            head: at,
+            rival: rival.map(|rival| (rival, (Walk::from(rival.revision, rival.digest), at))),
+            observed: Some(base),
+            path: Some((Walk::from(1, D[0]), at)),
+            ..evidence(1, None, Shown::Record(live, at), saved(2, D[1], Some(D[0])))
+        };
+        let mut journal = Journal {
+            observed: Some(base),
+            intent: Some(Intent {
+                envelope: Vec::new(),
+                locator: Vec::new(),
+            }),
+            rival: None,
+        };
+        let shown = live(2, D[3], Some(D[0]));
+        let (grew, decision) = journal.apply(judge(&evidence(None, shown)), false);
+        assert!(grew);
+        assert!(matches!(
+            decision.settle,
+            Some(Settlement::Done(Ok(Settle::Choice)))
+        ));
+        assert_eq!((journal.observed, journal.rival), (Some(base), Some(edit)));
+
+        // A failed read takes the held rival away no more than any other
+        // signed or durable evidence. Negative control: none held.
+        let unread = |rival| Evidence {
+            shown: Shown::Failed(Error::Pending),
+            ..evidence(rival, shown)
+        };
+        assert_eq!(decide(drawn(&unread(journal.rival))), Settle::Choice);
+        assert_eq!(decide(drawn(&unread(None))), Settle::Unconfirmed);
+
+        let rolled_back = live(1, D[0], None);
+        let held = evidence(journal.rival, rolled_back);
+        assert!(stopped(&held));
+        assert_eq!(decide(drawn(&held)), Settle::Unconfirmed);
+        assert!(matches!(
+            settle_of(&evidence(None, rolled_back)),
+            Settlement::Retry
+        ));
+        // A confirmation ends the rival with the intent.
+        let mine = live(2, D[1], Some(D[0]));
+        journal.apply(judge(&evidence(journal.rival, mine)), false);
+        assert_eq!((journal.intent.is_none(), journal.rival), (true, None));
     }
 }

@@ -1,6 +1,7 @@
 //! SPEC-REPLAY-1 to 3 on the host: the network, the durable journal and
 //! acting on verdicts. Each book's journal holds the last verified
-//! observation and at most one saved upload. Every verdict, and every move
+//! observation, at most one saved upload and any competing record verified
+//! while it is saved. Every verdict, and every move
 //! of a journal, comes from `evidence::judge`; a Hub reply or receipt alone
 //! decides nothing.
 
