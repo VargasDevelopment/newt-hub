@@ -104,8 +104,8 @@ pub(super) struct Judgement {
     clears: bool,
     /// The live record to offer the reader: new, a successor or past a gap.
     offer: Option<Candidate>,
-    /// A signed drop that decides a choice, under the saved base or
-    /// competing with the upload: there is no position to offer.
+    /// A signed drop on the deciding walk, reached along an unbroken path:
+    /// there is no position to offer.
     drop: Option<Observed>,
 }
 
@@ -693,7 +693,6 @@ fn weigh(evidence: &Evidence) -> Judgement {
     };
     let (verdict, observed) = verdict(path, fresh, evidence.shown);
     let competing = saved.and_then(|(saved, _)| competing(evidence, saved));
-    let live_drop = matches!(evidence.shown, Shown::Record(live, _) if live.dropped);
     let candidate = |record: Observed, gap| {
         Some(Candidate {
             record,
@@ -713,26 +712,18 @@ fn weigh(evidence: &Evidence) -> Judgement {
         }
         _ => None,
     };
-    // The observation rises only to a signed drop reached along an
-    // unbroken path: under the saved base, or for a first upload where the
-    // book's signed history leads.
-    let unbroken = |(walk, at): (Walk, Checkpoint)| {
-        (walk.dropped && !walk.gap).then_some(Observed {
+    // A drop on the deciding walk decides past a gap too, as in
+    // `competing`: the skipped edit is gone, so nothing is left to offer.
+    // The observation rises to it only along an unbroken path.
+    let deciding = saved.and_then(|(saved, _)| deciding(evidence, saved));
+    let decided = deciding.is_some_and(|(walk, _)| walk.dropped);
+    let drop = deciding
+        .filter(|(walk, _)| walk.dropped && !walk.gap)
+        .map(|&(walk, at)| Observed {
             revision: walk.revision,
             digest: walk.digest,
             binding: at,
-        })
-    };
-    let drop = saved
-        .and_then(|(saved, _)| match saved.base {
-            Some(base) => unbroken(base),
-            None => evidence.path.and_then(unbroken),
-        })
-        .or(competing.filter(|_| live_drop));
-    // A drop of the saved base decides past a gap too, as in `competing`:
-    // the skipped edit is gone, so nothing is left to offer.
-    let decided = drop.is_some()
-        || saved.is_some_and(|(saved, _)| saved.base.is_some_and(|(walk, _)| walk.dropped));
+        });
     // A live drop carries no locator, so it is never a rival.
     let rival = competing.and_then(|rival| candidate(rival, gap));
     let settle = saved.map(|(_, facts)| {
@@ -777,11 +768,18 @@ enum Alternative {
     Missing,
 }
 
+/// The one signed walk that decides rule 4 for a saved upload: the base's
+/// walk from the writer state, or for a first upload, which has no base,
+/// the book's signed history from the observation. A first upload and an
+/// upload over a base so decide alike.
+fn deciding<'a>(evidence: &'a Evidence, saved: &'a Saved) -> Option<&'a (Walk, Checkpoint)> {
+    saved.base.as_ref().or(evidence.path.as_ref())
+}
+
 /// SPEC-REPLAY-3 rule 4's one test of a competing live record, the same
-/// for every action and order. None competes while a signed drop of the
-/// saved base decides: it leaves no position to offer, and that settlement
-/// rests on the adopted chain alone, which never moves with the
-/// observation. A signed conflict leaves the conflicting record to offer.
+/// for every action and order. None competes while a signed drop on the
+/// deciding walk decides: it leaves no position to offer, and that
+/// settlement rests on the adopted chain alone. A signed conflict leaves the conflicting record to offer.
 /// Otherwise a record competes unless it is older than the upload, is the
 /// upload or where its clean signed edges lead or a direct successor of
 /// either, or is the live base its clean signed edges lead to. Revisions
@@ -791,8 +789,7 @@ fn competing(evidence: &Evidence, saved: &Saved) -> Option<Observed> {
     let Shown::Record(live, binding) = evidence.shown else {
         return None;
     };
-    let signed = saved.base.as_ref().map_or(&saved.walk, |(walk, _)| walk);
-    if signed.dropped {
+    if deciding(evidence, saved).is_some_and(|(walk, _)| walk.dropped) {
         return None;
     }
     let upload = &saved.upload;

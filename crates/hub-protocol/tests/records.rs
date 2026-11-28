@@ -2280,6 +2280,84 @@ fn a_signed_drop_under_a_first_upload_needs_no_read() {
     }
 }
 
+// SPEC-REPLAY-3 rule 4: a first upload decides on the book's signed path,
+// as an upload over a base decides on the base's walk. B's first upload
+// never reached the Hub; A created rev 1, a rotation dropped it and A
+// wrote over the drop. Whether B reads A's record, the read fails or B
+// holds only the retired key, the drop keeps the reader's position and is
+// observed, and the next observe offers A's record.
+#[test]
+fn a_first_upload_decides_on_the_signed_path() {
+    let book = BOOKS[0];
+    for (epoch, unread) in [(1, false), (1, true), (0, false)] {
+        let mut world = World::new();
+        world.add(C, 7);
+        let (_dir, mut roster) = world.reader();
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload = world
+            .b(&mut roster, 0)
+            .upload(&mut fresh(1), &book, &locator(1));
+        assert_eq!(upload, Err(Error::Pending));
+        world.fault(Operation::RecordCas, 0, 0);
+        world.write(book, &locator(0), 2);
+        world.remove(C, &BOOKS, &[book]);
+        let drop = world.record(&book).map(|record| record.digest);
+        world.write(book, &locator(1), 3);
+        assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+        if unread {
+            world.fault(Operation::RecordRead, 4, 0);
+        }
+        let sent = world.sent().len();
+        assert_eq!(
+            world.b(&mut roster, epoch).reconcile(&mut fresh(4), &book),
+            Ok(Some(Settle::Kept)),
+            "epoch {epoch}, unread {unread}"
+        );
+        assert_eq!(world.sent().len(), sent);
+        let kept = world.b(&mut roster, 1).journal(&book).unwrap();
+        assert_eq!(kept.observed().map(|seen| seen.digest), drop);
+        assert!(kept.intent().is_none() && kept.rival().is_none());
+        world.fault(Operation::RecordRead, 0, 0);
+        assert_eq!(
+            world.b(&mut roster, 1).observe(&book),
+            Ok(Verdict::Successor)
+        );
+    }
+}
+
+// The same walk decides past a gap: a rotation migrated A's rev 1, A wrote
+// over the copy, and a second rotation dropped A's record. The drop keeps
+// the reader's position, but a drop past a gap is never observed, so the
+// observation stays unset.
+#[test]
+fn a_first_upload_observes_no_drop_past_a_gap() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(1));
+    assert_eq!(upload, Err(Error::Pending));
+    world.fault(Operation::RecordCas, 0, 0);
+    world.write(book, &locator(0), 2);
+    world.add(X, 9);
+    world.remove(C, &BOOKS, &[]);
+    world.write(book, &locator(1), 3);
+    world.remove(X, &BOOKS, &[book]);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let sent = world.sent().len();
+    assert_eq!(
+        world.b(&mut roster, 2).reconcile(&mut fresh(4), &book),
+        Ok(Some(Settle::Kept))
+    );
+    assert_eq!(world.sent().len(), sent);
+    let kept = world.b(&mut roster, 2).journal(&book).unwrap();
+    assert_eq!(kept.observed(), None);
+    assert!(kept.intent().is_none() && kept.rival().is_none());
+}
+
 // SPEC-REPLAY-1: a fork stops sync before any record read. B pins its
 // collection's add; a Hub serving another valid child of the same parent
 // freezes B, and B sends no record/read after that. On B's own chain the
@@ -2845,6 +2923,21 @@ impl History {
             at = self.records.get(&digest)?.base;
         }
         Some(path)
+    }
+
+    /// Whether signed edges alone lead to `to` from `from`, from one of B's
+    /// own uploads, which B observes by itself, or with no observation from
+    /// the book's earliest signed entry. Past a gap the skipped records may
+    /// be another history (SPEC-REPLAY-1).
+    fn unbroken(&self, to: Hash, from: Option<Hash>, own: &HashSet<Hash>) -> bool {
+        let mut at = to;
+        while let Some(sig) = self.signed.iter().find(|sig| sig.out == at) {
+            at = sig.source;
+            if Some(at) == from || own.contains(&at) {
+                return true;
+            }
+        }
+        from.is_none() && self.signed.first().is_some_and(|sig| sig.source == at)
     }
 
     /// An automatic send's base is the observation while no rotation B
@@ -3468,7 +3561,8 @@ const CASES: [&str; 37] = [
 // 2. No saved upload survives a step after B verified its acceptance,
 //    unless a rival holds it; an intent clears only once the Hub committed
 //    it, and a confirmation clears it; the observation only moves to a
-//    descendant without skipping a drop; every send is over the
+//    descendant without skipping a drop, answered or not, and to a drop
+//    only along an unbroken signed path; every send is over the
 //    observation or its migrated copy; an honest Hub draws no stop, a
 //    stop saves nothing from the reply it refuses, whichever action read
 //    it (its upload stays unless B verified its acceptance), and a cleared
@@ -3616,7 +3710,7 @@ fn scenario(seed: u64, strict: bool) -> Reached {
     // 21 B uploads and every reply is lost, 23 a rotation drops the first
     // book, 24 the reader declines the offer and 25 approves it, and 26 the
     // reader boots.
-    let opening: &[u64] = match rng.below(11) {
+    let opening: &[u64] = match rng.below(13) {
         0 => &[0, 16],
         1 => &[0],
         2 => &[0, 15, 0],
@@ -3627,6 +3721,10 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         7 => &[0, 16, 24, 17, 0, 19, 15, 19],
         8 => &[0, 16, 24, 23, 16, 17, 18, 19],
         9 => &[0, 16, 24, 17, 0, 23, 19],
+        // A first upload under A's rev 1, then a drop and A's next record,
+        // or a migration, A's next record and a drop past the gap.
+        10 => &[17, 0, 23, 0, 19, 24],
+        11 => &[17, 0, 18, 0, 23, 19],
         _ => &[0, 16, 24, 17, 23, 19],
     };
     let mut adopted = 0;
@@ -4302,16 +4400,23 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         }
         let now = after.observed().map(|seen| seen.digest);
         // An answer raises the observation to the answered record, which
-        // may compete with it.
-        if now != seen && chose {
-            if now != answered_now {
+        // may compete with it. A move along the observation's history never
+        // skips a signed drop, answered or not, and reaches a drop only
+        // along an unbroken signed path.
+        if now != seen {
+            if chose && now != answered_now {
                 broken(seed, &log, "an answer moved the observation elsewhere");
             }
-        } else if now != seen {
-            match now.and_then(|now| history.between(now, seen)) {
+            match now.and_then(|now| Some((now, history.between(now, seen)?))) {
+                None if chose => {}
                 None => broken(seed, &log, "the observation moved off its history"),
-                Some(path) if path.iter().any(|digest| history.records[digest].dropped) => {
+                Some((_, path)) if path.iter().any(|digest| history.records[digest].dropped) => {
                     broken(seed, &log, "the observation skipped a signed drop")
+                }
+                Some((now, _))
+                    if history.records[&now].dropped && !history.unbroken(now, seen, &own[b]) =>
+                {
+                    broken(seed, &log, "the observation reached a drop past a gap")
                 }
                 Some(_) => {}
             }

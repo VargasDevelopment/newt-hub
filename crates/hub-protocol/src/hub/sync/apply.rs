@@ -180,9 +180,9 @@ pub enum Reason {
     Uncertain,
     /// The text could not be read; the next boot tries again.
     Unavailable,
-    /// Every attempt is used. The same prompt asks again, and a landed
-    /// write is still seen by its apply identity. Text still unreadable
-    /// then holds the prompt back until it reads; nothing was written, so
+    /// Every attempt is used. The same prompt asks again. Text still
+    /// unreadable then holds the prompt back until it reads. A last attempt
+    /// may have landed unconfirmed, but its apply identity is seen, so
     /// nothing is written twice.
     Exhausted,
 }
