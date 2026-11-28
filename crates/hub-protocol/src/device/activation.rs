@@ -304,6 +304,7 @@ pub struct Activation<J, K> {
 
 impl<J: Journal, K: SealingKey> Activation<J, K> {
     /// Restore from the durable journal alone. Nothing volatile is consulted.
+    #[inline(never)]
     pub fn restore(journal: J, key: K) -> (Self, Restored) {
         let mut activation = Self {
             journal, key, status: Status::Off, sealed: [0; MAX_RECORD], sealed_len: 0, uncertain: false,
@@ -521,7 +522,6 @@ impl<J: Journal, K: SealingKey> Activation<J, K> {
     }
 
     /// Rewrite the same sealed credentials under a new status.
-    #[inline(never)]
     fn recommit(&mut self, radio: &mut impl Radio, status: Status) -> Outcome {
         if let Some(refusal) = self.gate(radio) {
             return Outcome::Refused(refusal);
