@@ -357,6 +357,9 @@ impl Evidence {
         let latest = chain.latest_entry()?;
         let keyed = head.epoch == epoch;
         let shown = match read {
+            // Another book's or collection's record is refused before any
+            // epoch or key check (SPEC-REPLAY-1).
+            Some(Err(Error::Refused)) => Shown::Failed(Error::Refused),
             Some(_) if !keyed => Shown::Failed(Error::Rekey),
             Some(read) => read
                 .and_then(|read| chain.shown(journal.observed, latest, read.into_reply()))
@@ -460,24 +463,38 @@ fn weigh(evidence: &Evidence) -> Judgement {
     }
 }
 
-/// SPEC-REPLAY-3 rule 4's one test of a competing record, the same for
-/// every action and order: the live record of a reply the observation did
-/// not refuse, unless it is older than the upload, is the upload or where
-/// its clean signed edges lead, or is the live base its clean signed edges
-/// lead to. Revisions rise along a history, so anything older is the
-/// base's past or a regression, never a rival.
+/// SPEC-REPLAY-3 rule 4's one test of a competing live record, the same
+/// for every action and order. Only a record the observation judged and
+/// did not refuse can compete, so none does while a signed drop or
+/// conflict on the path decides first: that choice rests on the adopted
+/// chain alone. It competes unless it is older than the upload, is the
+/// upload or where its clean signed edges lead or a direct successor of
+/// either, or is the live base its clean signed edges lead to. Revisions
+/// rise along a history, so anything older is the base's past or a
+/// regression, never a rival.
 fn competing(evidence: &Evidence, saved: &Saved) -> Option<Observed> {
     let Shown::Record(live, binding) = evidence.shown else {
         return None;
     };
+    if evidence
+        .path
+        .is_some_and(|(walk, _)| walk.dropped || walk.conflict)
+    {
+        return None;
+    }
+    let upload = &saved.upload;
     let walk = &saved.walk;
-    let led = !walk.gap && !walk.conflict && walk.digest == live.digest;
+    let led = (!walk.gap && !walk.conflict).then_some((walk.revision, walk.digest));
+    let own = [Some((upload.revision, upload.digest)), led];
     let base = saved
         .base
         .and_then(|(walk, at)| live_base(evidence, &walk, at));
-    let ours = live.revision < saved.upload.revision
-        || live.digest == saved.upload.digest
-        || led
+    let ours = live.revision < upload.revision
+        || own.into_iter().flatten().any(|(revision, digest)| {
+            digest == live.digest
+                || (live.predecessor == Some(digest)
+                    && revision.checked_add(1) == Some(live.revision))
+        })
         || base.is_some_and(|(_, digest)| digest == live.digest);
     (!ours).then_some(Observed {
         revision: live.revision,
@@ -507,9 +524,10 @@ fn own(evidence: &Evidence, saved: &Saved) -> Option<(Observed, (Walk, Checkpoin
 }
 
 /// SPEC-REPLAY-1. The first conflict or drop on the signed path decides
-/// before any reply, and a drop is observed only along an unbroken path:
-/// past a gap the skipped records may be another history. Then the live
-/// record is judged against the whole path. A first observation needs no
+/// before any reply, unless the reply is itself a stop against the drop,
+/// and a drop is observed only along an unbroken path: past a gap the
+/// skipped records may be another history. Then the live record is judged
+/// against the whole path. A first observation needs no
 /// continuity, only no stop. Returns the verdict and the observation it
 /// moves to.
 fn verdict(
@@ -520,6 +538,15 @@ fn verdict(
     if let Some((walk, at)) = path
         && (walk.dropped || walk.conflict)
     {
+        // The live record is still judged against the whole path: one that
+        // conflicts with the drop or lies below it is refused.
+        if let Shown::Record(live, _) = shown
+            && !walk.conflict
+            && let stop @ (Verdict::Conflict | Verdict::Regression) =
+                continuity(Some(walk), Some(&live))
+        {
+            return (Ok(stop), None);
+        }
         let observed = (walk.dropped && !walk.gap).then_some(Observed {
             revision: walk.revision,
             digest: walk.digest,
@@ -1073,6 +1100,9 @@ fn facts(evidence: &Evidence, saved: &Saved) -> Facts {
         Some((base, _)) => !clean(base),
         None => saved.walk.conflict || saved.walk.gap,
     } || competing(evidence, saved).is_some()
+        // The durable observation is not a live record but where its own
+        // signed path ends; it competes when that is neither the upload nor
+        // where the base's walk ends.
         || observed.is_some_and(|(seen, walk)| {
             seen.digest != upload.digest && reached != Some((walk.revision, walk.digest))
         });
@@ -1962,9 +1992,10 @@ mod tests {
     }
 
     // SPEC-REPLAY-1 decides on signed evidence before any reply, so a
-    // failed read cannot hide a conflict on the path: `observe` reports it
-    // and `reconcile` settles the upload as unconfirmed, not as the read's
-    // error. Negative control: with a clean path the read's error stands.
+    // failed read cannot hide a conflict on the path: `observe` reports it,
+    // and `reconcile` gives the reader's choice that the same conflict on
+    // the base's walk proves, not the read's error. Negative control: with
+    // a clean path the read's error stands.
     #[test]
     fn a_failed_read_never_hides_a_signed_conflict() {
         let conflict = Walk {
@@ -1972,20 +2003,92 @@ mod tests {
             ..Walk::from(1, D[0])
         };
         for (walk, verdict, settled) in [
-            (conflict, Ok(Verdict::Conflict), Ok(Settle::Unconfirmed)),
+            (conflict, Ok(Verdict::Conflict), Ok(Settle::Choice)),
             (
                 Walk::from(1, D[0]),
                 Err(Error::Pending),
                 Err(Error::Pending),
             ),
         ] {
+            // Gathered evidence walks the base and the observation alike.
+            let saved = Saved {
+                base: Some((walk, checkpoint(1, 1))),
+                ..saved(2, D[1], Some(D[0]))
+            };
             let shown = Shown::Failed(Error::Pending);
-            let judgement = judge(&evidence(1, Some(walk), shown, saved(2, D[1], Some(D[0]))));
+            let judgement = judge(&evidence(1, Some(walk), shown, saved));
             assert_eq!(judgement.decision.verdict, verdict);
             let Some(Settlement::Done(result)) = judgement.decision.settle else {
                 panic!("{walk:?} did not settle");
             };
             assert_eq!(result, settled);
         }
+    }
+
+    // A signed drop on the path decides first, and its choice rests on the
+    // adopted chain alone: whatever the read shows, no live record is held
+    // as a rival, so every read and action leaves the same journal. A reply
+    // that conflicts with the drop is still judged, and refused. Negative
+    // control: the same re-upload over a clean path is held.
+    #[test]
+    fn a_reply_after_a_signed_drop_is_judged_and_never_held() {
+        let dropped = Walk {
+            origin: 1,
+            revision: 2,
+            digest: D[2],
+            edges: 1,
+            dropped: true,
+            ..Walk::from(1, D[0])
+        };
+        let evidence = |walk: Walk, shown| Evidence {
+            saved: Some(Saved {
+                base: Some((walk, checkpoint(1, 1))),
+                ..saved(2, D[1], Some(D[0]))
+            }),
+            ..evidence(1, Some(walk), shown, saved(2, D[1], Some(D[0])))
+        };
+        let reupload = live(3, D[3], Some(D[2]));
+        for (shown, verdict) in [
+            (record(drop(2, D[2], D[0])), Verdict::Dropped),
+            (record(reupload), Verdict::Dropped),
+            (Shown::Withheld, Verdict::Dropped),
+            (Shown::Failed(Error::Pending), Verdict::Dropped),
+            (record(live(2, D[3], Some(D[0]))), Verdict::Conflict),
+            (record(live(3, D[3], Some(D[0]))), Verdict::Conflict),
+        ] {
+            let judgement = judge(&evidence(dropped, shown));
+            assert_eq!(judgement.decision.verdict, Ok(verdict), "{shown:?}");
+            assert_eq!(judgement.rival, None, "{shown:?}");
+            assert!(
+                matches!(
+                    judgement.decision.settle,
+                    Some(Settlement::Done(Ok(Settle::Choice)))
+                ),
+                "{shown:?}"
+            );
+        }
+        let clean = Walk::from(2, D[2]);
+        let held = judge(&evidence(clean, record(reupload))).rival;
+        assert_eq!(held.map(|rival| rival.digest), Some(D[3]));
+    }
+
+    // Rule 4 never holds a record on the upload's own line: a direct
+    // successor of the upload competes no more than the upload does.
+    // Negative controls: an edit at the same revision over another record,
+    // or one that skips a revision, competes.
+    #[test]
+    fn rule_four_never_holds_the_upload_line() {
+        let rule = |live| {
+            let evidence = evidence(
+                1,
+                Some(Walk::from(1, D[0])),
+                record(live),
+                saved(2, D[1], Some(D[0])),
+            );
+            competing(&evidence, evidence.saved.as_ref().unwrap()).map(|rival| rival.digest)
+        };
+        assert_eq!(rule(live(3, D[3], Some(D[1]))), None);
+        assert_eq!(rule(live(3, D[3], Some(D[2]))), Some(D[3]));
+        assert_eq!(rule(live(4, D[3], Some(D[1]))), Some(D[3]));
     }
 }
