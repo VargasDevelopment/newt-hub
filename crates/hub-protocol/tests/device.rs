@@ -9,7 +9,7 @@ use newt_hub_protocol::{
     crypto::{NetworkEntropy, TryCryptoRng, TryRng},
     device::{
         activation::{
-            Activation, ApprovedTrust, ForgetRole, Journal, JournalLoad, KeyRead, Outcome,
+            ACTIVATION_BYTES, Activation, ApprovedTrust, ForgetRole, Journal, JournalLoad, KeyRead, Outcome,
             Radio, Refusal, Restored, Saved, SealingKey, Status, Unopened, boot_status,
             open_journal,
         },
@@ -210,6 +210,32 @@ fn pending(disk: &Shared) -> Activation<Card, Nvs> {
         device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT);
     assert_eq!(outcome, Outcome::Saved);
     device
+}
+
+#[test]
+fn borrowed_plaintext_scratch_is_wiped_after_sealing_and_opening() {
+    for (fault, expected) in [(Fault::None, Outcome::Saved), (Fault::Unsynced, Outcome::Unconfirmed)] {
+        let disk = Shared::default();
+        let mut scratch = [0xa5; ACTIVATION_BYTES];
+        {
+            let (mut device, _) = Activation::restore_in(Card(disk.clone(), fault), Nvs(disk.clone()), &mut scratch);
+            assert_eq!(
+                device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT),
+                expected,
+            );
+        }
+        let plain = ACTIVATION_BYTES - MAX_RECORD;
+        assert!(scratch[plain..].iter().all(|&byte| byte == 0), "sealing left data in the plaintext scratch");
+
+        if expected == Outcome::Saved {
+            scratch.fill(0xa5);
+            {
+                let (mut device, _) = Activation::restore_in(Card(disk.clone(), Fault::None), Nvs(disk), &mut scratch);
+                assert!(device.open().is_ok());
+            }
+            assert!(scratch[plain..].iter().all(|&byte| byte == 0), "opening left data in the plaintext scratch");
+        }
+    }
 }
 
 fn active(disk: &Shared) -> Activation<Card, Nvs> {
