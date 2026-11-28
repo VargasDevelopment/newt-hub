@@ -20,6 +20,7 @@ use crate::{
         durable::{DurableRoster, Observation, StoreError},
     },
 };
+use caught_up::CaughtUp;
 use evidence::{Evidence, Settlement, judge};
 pub use evidence::{Intent, Journal};
 
@@ -34,11 +35,6 @@ pub struct Session<'a, S, T> {
     pub content_key: &'a [u8; 32],
 }
 
-/// Proof that a catch-up just reached the pinned head and froze nothing:
-/// the only way to read a record, so no read follows a fork or a Hub
-/// behind this reader.
-struct CaughtUp(());
-
 impl<S: Signer, T: Transport> Session<'_, S, T> {
     pub fn journal(&self, book: &Id) -> Result<Journal> {
         let collection = self.head()?.collection;
@@ -51,7 +47,7 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
     /// Adopt every verified successor after the durable head, for a caller
     /// that reads nothing.
     pub fn catch_up(&mut self) -> Result<()> {
-        self.adopt().map(|CaughtUp(())| ())
+        self.adopt().map(|_| ())
     }
 
     /// Catch up, read `book`'s live record and judge it against the signed
@@ -138,38 +134,6 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
         }
     }
 
-    /// Fetch and adopt every verified successor after the durable head. A
-    /// Hub that no longer serves this head sends its full chain instead, in
-    /// which a valid alternate child proves a fork and freezes sync. A
-    /// reply that does not end at the durable head, such as a shorter or
-    /// repeated chain, is a Hub behind this reader. The tip is the reply's
-    /// own: its last successor, else its genesis, else the suffix start.
-    fn adopt(&mut self) -> Result<CaughtUp> {
-        let head = self.head()?;
-        let (reply, suffix) = match self.read_roster(Some(&head.head)) {
-            Err(Error::Refused) => (self.read_roster(None)?, false),
-            reply => (reply?, true),
-        };
-        let chain = client::chain(&reply)?;
-        let tip = match (chain.successors.last(), chain.genesis) {
-            (Some(last), _) => client::successor_head(last)?,
-            (None, Some(genesis)) => sha256(genesis),
-            (None, None) if suffix => head.head,
-            (None, None) => return Err(Error::Behind),
-        };
-        for successor in chain.successors {
-            match self.roster.observe(successor).map_err(store)? {
-                Observation::Adopted | Observation::Known => {}
-                Observation::Frozen => return Err(Error::Frozen),
-                Observation::Pending => return Err(Error::Pending),
-            }
-        }
-        if tip != self.head()?.head {
-            return Err(Error::Behind);
-        }
-        Ok(CaughtUp(()))
-    }
-
     /// One live read: catch up to the Hub's chain, then read the record.
     /// A failed catch-up reads nothing, and is evidence for `judge` to
     /// weigh like any failed read.
@@ -221,5 +185,49 @@ fn store(error: StoreError) -> Error {
     match error {
         StoreError::Frozen => Error::Frozen,
         _ => Error::Store,
+    }
+}
+
+/// A catch-up in its own module, so nothing else can make a `CaughtUp`.
+mod caught_up {
+    use super::{Error, Observation, Result, Session, Signer, Transport, client, sha256, store};
+
+    /// Proof that a catch-up just reached the pinned head and froze
+    /// nothing: the only way to read a record, so no read follows a fork
+    /// or a Hub behind this reader.
+    pub(super) struct CaughtUp(());
+
+    impl<S: Signer, T: Transport> Session<'_, S, T> {
+        /// Fetch and adopt every verified successor after the durable head. A
+        /// Hub that no longer serves this head sends its full chain instead, in
+        /// which a valid alternate child proves a fork and freezes sync. A
+        /// reply that does not end at the durable head, such as a shorter or
+        /// repeated chain, is a Hub behind this reader. The tip is the reply's
+        /// own: its last successor, else its genesis, else the suffix start.
+        pub(super) fn adopt(&mut self) -> Result<CaughtUp> {
+            let head = self.head()?;
+            let (reply, suffix) = match self.read_roster(Some(&head.head)) {
+                Err(Error::Refused) => (self.read_roster(None)?, false),
+                reply => (reply?, true),
+            };
+            let chain = client::chain(&reply)?;
+            let tip = match (chain.successors.last(), chain.genesis) {
+                (Some(last), _) => client::successor_head(last)?,
+                (None, Some(genesis)) => sha256(genesis),
+                (None, None) if suffix => head.head,
+                (None, None) => return Err(Error::Behind),
+            };
+            for successor in chain.successors {
+                match self.roster.observe(successor).map_err(store)? {
+                    Observation::Adopted | Observation::Known => {}
+                    Observation::Frozen => return Err(Error::Frozen),
+                    Observation::Pending => return Err(Error::Pending),
+                }
+            }
+            if tip != self.head()?.head {
+                return Err(Error::Behind);
+            }
+            Ok(CaughtUp(()))
+        }
     }
 }
