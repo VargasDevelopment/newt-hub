@@ -220,6 +220,81 @@ pub fn boot_status(journal: &mut impl Journal) -> Status {
     }
 }
 
+/// Why `open_journal` returned no credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unopened {
+    Restored(Restored),
+    Refused(Refusal),
+}
+
+impl From<Refusal> for Unopened {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+/// Open the credentials straight from the journal for an explicit Sync.
+/// The record decrypts in place in one buffer, zeroed on return: unlike
+/// `Activation::restore` and `open`, no second copy is held, so the boot
+/// that connects can afford it.
+pub fn open_journal(
+    journal: &mut impl Journal,
+    key: &mut impl SealingKey,
+) -> Result<DeviceCredentials, Unopened> {
+    let mut bytes = Zeroizing::new([0; MAX_JOURNAL]);
+    let len = match journal.load(&mut bytes[..]) {
+        JournalLoad::Loaded(len) => len,
+        JournalLoad::Empty => return Err(Unopened::Restored(Restored::Missing)),
+        JournalLoad::Corrupt => return Err(Unopened::Restored(Restored::Corrupt)),
+        JournalLoad::Failed => return Err(Unopened::Restored(Restored::Unreadable)),
+    };
+    let (status, sealed) = bytes
+        .get(..len)
+        .and_then(decode_status)
+        .ok_or(Unopened::Restored(Restored::Corrupt))?;
+    // The sealed record is the journal's tail.
+    let at = len - sealed.len();
+    let (collection, plain) = unseal(status, &mut bytes[at..len], key)?;
+    decode(status, collection, plain)
+}
+
+/// Decrypt `sealed` in place and return its collection and plaintext. Out of
+/// line, and apart from `decode`: the cipher is the deepest call here, so no
+/// frame above it may hold decoded credentials.
+#[inline(never)]
+fn unseal<'a>(
+    status: Status,
+    sealed: &'a mut [u8],
+    key: &mut impl SealingKey,
+) -> Result<(Hash, &'a [u8]), Refusal> {
+    if status == Status::Off {
+        return Err(Refusal::Status);
+    }
+    let collection = seal::collection(sealed).map_err(|_| Refusal::Sealed)?;
+    let mut nvs_key = Zeroizing::new([0; 32]);
+    if key.read(&mut nvs_key) != KeyRead::Present {
+        return Err(Refusal::Key);
+    }
+    let plain = seal::open(&nvs_key, &collection, Purpose::Credentials, sealed)
+        .map_err(|_| Refusal::Sealed)?;
+    Ok((collection, plain))
+}
+
+/// Decode unsealed credentials. Pending credentials carry no keys. Generic
+/// over the error so no caller copies the credentials to remap it.
+#[inline(never)]
+fn decode<E: From<Refusal>>(
+    status: Status,
+    collection: Hash,
+    plain: &[u8],
+) -> Result<DeviceCredentials, E> {
+    let active = matches!(status, Status::Active { .. });
+    match DeviceCredentials::decode(plain, active) {
+        Ok(credentials) if credentials.checkpoint.collection == collection => Ok(credentials),
+        _ => Err(Refusal::Sealed.into()),
+    }
+}
+
 pub struct Activation<J, K> {
     journal: J,
     key: K,
@@ -261,25 +336,10 @@ impl<J: Journal, K: SealingKey> Activation<J, K> {
 
     /// Open the sealed credentials. Pending credentials carry no keys.
     pub fn open(&mut self) -> Result<DeviceCredentials, Refusal> {
-        let active = match self.status {
-            Status::Off => return Err(Refusal::Status),
-            Status::Pending { .. } => false,
-            Status::Active { .. } => true,
-        };
-        let sealed = &self.sealed[..self.sealed_len];
-        let collection = seal::collection(sealed).map_err(|_| Refusal::Sealed)?;
-        let mut key = Zeroizing::new([0; 32]);
-        if self.key.read(&mut key) != KeyRead::Present {
-            return Err(Refusal::Key);
-        }
-        let mut plain = Zeroizing::new([0; MAX_PAYLOAD]);
-        let plain = seal::open(&key, &collection, Purpose::Credentials, sealed, &mut plain[..])
-            .map_err(|_| Refusal::Sealed)?;
-        let credentials = DeviceCredentials::decode(plain, active).map_err(|_| Refusal::Sealed)?;
-        if credentials.checkpoint.collection != collection {
-            return Err(Refusal::Sealed);
-        }
-        Ok(credentials)
+        let mut record = Zeroizing::new(self.sealed);
+        let (collection, plain) =
+            unseal(self.status, &mut record[..self.sealed_len], &mut self.key)?;
+        decode(self.status, collection, plain)
     }
 
     /// Save a pending enrollment before the authority can commit it. Write

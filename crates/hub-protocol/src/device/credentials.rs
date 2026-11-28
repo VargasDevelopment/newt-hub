@@ -158,7 +158,9 @@ impl DeviceCredentials {
     }
 
     /// Decode a validated payload. `active` selects whether the collection
-    /// keys are present; a pending payload must carry zero keys.
+    /// keys are present; a pending payload must carry zero keys. Out of
+    /// line for the same reason as `seal::open`.
+    #[inline(never)]
     pub fn decode(bytes: &[u8], active: bool) -> Result<Self, Error> {
         let view = codec().decode(Form::DeviceCredentials, bytes)?;
         let fixed = |index| -> Result<[u8; 32], Error> {

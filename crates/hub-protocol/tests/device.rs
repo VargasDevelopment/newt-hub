@@ -10,7 +10,8 @@ use newt_hub_protocol::{
     device::{
         activation::{
             Activation, ApprovedTrust, ForgetRole, Journal, JournalLoad, KeyRead, Outcome,
-            Radio, Refusal, Restored, Saved, SealingKey, Status, boot_status,
+            Radio, Refusal, Restored, Saved, SealingKey, Status, Unopened, boot_status,
+            open_journal,
         },
         credentials::{CollectionKeys, DeviceCredentials, DeviceSecrets, MAX_PAYLOAD, Trust},
         seal::{self, MAX_RECORD, Purpose},
@@ -221,19 +222,18 @@ fn a_sealed_record_opens_only_under_its_key_purpose_and_collection() {
             .unwrap()
             .to_vec();
     assert_eq!(seal::collection(&record).unwrap(), COLLECTION);
-    let mut opened = [0; 64];
-    let plain = seal::open(&key, &COLLECTION, Purpose::Credentials, &record, &mut opened).unwrap();
+    let mut opened = record.clone();
+    let plain = seal::open(&key, &COLLECTION, Purpose::Credentials, &mut opened).unwrap();
     assert_eq!(plain, b"credential bytes");
 
-    let mut opened = [0; 64];
-    assert!(seal::open(&[8; 32], &COLLECTION, Purpose::Credentials, &record, &mut opened).is_err());
-    assert!(seal::open(&key, &[0; 32], Purpose::Credentials, &record, &mut opened).is_err());
-    assert!(seal::open(&key, &COLLECTION, Purpose::CutoverKey, &record, &mut opened).is_err());
+    assert!(seal::open(&[8; 32], &COLLECTION, Purpose::Credentials, &mut record.clone()).is_err());
+    assert!(seal::open(&key, &[0; 32], Purpose::Credentials, &mut record.clone()).is_err());
+    assert!(seal::open(&key, &COLLECTION, Purpose::CutoverKey, &mut record.clone()).is_err());
     // Every ciphertext and tag byte is authenticated.
     for at in record.len() - 34..record.len() {
         let mut changed = record.clone();
         changed[at] ^= 1;
-        assert!(seal::open(&key, &COLLECTION, Purpose::Credentials, &changed, &mut opened).is_err());
+        assert!(seal::open(&key, &COLLECTION, Purpose::Credentials, &mut changed).is_err());
     }
 }
 
@@ -309,6 +309,32 @@ fn missing_corrupt_or_unreadable_journals_are_off() {
     let (device, restored) = boot(&disk, Fault::None);
     assert_eq!((device.status(), restored), (Status::Off, Restored::Unreadable));
     assert_eq!(disk.borrow().key_reads, 0, "restore loads no key");
+}
+
+#[test]
+fn the_boot_open_matches_a_restored_open() {
+    let disk = Shared::default();
+    let open = |disk: &Shared| open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone()));
+    assert_eq!(open(&disk).err(), Some(Unopened::Restored(Restored::Missing)));
+    disk.borrow_mut().journal = Some(vec![1, 2]);
+    assert_eq!(open(&disk).err(), Some(Unopened::Restored(Restored::Corrupt)));
+
+    pending(&disk);
+    assert!(open(&disk).unwrap().keys.is_none());
+    let mut device = active(&disk);
+    let (booted, restored) = (open(&disk).unwrap(), device.open().unwrap());
+    assert_eq!((booted.grant, booted.device, booted.trust), (restored.grant, restored.device, restored.trust));
+    assert_eq!(booted.origin.as_str(), restored.origin.as_str());
+    assert_eq!(*booted.keys.unwrap().content, *restored.keys.unwrap().content);
+
+    let sealed = disk.borrow().journal.clone().unwrap();
+    disk.borrow_mut().journal.as_mut().unwrap()[sealed.len() - 20] ^= 1;
+    assert_eq!(open(&disk).err(), Some(Unopened::Refused(Refusal::Sealed)));
+    disk.borrow_mut().journal = Some(sealed);
+    disk.borrow_mut().key = None;
+    assert_eq!(open(&disk).err(), Some(Unopened::Refused(Refusal::Key)));
+    disk.borrow_mut().unreadable = true;
+    assert_eq!(open(&disk).err(), Some(Unopened::Restored(Restored::Unreadable)));
 }
 
 #[test]

@@ -75,25 +75,35 @@ pub fn collection(record: &[u8]) -> Result<Hash, Error> {
     Ok(*Decoder::new(header.field(2)?.encoded()).fixed::<32>()?)
 }
 
-/// Open a record for `purpose` into `output`, returning the plaintext.
-/// A wrong key, purpose, collection or any changed byte fails.
+/// Open a record for `purpose` in place, returning the plaintext within
+/// `record`; no second copy of the record is held. A wrong key, purpose,
+/// collection or any changed byte fails; a failed authentication zeroes the
+/// ciphertext. Out of line, so the cipher's and the decoder's buffers never
+/// share the caller's frame.
+#[inline(never)]
 pub fn open<'a>(
     nvs_key: &[u8; 32],
     collection: &Hash,
     purpose: Purpose,
-    record: &[u8],
-    output: &'a mut [u8],
+    record: &'a mut [u8],
 ) -> Result<&'a mut [u8], Error> {
-    let view = codec().decode(Form::LocalSealedRecord, record)?;
     let expected = header(collection, purpose);
-    if view.field(0)?.encoded() != expected {
-        return Err(Error::Mismatch);
-    }
-    let nonce = Decoder::new(view.field(1)?.encoded()).fixed::<12>()?;
-    let ciphertext = view.named(Name::Sealed)?.bytes()?;
-    let tag = Decoder::new(view.field(3)?.encoded()).fixed::<16>()?;
-    let plaintext = output.get_mut(..ciphertext.len()).ok_or(Error::Bounds)?;
-    plaintext.copy_from_slice(ciphertext);
-    open_record(&*subkey(nvs_key, purpose)?, nonce, &expected, tag, plaintext)?;
+    let (nonce, tag, at, len) = {
+        let view = codec().decode(Form::LocalSealedRecord, record)?;
+        if view.field(0)?.encoded() != expected {
+            return Err(Error::Mismatch);
+        }
+        let nonce = *Decoder::new(view.field(1)?.encoded()).fixed::<12>()?;
+        let ciphertext = view.named(Name::Sealed)?.bytes()?;
+        let tag = view.field(3)?.encoded();
+        // Canonical order: the ciphertext's bytes end where the tag starts.
+        let (len, at) = (ciphertext.len(), record.len() - tag.len() - ciphertext.len());
+        if record.get(at..at + len) != Some(ciphertext) {
+            return Err(Error::Mismatch);
+        }
+        (nonce, *Decoder::new(tag).fixed::<16>()?, at, len)
+    };
+    let plaintext = &mut record[at..at + len];
+    open_record(&*subkey(nvs_key, purpose)?, &nonce, &expected, &tag, plaintext)?;
     Ok(plaintext)
 }
