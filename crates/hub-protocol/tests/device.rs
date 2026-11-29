@@ -588,9 +588,12 @@ fn a_cut_at_the_pending_save_restores_off_or_the_exact_pending_attempt() {
     let key = disk.borrow().key;
     assert!(key.is_some());
     assert_eq!(boot(&disk, Fault::None).0.status(), Status::Off);
-    // A retry reuses the landed key rather than writing another.
-    pending(&disk);
-    assert_eq!((disk.borrow().key, disk.borrow().key_writes), (key, 1));
+    // A fresh Setup replaces the landed key from the interrupted attempt.
+    let mut retry = armed(&disk, Fault::None);
+    let mut fresh = NetworkEntropy::from_ready_source(Counter(0x80));
+    assert_eq!(retry.begin_pending(&mut radio_off(), &mut fresh, &credentials(Trust::Ca), ATTEMPT), Outcome::Saved);
+    assert_ne!(disk.borrow().key, key, "Setup reused the old key");
+    assert_eq!(disk.borrow().key_writes, 2);
 
     // Cut after the journal write landed.
     let disk = Shared::default();
@@ -764,6 +767,27 @@ fn off_and_clean_boots_never_connect() {
     assert!(boot_status(&mut Card(disk.clone(), Fault::None)).may_connect());
     assert_eq!(device.set_enabled(&mut radio_off(), false), Outcome::Saved);
     assert!(!boot_status(&mut Card(disk.clone(), Fault::None)).may_connect());
+    let key = disk.borrow().key;
+    let disabled = disk.borrow().journal.clone();
+    let mut restored = armed(&disk, Fault::None);
+    assert_eq!(restored.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT),
+        Outcome::Refused(Refusal::Status));
+    assert_eq!(restored.set_enabled(&mut radio_off(), true), Outcome::Saved);
+    assert_eq!(disk.borrow().key, key, "re-enabling must keep the key");
+    let journal = disk.borrow().journal.clone();
+    let sealed = |bytes: &[u8]| newt_hub_protocol::device::activation::decode_status(bytes).unwrap().1.to_vec();
+    assert_eq!(sealed(disabled.as_deref().unwrap()), sealed(journal.as_deref().unwrap()));
+}
+
+#[test]
+fn setup_that_replaced_the_key_cannot_report_no_change() {
+    let disk = Shared::default();
+    disk.borrow_mut().key = Some([0xaa; 32]);
+    let mut device = armed(&disk, Fault::Refuse);
+    assert_eq!(device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT),
+        Outcome::Unconfirmed, "Setup reported NotSaved after replacing the key");
+    assert_ne!(disk.borrow().key, Some([0xaa; 32]), "Setup reused the old key");
+    assert!(disk.borrow().journal.is_none());
 }
 
 #[test]

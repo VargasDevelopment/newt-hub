@@ -405,8 +405,8 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         open_saved(status, &work.sealed[..self.sealed_len], &mut self.key, work.plain)
     }
 
-    /// Save a pending enrollment before the authority can commit it. Write
-    /// a fresh sealing key first if none exists.
+    /// Save a pending enrollment before the authority can commit it. Verify
+    /// a fresh sealing key first so no earlier enrollment opens under it.
     pub fn begin_pending(
         &mut self,
         radio: &mut impl Radio,
@@ -588,8 +588,13 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
                 return outcome;
             }
         };
-        let outcome = write_status(&mut self.journal, work.journal, at, len,
+        let mut outcome = write_status(&mut self.journal, work.journal, at, len,
             status == (Status::Active { enabled: false }));
+        // Sealing a new Pending record already changed the key. A card
+        // refusal after that point cannot mean the whole Setup left no change.
+        if matches!(status, Status::Pending { .. }) && outcome == Outcome::NotSaved {
+            outcome = Outcome::Unconfirmed;
+        }
         if outcome == Outcome::Saved {
             work.sealed[..len].copy_from_slice(&work.journal[at..at + len]);
             work.sealed[len..].fill(0);
@@ -654,24 +659,14 @@ fn seal_pending(
     output: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<usize, Outcome> {
-    let mut key = Zeroizing::new([0; 32]);
-    match sealing_key.read(&mut key) {
-        KeyRead::Present => {}
-        KeyRead::Failed => return Err(Outcome::Refused(Refusal::Key)),
-        KeyRead::Missing => {
-            let Ok(fresh) = entropy.key() else {
-                return Err(Outcome::Refused(Refusal::Key));
-            };
-            match sealing_key.create(&fresh) {
-                Saved::Saved => *key = *fresh,
-                Saved::NotSaved => return Err(Outcome::NotSaved),
-                Saved::Unconfirmed => {
-                    return Err(Outcome::Unconfirmed);
-                }
-            }
-        }
+    let Ok(key) = entropy.key() else {
+        return Err(Outcome::Refused(Refusal::Key));
+    };
+    match sealing_key.create(&key) {
+        Saved::Saved => seal_credentials(entropy, &key, credentials, output, scratch),
+        Saved::NotSaved => Err(Outcome::NotSaved),
+        Saved::Unconfirmed => Err(Outcome::Unconfirmed),
     }
-    seal_credentials(entropy, &key, credentials, output, scratch)
 }
 
 // Wipe and release the plaintext scratch before starting the card transaction.
