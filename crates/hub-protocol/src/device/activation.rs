@@ -58,14 +58,27 @@ pub enum KeyRead {
     Failed,
 }
 
+/// Permission to replace or erase the device's sealing key.
+pub struct KeyChange(());
+
+impl KeyChange {
+    /// Call only after the reader acknowledges the warning and transfer offer.
+    pub fn after_warning() -> Self { Self(()) }
+
+    pub fn for_empty_key(key: &mut impl SealingKey) -> Result<Self, Refusal> {
+        if key.read(&mut Zeroizing::new([0; 32])) == KeyRead::Missing { Ok(Self(())) }
+        else { Err(Refusal::WarnSoleAuthority) }
+    }
+}
+
 /// The dedicated 32-byte NVS sealing key.
 pub trait SealingKey {
     fn read(&mut self, key: &mut [u8; 32]) -> KeyRead;
     /// Write and verify a fresh key. Refuse when NVS lacks room; never
     /// reclaim another owner's entries to make it.
-    fn create(&mut self, key: &[u8; 32]) -> Saved;
+    fn create(&mut self, permit: KeyChange, key: &[u8; 32]) -> Saved;
     /// Saved only when the key is verified durably absent.
-    fn erase(&mut self) -> Saved;
+    fn erase(&mut self, permit: KeyChange) -> Saved;
 }
 
 pub trait Radio {
@@ -411,14 +424,14 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         open_saved(status, &work.sealed[..self.sealed_len], &mut self.key, work.plain)
     }
 
-    /// Save a pending enrollment before the authority can commit it. Verify
-    /// a fresh sealing key first so no earlier enrollment opens under it.
+    /// Seal a pending enrollment, verify the new key, then save the journal.
     pub fn begin_pending(
         &mut self,
         radio: &mut impl Radio,
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
         credentials: &DeviceCredentials,
         attempt: Hash,
+        role: ForgetRole,
     ) -> Outcome {
         let Ok(current) = self.known() else {
             return Outcome::Refused(Refusal::Uncertain);
@@ -435,9 +448,13 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         if let Some(refusal) = self.gate(radio) {
             return Outcome::Refused(refusal);
         }
+        let permit = match self.key_change(role) {
+            Ok(permit) => permit,
+            Err(refusal) => return Outcome::Refused(refusal),
+        };
         let status = Status::Pending { attempt, candidate: None };
         self.seal_and_commit(status, |key, _, output, plain| {
-            seal_pending(key, entropy, credentials, output, plain)
+            seal_pending(key, permit, entropy, credentials, output, plain)
         })
     }
 
@@ -535,18 +552,12 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
     /// key with verification. Both steps run even if one fails, and each
     /// reports separately. Forget revokes nothing on the Hub.
     pub fn forget(&mut self, radio: &mut impl Radio, role: ForgetRole) -> Result<ForgetReport, Refusal> {
-        let authorized = match role {
-            ForgetRole::Member => self.known().is_ok(),
-            ForgetRole::SoleAuthority { warned_and_offered_transfer } => warned_and_offered_transfer,
-        };
-        if !authorized {
-            return Err(Refusal::WarnSoleAuthority);
-        }
         if !radio.fenced() {
             return Err(Refusal::RadioOn);
         }
+        let permit = self.key_change(role)?;
         let journal = self.journal.commit_off(&[VERSION, OFF]);
-        let key = self.key.erase();
+        let key = self.key.erase(permit);
         let report = ForgetReport { journal, key };
         if report.verified() {
             self.clear_saved();
@@ -558,6 +569,16 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
             self.evidence = Evidence::Unknown;
         }
         Ok(report)
+    }
+
+    fn key_change(&mut self, role: ForgetRole) -> Result<KeyChange, Refusal> {
+        match (role, self.evidence) {
+            (ForgetRole::SoleAuthority { warned_and_offered_transfer: true }, _) => return Ok(KeyChange::after_warning()),
+            (ForgetRole::Member, Evidence::Known(Status::Pending { .. } | Status::Active { .. })) => return Ok(KeyChange(())),
+            (ForgetRole::Member, Evidence::Known(Status::Off)) => return KeyChange::for_empty_key(&mut self.key),
+            _ => {}
+        }
+        Err(Refusal::WarnSoleAuthority)
     }
 
     fn gate(&mut self, radio: &mut impl Radio) -> Option<Refusal> {
@@ -670,6 +691,7 @@ fn reseal(
 #[inline(never)]
 fn seal_pending(
     sealing_key: &mut impl SealingKey,
+    permit: KeyChange,
     entropy: &mut NetworkEntropy<impl TryCryptoRng>,
     credentials: &DeviceCredentials,
     output: &mut [u8],
@@ -678,8 +700,9 @@ fn seal_pending(
     let Ok(key) = entropy.key() else {
         return Err(Outcome::Refused(Refusal::Key));
     };
-    match sealing_key.create(&key) {
-        Saved::Saved => seal_credentials(entropy, &key, credentials, output, scratch),
+    let len = seal_credentials(entropy, &key, credentials, output, scratch)?;
+    match sealing_key.create(permit, &key) {
+        Saved::Saved => Ok(len),
         Saved::NotSaved => Err(Outcome::NotSaved),
         Saved::Unconfirmed => Err(Outcome::Unconfirmed),
     }
