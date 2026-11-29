@@ -107,10 +107,22 @@ impl DeviceCredentials {
         Ok(credentials)
     }
 
-    /// Write the canonical payload. Pending credentials write zero keys.
+    /// Write the canonical payload, or leave `output` wiped. Pending
+    /// credentials write zero keys, so zero keys can't be active.
     pub fn encode<'a>(&self, output: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
+        match self.write(output) {
+            Ok(len) => Ok(&mut output[..len]),
+            Err(error) => {
+                output.zeroize();
+                Err(error)
+            }
+        }
+    }
+
+    fn write(&self, output: &mut [u8]) -> Result<usize, Error> {
         let zero = [0; 32];
         let (id, content) = match &self.keys {
+            Some(keys) if *keys.id == zero && *keys.content == zero => return Err(Error::Mismatch),
             Some(keys) => (&*keys.id, &*keys.content),
             None => (&zero, &zero),
         };
@@ -148,12 +160,8 @@ impl DeviceCredentials {
         out.uint(at.version)?;
         out.uint(at.epoch)?;
         let len = out.finish().len();
-        let written = &mut output[..len];
-        if let Err(error) = codec().validate(Form::DeviceCredentials, written) {
-            written.zeroize();
-            return Err(error.into());
-        }
-        Ok(written)
+        codec().validate(Form::DeviceCredentials, &output[..len])?;
+        Ok(len)
     }
 
     /// Decode a validated payload. `active` selects whether the collection

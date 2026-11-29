@@ -93,6 +93,7 @@ struct Disk {
     key_unconfirmed: Option<bool>,
     key_reads: usize,
     key_fail_at: Option<usize>,
+    key_unreadable: bool,
     key_writes: usize,
 }
 
@@ -147,7 +148,7 @@ impl SealingKey for Nvs {
     fn read(&mut self, key: &mut [u8; 32]) -> KeyRead {
         let mut disk = self.0.borrow_mut();
         disk.key_reads += 1;
-        if disk.key_fail_at == Some(disk.key_reads) {
+        if disk.key_unreadable || disk.key_fail_at == Some(disk.key_reads) {
             return KeyRead::Failed;
         }
         match disk.key {
@@ -852,9 +853,11 @@ fn a_failed_key_read_does_not_authorize_a_key_change() {
 
 enum UnverifiedRecord {
     StaleActive,
+    StaleDisabled,
     StalePending,
     BadCiphertext,
     FailedKeyRead,
+    UnreadableKey,
 }
 
 fn unverified_record_cannot_erase_the_key(record: UnverifiedRecord) {
@@ -862,7 +865,9 @@ fn unverified_record_cannot_erase_the_key(record: UnverifiedRecord) {
     let mut first = pending(&disk);
     let stale_pending = disk.borrow().journal.clone().unwrap();
     assert_eq!(first.activate(&mut radio_off(), &mut entropy(), ATTEMPT, CORE, checkpoint(2), keys()), Outcome::Saved);
-    let stale_active = disk.borrow_mut().journal.take().unwrap();
+    let stale_active = disk.borrow().journal.clone().unwrap();
+    assert_eq!(first.set_enabled(&mut radio_off(), false), Outcome::Saved);
+    let stale_disabled = disk.borrow_mut().journal.take().unwrap();
     let mut second = armed(&disk, Fault::None);
     let mut fresh = NetworkEntropy::from_ready_source(Counter(0x80));
     assert_eq!(second.begin_pending(&mut radio_off(), &mut fresh, &credentials(Trust::Ca), ATTEMPT, WARNED), Outcome::Saved);
@@ -871,13 +876,14 @@ fn unverified_record_cannot_erase_the_key(record: UnverifiedRecord) {
     let key = disk.borrow().key;
     let suspect = match record {
         UnverifiedRecord::StaleActive => stale_active,
+        UnverifiedRecord::StaleDisabled => stale_disabled,
         UnverifiedRecord::StalePending => stale_pending,
         UnverifiedRecord::BadCiphertext => {
             let mut bytes = live.clone();
             *bytes.last_mut().unwrap() ^= 1;
             bytes
         }
-        UnverifiedRecord::FailedKeyRead => live.clone(),
+        UnverifiedRecord::FailedKeyRead | UnverifiedRecord::UnreadableKey => live.clone(),
     };
     disk.borrow_mut().journal = Some(suspect.clone());
     let (mut presented, restored) = boot(&disk, Fault::None);
@@ -885,6 +891,8 @@ fn unverified_record_cannot_erase_the_key(record: UnverifiedRecord) {
     if matches!(record, UnverifiedRecord::FailedKeyRead) {
         let next = disk.borrow().key_reads + 1;
         disk.borrow_mut().key_fail_at = Some(next);
+    } else if matches!(record, UnverifiedRecord::UnreadableKey) {
+        disk.borrow_mut().key_unreadable = true;
     } else {
         assert_eq!(presented.open().err(), Some(Refusal::Sealed));
     }
@@ -892,7 +900,59 @@ fn unverified_record_cannot_erase_the_key(record: UnverifiedRecord) {
         "an unverified record authorized forgetting the key");
     assert_eq!((disk.borrow().journal.clone(), disk.borrow().key), (Some(suspect), key));
     disk.borrow_mut().journal = Some(live);
+    disk.borrow_mut().key_unreadable = false;
     assert!(armed(&disk, Fault::None).open().is_ok());
+}
+
+#[test]
+fn a_stale_disabled_card_cannot_authorize_forget() { unverified_record_cannot_erase_the_key(UnverifiedRecord::StaleDisabled); }
+
+#[test]
+fn an_unreadable_key_cannot_authorize_forget() { unverified_record_cannot_erase_the_key(UnverifiedRecord::UnreadableKey); }
+
+/// Nothing is left to lose, so a member may clear a record without its key.
+#[test]
+fn a_missing_key_lets_a_member_forget_any_known_record() {
+    for status in ["off", "pending", "active", "disabled"] {
+        let disk = Shared::default();
+        drop(match status {
+            "off" => armed(&disk, Fault::None),
+            "pending" => pending(&disk),
+            "active" => active(&disk),
+            _ => {
+                let mut device = active(&disk);
+                assert_eq!(device.set_enabled(&mut radio_off(), false), Outcome::Saved);
+                device
+            }
+        });
+        disk.borrow_mut().key = None;
+        let mut device = armed(&disk, Fault::None);
+        let report = device.forget(&mut radio_off(), ForgetRole::Member);
+        assert!(report.is_ok_and(|report| report.verified()), "{status}");
+        assert_eq!(armed(&disk, Fault::None).status(), Status::Off, "{status}");
+    }
+}
+
+#[test]
+fn a_refused_encode_leaves_no_secrets_behind() {
+    let mut full = [0; MAX_PAYLOAD];
+    let len = credentials(Trust::Ca).encode(&mut full).unwrap().len();
+    for room in 0..len {
+        let mut buffer = [0xee; MAX_PAYLOAD];
+        assert!(credentials(Trust::Ca).encode(&mut buffer[..room]).is_err(), "{room}");
+        assert!(buffer[..room].iter().all(|byte| *byte == 0), "{room}");
+    }
+}
+
+#[test]
+fn zero_collection_keys_never_activate() {
+    let disk = Shared::default();
+    let mut device = pending(&disk);
+    let before = disk.borrow().journal.clone();
+    let zero = CollectionKeys { id: Zeroizing::new([0; 32]), content: Zeroizing::new([0; 32]) };
+    assert_eq!(device.activate(&mut radio_off(), &mut entropy(), ATTEMPT, CORE, checkpoint(2), zero), Outcome::Refused(Refusal::Sealed));
+    assert_eq!(disk.borrow().journal, before);
+    assert!(device.open().is_ok_and(|credentials| credentials.keys.is_none()));
 }
 
 #[test]

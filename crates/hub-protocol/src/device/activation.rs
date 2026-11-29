@@ -58,13 +58,13 @@ pub enum KeyRead {
     Failed,
 }
 
-/// Permission to replace or erase the device's sealing key.
+/// Permission to replace or erase the device's sealing key. Activation
+/// grants it on its own evidence; other code can only show an empty key.
 pub struct KeyChange(());
 
 impl KeyChange {
-    /// Only the screen that showed the warning and transfer offer may grant this.
-    pub fn after_warning() -> Self { Self(()) }
-
+    /// Pass the key about to change, with the radio fenced: the permit isn't
+    /// tied to the key it read.
     pub fn for_empty_key(key: &mut impl SealingKey) -> Result<Self, Refusal> {
         if key.read(&mut Zeroizing::new([0; 32])) == KeyRead::Missing { Ok(Self(())) }
         else { Err(Refusal::WarnSoleAuthority) }
