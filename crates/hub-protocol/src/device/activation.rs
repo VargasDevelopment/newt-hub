@@ -652,13 +652,19 @@ fn reseal(
     scratch: &mut [u8],
     edit: impl FnOnce(&mut DeviceCredentials) -> Result<(), Refusal>,
 ) -> Result<usize, Outcome> {
-    let mut credentials = open_saved::<Outcome>(status, sealed, sealing_key, scratch)?;
-    edit(&mut credentials)?;
+    // Borrow the decoded value in its return slot. Moving it out of the
+    // Result can leave a second, unwiped credentials copy on the stack.
+    let mut opened = open_saved::<Outcome>(status, sealed, sealing_key, scratch);
+    let credentials = match &mut opened {
+        Ok(credentials) => credentials,
+        Err(outcome) => return Err(*outcome),
+    };
+    edit(credentials)?;
     let mut key = Zeroizing::new([0; 32]);
     if sealing_key.read(&mut key) != KeyRead::Present {
         return Err(Outcome::Refused(Refusal::Key));
     }
-    seal_credentials(entropy, &key, &credentials, output, scratch)
+    seal_credentials(entropy, &key, credentials, output, scratch)
 }
 
 #[inline(never)]
