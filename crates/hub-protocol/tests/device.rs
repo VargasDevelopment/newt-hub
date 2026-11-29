@@ -850,6 +850,82 @@ fn a_failed_key_read_does_not_authorize_a_key_change() {
     }
 }
 
+enum UnverifiedRecord {
+    StaleActive,
+    StalePending,
+    BadCiphertext,
+    FailedKeyRead,
+}
+
+fn unverified_record_cannot_erase_the_key(record: UnverifiedRecord) {
+    let disk = Shared::default();
+    let mut first = pending(&disk);
+    let stale_pending = disk.borrow().journal.clone().unwrap();
+    assert_eq!(first.activate(&mut radio_off(), &mut entropy(), ATTEMPT, CORE, checkpoint(2), keys()), Outcome::Saved);
+    let stale_active = disk.borrow_mut().journal.take().unwrap();
+    let mut second = armed(&disk, Fault::None);
+    let mut fresh = NetworkEntropy::from_ready_source(Counter(0x80));
+    assert_eq!(second.begin_pending(&mut radio_off(), &mut fresh, &credentials(Trust::Ca), ATTEMPT, WARNED), Outcome::Saved);
+    assert_eq!(second.activate(&mut radio_off(), &mut fresh, ATTEMPT, CORE, checkpoint(2), keys()), Outcome::Saved);
+    let live = disk.borrow().journal.clone().unwrap();
+    let key = disk.borrow().key;
+    let suspect = match record {
+        UnverifiedRecord::StaleActive => stale_active,
+        UnverifiedRecord::StalePending => stale_pending,
+        UnverifiedRecord::BadCiphertext => {
+            let mut bytes = live.clone();
+            *bytes.last_mut().unwrap() ^= 1;
+            bytes
+        }
+        UnverifiedRecord::FailedKeyRead => live.clone(),
+    };
+    disk.borrow_mut().journal = Some(suspect.clone());
+    let (mut presented, restored) = boot(&disk, Fault::None);
+    assert_eq!(restored, Restored::Loaded);
+    if matches!(record, UnverifiedRecord::FailedKeyRead) {
+        let next = disk.borrow().key_reads + 1;
+        disk.borrow_mut().key_fail_at = Some(next);
+    } else {
+        assert_eq!(presented.open().err(), Some(Refusal::Sealed));
+    }
+    assert_eq!(presented.forget(&mut radio_off(), ForgetRole::Member), Err(Refusal::WarnSoleAuthority),
+        "an unverified record authorized forgetting the key");
+    assert_eq!((disk.borrow().journal.clone(), disk.borrow().key), (Some(suspect), key));
+    disk.borrow_mut().journal = Some(live);
+    assert!(armed(&disk, Fault::None).open().is_ok());
+}
+
+#[test]
+fn a_stale_active_card_cannot_authorize_forget() { unverified_record_cannot_erase_the_key(UnverifiedRecord::StaleActive); }
+
+#[test]
+fn a_stale_pending_card_cannot_authorize_forget() { unverified_record_cannot_erase_the_key(UnverifiedRecord::StalePending); }
+
+#[test]
+fn damaged_ciphertext_cannot_authorize_forget() { unverified_record_cannot_erase_the_key(UnverifiedRecord::BadCiphertext); }
+
+#[test]
+fn a_failed_open_key_read_cannot_authorize_forget() { unverified_record_cannot_erase_the_key(UnverifiedRecord::FailedKeyRead); }
+
+#[test]
+fn key_authority_reads_follow_the_radio_fence() {
+    struct Fence(Shared, usize);
+    impl Radio for Fence {
+        fn fenced(&mut self) -> bool {
+            assert_eq!(self.0.borrow().key_reads, self.1, "the key was read before the radio fence");
+            true
+        }
+    }
+    let disk = Shared::default();
+    let mut device = armed(&disk, Fault::None);
+    let mut fence = Fence(disk.clone(), 0);
+    assert_eq!(device.begin_pending(&mut fence, &mut entropy(), &credentials(Trust::Ca), ATTEMPT, ForgetRole::Member), Outcome::Saved);
+    assert_eq!(disk.borrow().key_reads, 1);
+    fence.1 = 1;
+    assert!(device.forget(&mut fence, ForgetRole::Member).unwrap().verified());
+    assert_eq!(disk.borrow().key_reads, 2);
+}
+
 #[test]
 fn a_sealing_refusal_preserves_the_key_and_the_journal() {
     struct KeyOnly;

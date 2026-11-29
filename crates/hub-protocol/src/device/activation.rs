@@ -62,7 +62,7 @@ pub enum KeyRead {
 pub struct KeyChange(());
 
 impl KeyChange {
-    /// Call only after the reader acknowledges the warning and transfer offer.
+    /// Only the screen that showed the warning and transfer offer may grant this.
     pub fn after_warning() -> Self { Self(()) }
 
     pub fn for_empty_key(key: &mut impl SealingKey) -> Result<Self, Refusal> {
@@ -573,13 +573,18 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
 
     fn key_change(&mut self, role: ForgetRole) -> Result<KeyChange, Refusal> {
         match (role, self.evidence) {
-            (ForgetRole::SoleAuthority { warned_and_offered_transfer: true }, _) => return Ok(KeyChange::after_warning()),
-            (ForgetRole::Member, Evidence::Known(Status::Pending { .. } | Status::Active { .. })) => return Ok(KeyChange(())),
-            (ForgetRole::Member, Evidence::Known(Status::Off)) => return KeyChange::for_empty_key(&mut self.key),
+            (ForgetRole::SoleAuthority { warned_and_offered_transfer: true }, _) => return Ok(KeyChange(())),
+            (ForgetRole::Member, Evidence::Known(Status::Pending { .. } | Status::Active { .. }))
+                if self.record_opens() => return Ok(KeyChange(())),
+            (ForgetRole::Member, Evidence::Known(_)) => return KeyChange::for_empty_key(&mut self.key),
             _ => {}
         }
         Err(Refusal::WarnSoleAuthority)
     }
+
+    // Drop the decoded credentials before any key or journal operation.
+    #[inline(never)]
+    fn record_opens(&mut self) -> bool { self.open().is_ok() }
 
     fn gate(&mut self, radio: &mut impl Radio) -> Option<Refusal> {
         if !radio.fenced() {
