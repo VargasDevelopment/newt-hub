@@ -117,6 +117,12 @@ pub enum Outcome {
     Refused(Refusal),
 }
 
+impl From<Refusal> for Outcome {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Restored {
     Loaded,
@@ -622,9 +628,9 @@ fn write_status(journal: &mut impl Journal, bytes: &mut [u8; MAX_JOURNAL], at: u
 }
 
 #[inline(never)]
-fn open_saved(
+fn open_saved<E: From<Refusal>>(
     status: Status, sealed: &[u8], key: &mut impl SealingKey, scratch: &mut [u8],
-) -> Result<DeviceCredentials, Refusal> {
+) -> Result<DeviceCredentials, E> {
     let record = Plain(scratch);
     let bytes = &mut record.0[..sealed.len()];
     bytes.copy_from_slice(sealed);
@@ -642,8 +648,8 @@ fn reseal(
     scratch: &mut [u8],
     edit: impl FnOnce(&mut DeviceCredentials) -> Result<(), Refusal>,
 ) -> Result<usize, Outcome> {
-    let mut credentials = open_saved(status, sealed, sealing_key, scratch).map_err(Outcome::Refused)?;
-    edit(&mut credentials).map_err(Outcome::Refused)?;
+    let mut credentials = open_saved::<Outcome>(status, sealed, sealing_key, scratch)?;
+    edit(&mut credentials)?;
     let mut key = Zeroizing::new([0; 32]);
     if sealing_key.read(&mut key) != KeyRead::Present {
         return Err(Outcome::Refused(Refusal::Key));
