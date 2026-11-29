@@ -169,7 +169,16 @@ impl DeviceCredentials {
     /// line for the same reason as `seal::open`.
     #[inline(never)]
     pub fn decode(bytes: &[u8], active: bool) -> Result<Self, Error> {
-        let view = codec().decode(Form::DeviceCredentials, bytes)?;
+        let view = match codec().decode(Form::DeviceCredentials, bytes) {
+            Ok(view) => view,
+            Err(error) => {
+                return Err(if super::newer_tagged_version(bytes, Form::DeviceCredentials) {
+                    Error::Newer
+                } else {
+                    error.into()
+                });
+            }
+        };
         let fixed = |index| -> Result<[u8; 32], Error> {
             Ok(*Decoder::new(view.field(index)?.encoded()).fixed::<32>()?)
         };

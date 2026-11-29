@@ -83,6 +83,7 @@ enum Fault {
 #[derive(Default)]
 struct Disk {
     journal: Option<Vec<u8>>,
+    outer_newer: bool,
     unreadable: bool,
     writes: usize,
     key: Option<[u8; 32]>,
@@ -107,6 +108,9 @@ impl Journal for Card {
         if disk.unreadable {
             return JournalLoad::Failed;
         }
+        if disk.outer_newer {
+            return JournalLoad::Newer;
+        }
         match &disk.journal {
             None => JournalLoad::Empty,
             Some(bytes) if bytes.len() > output.len() => JournalLoad::Corrupt,
@@ -119,6 +123,14 @@ impl Journal for Card {
     fn commit_off(&mut self, bytes: &[u8]) -> Saved {
         // This fake models a single durable outcome.
         self.commit(bytes)
+    }
+
+    fn commit_forget(&mut self, bytes: &[u8]) -> Saved {
+        let saved = self.commit(bytes);
+        if saved == Saved::Saved {
+            self.0.borrow_mut().outer_newer = false;
+        }
+        saved
     }
 
     fn commit(&mut self, bytes: &[u8]) -> Saved {
@@ -382,11 +394,20 @@ fn missing_corrupt_or_unreadable_journals_are_off() {
     let (device, restored) = boot(&disk, Fault::None);
     assert_eq!((device.status(), restored), (Status::Off, Restored::Missing));
 
-    for garbage in [vec![1, 2], vec![1, 9], vec![2, 0], vec![1, 0, 0], vec![]] {
+    for garbage in [vec![1], vec![1, 2], vec![1, 9], vec![1, 0, 0], vec![]] {
         disk.borrow_mut().journal = Some(garbage);
         let (device, restored) = boot(&disk, Fault::None);
         assert_eq!((device.status(), restored), (Status::Off, Restored::Corrupt));
         assert!(!boot_status(&mut Card(disk.clone(), Fault::None)).may_connect());
+    }
+
+    for newer in [vec![2, 0], vec![0, 0], vec![2]] {
+        disk.borrow_mut().journal = Some(newer);
+        let (device, restored) = boot(&disk, Fault::None);
+        assert_eq!((device.status(), restored), (Status::Newer, Restored::Newer));
+        let status = boot_status(&mut Card(disk.clone(), Fault::None));
+        assert_eq!(status, Status::Newer);
+        assert!(!status.may_connect());
     }
 
     disk.borrow_mut().unreadable = true;
@@ -1089,4 +1110,278 @@ fn forget_then_a_fresh_join_clears_an_orphaned_pending_enrollment() {
         device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), other, ForgetRole::Member);
     assert_eq!(outcome, Outcome::Saved);
     assert_eq!(device.status(), Status::Pending { attempt: other, candidate: None });
+}
+
+// ---- Newer format records ------------------------------------------------
+
+fn sealed_raw_payload(key: &[u8; 32], mut payload: Vec<u8>) -> Vec<u8> {
+    let mut out = [0; MAX_RECORD];
+    seal::seal(&mut entropy(), key, &COLLECTION, Purpose::Credentials, &mut payload, &mut out)
+        .unwrap()
+        .to_vec()
+}
+
+fn active_journal_bytes(enabled: bool, sealed: &[u8]) -> Vec<u8> {
+    let mut out = vec![1, 2, u8::from(enabled)];
+    out.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
+    out.extend_from_slice(sealed);
+    out
+}
+
+fn pending_journal_bytes(attempt: [u8; 32], sealed: &[u8]) -> Vec<u8> {
+    let mut out = vec![1, 1];
+    out.extend_from_slice(&attempt);
+    out.push(0);
+    out.extend_from_slice(&[0; 32]);
+    out.extend_from_slice(&(sealed.len() as u16).to_be_bytes());
+    out.extend_from_slice(sealed);
+    out
+}
+
+/// Build a canonical CBOR array `[36, version, ...]` representing a future
+/// DeviceCredentials schema (including extra fields v1 does not know).
+fn newer_credentials_cbor(version: u64) -> Vec<u8> {
+    let mut buf = [0; MAX_PAYLOAD];
+    let mut enc = newt_hub_protocol::Encoder::new(&mut buf);
+    enc.array(4).unwrap();
+    enc.uint(36).unwrap();
+    enc.uint(version).unwrap();
+    enc.text(ORIGIN).unwrap();
+    enc.bytes(&COLLECTION).unwrap();
+    enc.finish().to_vec()
+}
+
+fn assert_readable_newer_blocks_everything_except_warned_forget(disk: &Shared) {
+    let before_journal = disk.borrow().journal.clone();
+    let before_key = disk.borrow().key;
+    let before_reads = disk.borrow().key_reads;
+
+    let status = boot_status(&mut Card(disk.clone(), Fault::None));
+    assert_eq!(status, Status::Newer, "boot_status must distinguish Newer");
+    assert!(!status.may_connect(), "Newer must never connect");
+    assert_eq!(
+        open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone())).err(),
+        Some(Unopened::Restored(Restored::Newer)),
+        "open_journal must report Restored::Newer without loading the key",
+    );
+    let (mut device, restored) = boot(disk, Fault::None);
+    assert_eq!(restored, Restored::Newer, "restore must report Restored::Newer");
+    assert_eq!(device.status(), Status::Newer, "status must distinguish Newer");
+    assert!(!device.status().may_connect());
+    assert_eq!(disk.borrow().key_reads, before_reads, "outer Newer must not read the NVS key");
+
+    let pending_creds = credentials(Trust::Ca);
+    assert_eq!(device.open().err(), Some(Refusal::Newer));
+    assert_eq!(
+        device.begin_pending(&mut radio_off(), &mut entropy(), &pending_creds, ATTEMPT, ForgetRole::Member),
+        Outcome::Refused(Refusal::Newer),
+    );
+    assert_eq!(
+        device.begin_pending(&mut radio_off(), &mut entropy(), &pending_creds, ATTEMPT, WARNED),
+        Outcome::Refused(Refusal::Newer),
+    );
+    assert_eq!(device.record_candidate(&mut radio_off(), ATTEMPT, CORE), Outcome::Refused(Refusal::Newer));
+    assert_eq!(
+        device.activate(&mut radio_off(), &mut entropy(), ATTEMPT, CORE, checkpoint(2), keys()),
+        Outcome::Refused(Refusal::Newer),
+    );
+    assert_eq!(device.set_enabled(&mut radio_off(), false), Outcome::Refused(Refusal::Newer));
+    assert_eq!(device.set_enabled(&mut radio_off(), true), Outcome::Refused(Refusal::Newer));
+    assert_eq!(
+        device.replace_trust(&mut radio_off(), &mut entropy(), ApprovedTrust(Trust::Pin([8; 32]))),
+        Outcome::Refused(Refusal::Newer),
+    );
+    assert_eq!(device.forget(&mut radio_off(), ForgetRole::Member), Err(Refusal::WarnSoleAuthority));
+    assert_eq!(
+        device.forget(&mut radio_off(), ForgetRole::SoleAuthority { warned_and_offered_transfer: false }),
+        Err(Refusal::WarnSoleAuthority),
+    );
+
+    assert_eq!(disk.borrow().journal, before_journal, "Newer record changed");
+    assert_eq!(disk.borrow().key, before_key, "NVS key changed");
+    assert_eq!(disk.borrow().writes, 0, "Newer record was written");
+    assert_eq!(disk.borrow().key_writes, 0, "NVS key was written");
+    assert_eq!(disk.borrow().key_reads, before_reads, "outer Newer read the NVS key");
+
+    let report = device.forget(&mut radio_off(), WARNED).unwrap();
+    assert!(report.verified(), "warned Forget must succeed on Newer");
+    assert_eq!(device.status(), Status::Off);
+    assert_eq!(disk.borrow().key, None);
+    assert_eq!(
+        device.begin_pending(&mut radio_off(), &mut entropy(), &pending_creds, ATTEMPT, ForgetRole::Member),
+        Outcome::Saved,
+    );
+}
+
+#[test]
+fn outer_and_journal_newer_records_never_connect_or_overwrite_and_require_warned_forget() {
+    // 1. Outer envelope reported JournalLoad::Newer (with and without an NVS key).
+    for key in [Some([0x5a; 32]), None] {
+        let disk = Shared::default();
+        disk.borrow_mut().outer_newer = true;
+        disk.borrow_mut().journal = Some(vec![0xaa; 64]);
+        disk.borrow_mut().key = key;
+        assert_readable_newer_blocks_everything_except_warned_forget(&disk);
+    }
+
+    // 2. Inner activation journal version != 1 (v2, v0, arbitrary body).
+    for (body, key) in [
+        (vec![2, 0], Some([0x5b; 32])),
+        (vec![2, 2, 1, 0, 4, 1, 2, 3, 4], Some([0x5c; 32])),
+        (vec![0, 0], None),
+    ] {
+        let disk = Shared::default();
+        disk.borrow_mut().journal = Some(body);
+        disk.borrow_mut().key = key;
+        assert_readable_newer_blocks_everything_except_warned_forget(&disk);
+    }
+}
+
+#[test]
+fn newer_sealing_header_version_or_suite_is_newer_while_damaged_v1_stays_corrupt() {
+    let key = [0x61; 32];
+    let mut valid_sealed = sealed_raw_payload(&key, credentials(Trust::Ca).encode(&mut [0; MAX_PAYLOAD]).unwrap().to_vec());
+    // Byte layout: [85, 18, 35, 85, 18, 34, version(1), suite(1), ...]
+    assert_eq!(&valid_sealed[..8], &[0x85, 0x18, 35, 0x85, 0x18, 34, 1, 1]);
+
+    // Bump LocalSealingHeader version to 2, and suite to 2: both are Newer.
+    for (at, value) in [(6, 2u8), (6, 0u8), (7, 2u8)] {
+        let mut newer_sealed = valid_sealed.clone();
+        newer_sealed[at] = value;
+        let disk = Shared::default();
+        disk.borrow_mut().key = Some(key);
+        disk.borrow_mut().journal = Some(active_journal_bytes(true, &newer_sealed));
+        assert_readable_newer_blocks_everything_except_warned_forget(&disk);
+    }
+
+    // Damaged v1 LocalSealingHeader (version 1, suite 1, truncated or wrong inner bytes) stays Corrupt.
+    valid_sealed.truncate(12);
+    let disk = Shared::default();
+    disk.borrow_mut().key = Some(key);
+    disk.borrow_mut().journal = Some(active_journal_bytes(true, &valid_sealed));
+    let (device, restored) = boot(&disk, Fault::None);
+    assert_eq!((device.status(), restored), (Status::Off, Restored::Corrupt));
+}
+
+#[test]
+fn inner_newer_credentials_inside_aead_never_connect_or_overwrite_and_require_warned_forget() {
+    let key = [0x71; 32];
+    for version in [2u64, 0u64] {
+        let sealed = sealed_raw_payload(&key, newer_credentials_cbor(version));
+
+        // Active inner-newer record.
+        let active_bytes = active_journal_bytes(true, &sealed);
+        let disk = Shared::default();
+        disk.borrow_mut().key = Some(key);
+        disk.borrow_mut().journal = Some(active_bytes.clone());
+
+        // Sync boot path: open_journal decrypts under NVS key and refuses Newer.
+        assert_eq!(
+            open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone())).err(),
+            Some(Unopened::Refused(Refusal::Newer)),
+            "inner credentials v{version} must fail open_journal with Refusal::Newer",
+        );
+
+        // Fresh boot: Off (set_enabled(false)) WITHOUT calling open() first must refuse
+        // and leave both the journal and key byte-identical.
+        let (mut device, restored) = boot(&disk, Fault::None);
+        assert_eq!(restored, Restored::Loaded);
+        assert_eq!(device.set_enabled(&mut radio_off(), false), Outcome::Refused(Refusal::Newer));
+        assert_eq!(device.status(), Status::Newer, "inner Newer must update status to Status::Newer");
+        assert!(!device.status().may_connect());
+        assert_eq!(disk.borrow().journal.as_deref(), Some(active_bytes.as_slice()));
+        assert_eq!(disk.borrow().key, Some(key));
+        assert_eq!((disk.borrow().writes, disk.borrow().key_writes), (0, 0));
+
+        // Fresh boot: set_enabled(true), replace_trust, begin_pending, forget(Member) all leave bytes untouched.
+        for action in ["open", "on", "trust", "setup", "member_forget"] {
+            let (mut device, _) = boot(&disk, Fault::None);
+            match action {
+                "open" => assert_eq!(device.open().err(), Some(Refusal::Newer)),
+                "on" => assert_eq!(device.set_enabled(&mut radio_off(), true), Outcome::Refused(Refusal::Newer)),
+                "trust" => assert_eq!(
+                    device.replace_trust(&mut radio_off(), &mut entropy(), ApprovedTrust(Trust::Pin([9; 32]))),
+                    Outcome::Refused(Refusal::Newer),
+                ),
+                "setup" => assert_eq!(
+                    device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT, WARNED),
+                    Outcome::Refused(Refusal::Status),
+                ),
+                _ => assert_eq!(device.forget(&mut radio_off(), ForgetRole::Member), Err(Refusal::WarnSoleAuthority)),
+            }
+            if action != "setup" {
+                assert_eq!(device.status(), Status::Newer, "{action} must leave status Newer");
+            }
+            assert_eq!(disk.borrow().journal.as_deref(), Some(active_bytes.as_slice()), "{action}");
+            assert_eq!(disk.borrow().key, Some(key), "{action}");
+            assert_eq!((disk.borrow().writes, disk.borrow().key_writes), (0, 0), "{action}");
+        }
+
+        // Pending inner-newer record: same-attempt begin_pending, record_candidate, activate refuse Newer.
+        let pending_bytes = pending_journal_bytes(ATTEMPT, &sealed);
+        let pdisk = Shared::default();
+        pdisk.borrow_mut().key = Some(key);
+        pdisk.borrow_mut().journal = Some(pending_bytes.clone());
+        for action in ["setup_same", "candidate", "activate"] {
+            let (mut device, _) = boot(&pdisk, Fault::None);
+            let outcome = match action {
+                "setup_same" => device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT, ForgetRole::Member),
+                "candidate" => device.record_candidate(&mut radio_off(), ATTEMPT, CORE),
+                _ => device.activate(&mut radio_off(), &mut entropy(), ATTEMPT, CORE, checkpoint(2), keys()),
+            };
+            assert_eq!(outcome, Outcome::Refused(Refusal::Newer), "{action}");
+            assert_eq!(device.status(), Status::Newer, "{action}");
+            assert_eq!(pdisk.borrow().journal.as_deref(), Some(pending_bytes.as_slice()), "{action}");
+            assert_eq!(pdisk.borrow().key, Some(key), "{action}");
+            assert_eq!((pdisk.borrow().writes, pdisk.borrow().key_writes), (0, 0), "{action}");
+        }
+
+        // Warned Forget works on inner-newer records.
+        let (mut device, _) = boot(&disk, Fault::None);
+        assert!(device.forget(&mut radio_off(), WARNED).unwrap().verified());
+        assert_eq!(device.status(), Status::Off);
+        assert_eq!(disk.borrow().key, None);
+    }
+}
+
+#[test]
+fn damaged_aead_or_known_v1_credentials_never_look_newer() {
+    let key = [0x72; 32];
+    // 1. Corrupt ciphertext/tag of an inner-newer record: AEAD fails -> Sealed, never Newer.
+    let mut sealed = sealed_raw_payload(&key, newer_credentials_cbor(2));
+    *sealed.last_mut().unwrap() ^= 1;
+    let disk = Shared::default();
+    disk.borrow_mut().key = Some(key);
+    disk.borrow_mut().journal = Some(active_journal_bytes(true, &sealed));
+    assert_eq!(
+        open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone())).err(),
+        Some(Unopened::Refused(Refusal::Sealed)),
+        "damaged AEAD must never look Newer",
+    );
+    let (mut device, _) = boot(&disk, Fault::None);
+    assert_eq!(device.open().err(), Some(Refusal::Sealed));
+    assert_ne!(device.status(), Status::Newer);
+
+    // 2. Malformed v1 DeviceCredentials ([36, 1, ...]) sealed under the real key -> Sealed, never Newer.
+    let sealed_bad_v1 = sealed_raw_payload(&key, newer_credentials_cbor(1));
+    disk.borrow_mut().journal = Some(active_journal_bytes(true, &sealed_bad_v1));
+    assert_eq!(
+        open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone())).err(),
+        Some(Unopened::Refused(Refusal::Sealed)),
+        "malformed v1 credentials must stay Sealed, not Newer",
+    );
+
+    // 3. Unknown CBOR tag ([99, 2, ...]) sealed under the real key -> Sealed, never Newer.
+    let mut bad_tag = [0; 32];
+    let mut enc = newt_hub_protocol::Encoder::new(&mut bad_tag);
+    enc.array(2).unwrap();
+    enc.uint(99).unwrap();
+    enc.uint(2).unwrap();
+    let sealed_bad_tag = sealed_raw_payload(&key, enc.finish().to_vec());
+    disk.borrow_mut().journal = Some(active_journal_bytes(true, &sealed_bad_tag));
+    assert_eq!(
+        open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone())).err(),
+        Some(Unopened::Refused(Refusal::Sealed)),
+        "unknown tag must not look Newer",
+    );
 }
