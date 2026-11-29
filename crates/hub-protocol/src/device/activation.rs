@@ -216,13 +216,13 @@ pub fn decode_status(bytes: &[u8]) -> Option<(Status, &[u8])> {
     };
     let (length, sealed) = rest.split_first_chunk::<2>()?;
     let length = usize::from(u16::from_be_bytes(*length));
-    if length != sealed.len() || length > MAX_RECORD {
+    if length != sealed.len() {
         return None;
     }
     match seal::collection(sealed) {
-        Ok(_) => Some((status, sealed)),
+        Ok(_) if length <= MAX_RECORD => Some((status, sealed)),
         Err(super::Error::Newer) => Some((Status::Newer, &[])),
-        Err(_) => None,
+        _ => None,
     }
 }
 
@@ -299,7 +299,7 @@ pub fn open_journal(
     // The sealed record is the journal's tail.
     let at = len - sealed.len();
     let (collection, plain) = unseal(status, &mut bytes[at..len], key)?;
-    decode(status, collection, plain)
+    decode(status, collection, plain, || {})
 }
 
 /// Decrypt `sealed` in place and return its collection and plaintext. Out of
@@ -311,39 +311,37 @@ fn unseal<'a>(
     sealed: &'a mut [u8],
     key: &mut impl SealingKey,
 ) -> Result<(Hash, &'a [u8]), Refusal> {
-    if status == Status::Newer {
-        return Err(Refusal::Newer);
-    }
     if status == Status::Off {
         return Err(Refusal::Status);
     }
-    let collection = seal::collection(sealed).map_err(|error| {
-        if error == super::Error::Newer { Refusal::Newer } else { Refusal::Sealed }
-    })?;
+    let collection = seal::collection(sealed).map_err(|_| Refusal::Sealed)?;
     let mut nvs_key = Zeroizing::new([0; 32]);
     if key.read(&mut nvs_key) != KeyRead::Present {
         return Err(Refusal::Key);
     }
-    let plain = seal::open(&nvs_key, &collection, Purpose::Credentials, sealed).map_err(|error| {
-        if error == super::Error::Newer { Refusal::Newer } else { Refusal::Sealed }
-    })?;
+    let plain = seal::open(&nvs_key, &collection, Purpose::Credentials, sealed)
+        .map_err(|_| Refusal::Sealed)?;
     Ok((collection, plain))
 }
 
-/// Decode unsealed credentials. Pending credentials carry no keys. Generic
-/// over the error so no caller copies the credentials to remap it.
+/// Decode unsealed credentials directly into the caller's return slot so no
+/// unwiped copy is left on the stack. Pending credentials carry no keys.
 #[inline(never)]
 fn decode<E: From<Refusal>>(
     status: Status,
     collection: Hash,
     plain: &[u8],
+    on_newer: impl FnOnce(),
 ) -> Result<DeviceCredentials, E> {
     let active = matches!(status, Status::Active { .. });
-    match DeviceCredentials::decode(plain, active) {
-        Ok(credentials) if credentials.checkpoint.collection == collection => Ok(credentials),
-        Err(super::Error::Newer) => Err(Refusal::Newer.into()),
-        _ => Err(Refusal::Sealed.into()),
-    }
+    DeviceCredentials::decode_checked(plain, active, Some(&collection), |error| {
+        if error == super::Error::Newer {
+            on_newer();
+            Refusal::Newer.into()
+        } else {
+            Refusal::Sealed.into()
+        }
+    })
 }
 
 /// Saved ciphertext, the pending journal record, and scratch for one
@@ -373,7 +371,6 @@ impl Drop for Plain<'_> {
 #[derive(Clone, Copy)]
 enum Evidence {
     Known(Status),
-    Newer,
     Unknown,
 }
 
@@ -405,8 +402,14 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
     #[inline(never)]
     fn read_saved(&mut self) -> Restored {
         let work = workspace(self.scratch.borrow_mut());
-        let len = match self.journal.load(work.journal) {
-            JournalLoad::Loaded(len) => len,
+        let (status, sealed) = match self.journal.load(work.journal) {
+            JournalLoad::Loaded(len) => match work.journal.get(..len).and_then(decode_status) {
+                Some(decoded) => decoded,
+                None => {
+                    self.evidence = Evidence::Known(Status::Off);
+                    return Restored::Corrupt;
+                }
+            },
             JournalLoad::Empty => {
                 self.evidence = Evidence::Known(Status::Off);
                 return Restored::Missing;
@@ -415,24 +418,13 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
                 self.evidence = Evidence::Known(Status::Off);
                 return Restored::Corrupt;
             }
-            JournalLoad::Newer => {
-                self.evidence = Evidence::Newer;
-                return Restored::Newer;
-            }
+            JournalLoad::Newer => (Status::Newer, &[][..]),
             JournalLoad::Failed => return Restored::Unreadable,
         };
-        let Some((status, sealed)) = work.journal.get(..len).and_then(decode_status) else {
-            self.evidence = Evidence::Known(Status::Off);
-            return Restored::Corrupt;
-        };
-        if status == Status::Newer {
-            self.evidence = Evidence::Newer;
-            return Restored::Newer;
-        }
         work.sealed[..sealed.len()].copy_from_slice(sealed);
         self.evidence = Evidence::Known(status);
         self.sealed_len = sealed.len();
-        Restored::Loaded
+        if status == Status::Newer { Restored::Newer } else { Restored::Loaded }
     }
 
     /// Unknown is Off for connection decisions, but conveys no write authority.
@@ -440,15 +432,14 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
     pub fn status(&self) -> Status {
         match self.evidence {
             Evidence::Known(status) => status,
-            Evidence::Newer => Status::Newer,
             Evidence::Unknown => Status::Off,
         }
     }
 
     fn known(&self) -> Result<Status, Refusal> {
         match self.evidence {
+            Evidence::Known(Status::Newer) => Err(Refusal::Newer),
             Evidence::Known(status) => Ok(status),
-            Evidence::Newer => Err(Refusal::Newer),
             Evidence::Unknown => Err(Refusal::Uncertain),
         }
     }
@@ -457,10 +448,7 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         match outcome {
             Outcome::Saved => self.evidence = Evidence::Known(intended),
             Outcome::Unconfirmed => self.evidence = Evidence::Unknown,
-            Outcome::Refused(Refusal::Newer) => {
-                self.evidence = Evidence::Newer;
-                self.clear_saved();
-            }
+            Outcome::Refused(Refusal::Newer) => self.evidence = Evidence::Known(Status::Newer),
             _ => {}
         }
     }
@@ -473,20 +461,23 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
     #[inline(never)]
     pub fn open(&mut self) -> Result<DeviceCredentials, Refusal> {
         let status = self.known()?;
-        let work = workspace(self.scratch.borrow_mut());
-        let result = open_saved(status, &work.sealed[..self.sealed_len], &mut self.key, work.plain);
-        if matches!(result, Err(Refusal::Newer)) {
-            self.evidence = Evidence::Newer;
-            self.clear_saved();
-        }
-        result
+        let Self { key, evidence, scratch, sealed_len, .. } = self;
+        let work = workspace(scratch.borrow_mut());
+        open_saved(status, &work.sealed[..*sealed_len], key, work.plain, || {
+            *evidence = Evidence::Known(Status::Newer);
+        })
     }
 
-    /// Verify the inner AEAD-protected credentials before any status-only
-    /// rewrite or idempotent Saved answer, dropping secrets before any commit.
+    /// Verify the inner AEAD-protected credentials without copying any secret
+    /// out of the zeroized plaintext scratch.
     #[inline(never)]
     fn verify_inner(&mut self) -> Result<(), Refusal> {
-        self.open().map(|_| ())
+        let status = self.known()?;
+        let Self { key, evidence, scratch, sealed_len, .. } = self;
+        let work = workspace(scratch.borrow_mut());
+        verify_saved(status, &work.sealed[..*sealed_len], key, work.plain, || {
+            *evidence = Evidence::Known(Status::Newer);
+        })
     }
 
     /// Seal a pending enrollment, verify the new key, then save the journal.
@@ -609,7 +600,9 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
             return Outcome::Refused(refusal);
         }
         if let Err(refusal) = self.verify_inner() {
-            return Outcome::Refused(refusal);
+            if enabled || refusal == Refusal::Newer {
+                return Outcome::Refused(refusal);
+            }
         }
         match current {
             Status::Active { enabled: true } if enabled => Outcome::Saved,
@@ -652,7 +645,12 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
             return Err(Refusal::RadioOn);
         }
         let permit = self.key_change(role)?;
-        let journal = self.journal.commit_forget(&[VERSION, OFF]);
+        let journal = match role {
+            ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {
+                self.journal.commit_forget(&[VERSION, OFF])
+            }
+            _ => self.journal.commit_off(&[VERSION, OFF]),
+        };
         let key = self.key.erase(permit);
         let report = ForgetReport { journal, key };
         if report.verified() {
@@ -672,16 +670,16 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
             (ForgetRole::SoleAuthority { warned_and_offered_transfer: true }, _) => return Ok(KeyChange(())),
             (ForgetRole::Member, Evidence::Known(Status::Pending { .. } | Status::Active { .. }))
                 if self.record_opens() => return Ok(KeyChange(())),
-            _ if matches!(self.evidence, Evidence::Newer) => {}
+            _ if matches!(self.evidence, Evidence::Known(Status::Newer)) => {}
             (ForgetRole::Member, Evidence::Known(_)) => return KeyChange::for_empty_key(&mut self.key),
             _ => {}
         }
         Err(Refusal::WarnSoleAuthority)
     }
 
-    // Drop the decoded credentials before any key or journal operation.
+    // Drop nothing secret on the stack: verify in place inside the wiped scratch.
     #[inline(never)]
-    fn record_opens(&mut self) -> bool { self.open().is_ok() }
+    fn record_opens(&mut self) -> bool { self.verify_inner().is_ok() }
 
     fn gate(&mut self, radio: &mut impl Radio) -> Option<Refusal> {
         if !radio.fenced() {
@@ -752,14 +750,33 @@ fn write_status(journal: &mut impl Journal, bytes: &mut [u8; MAX_JOURNAL], at: u
 }
 
 #[inline(never)]
+fn verify_saved(
+    status: Status, sealed: &[u8], key: &mut impl SealingKey, scratch: &mut [u8], on_newer: impl FnOnce(),
+) -> Result<(), Refusal> {
+    let record = Plain(scratch);
+    let bytes = &mut record.0[..sealed.len()];
+    bytes.copy_from_slice(sealed);
+    let (collection, plain) = unseal(status, bytes, key)?;
+    let active = matches!(status, Status::Active { .. });
+    match DeviceCredentials::verify_checked(plain, active, &collection) {
+        Ok(()) => Ok(()),
+        Err(super::Error::Newer) => {
+            on_newer();
+            Err(Refusal::Newer)
+        }
+        Err(_) => Err(Refusal::Sealed),
+    }
+}
+
+#[inline(never)]
 fn open_saved<E: From<Refusal>>(
-    status: Status, sealed: &[u8], key: &mut impl SealingKey, scratch: &mut [u8],
+    status: Status, sealed: &[u8], key: &mut impl SealingKey, scratch: &mut [u8], on_newer: impl FnOnce(),
 ) -> Result<DeviceCredentials, E> {
     let record = Plain(scratch);
     let bytes = &mut record.0[..sealed.len()];
     bytes.copy_from_slice(sealed);
     let (collection, plain) = unseal(status, bytes, key)?;
-    decode(status, collection, plain)
+    decode(status, collection, plain, on_newer)
 }
 
 #[inline(never)]
@@ -774,7 +791,7 @@ fn reseal(
 ) -> Result<usize, Outcome> {
     // Borrow the decoded value in its return slot. Moving it out of the
     // Result can leave a second, unwiped credentials copy on the stack.
-    let mut opened = open_saved::<Outcome>(status, sealed, sealing_key, scratch);
+    let mut opened = open_saved::<Outcome>(status, sealed, sealing_key, scratch, || {});
     let credentials = match &mut opened {
         Ok(credentials) => credentials,
         Err(outcome) => return Err(*outcome),

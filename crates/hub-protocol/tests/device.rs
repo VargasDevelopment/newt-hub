@@ -1216,7 +1216,7 @@ fn assert_readable_newer_blocks_everything_except_warned_forget(disk: &Shared) {
 #[test]
 fn outer_and_journal_newer_records_never_connect_or_overwrite_and_require_warned_forget() {
     // 1. Outer envelope reported JournalLoad::Newer (with and without an NVS key).
-    for key in [Some([0x5a; 32]), None] {
+    for key in [None, Some([0x5a; 32])] {
         let disk = Shared::default();
         disk.borrow_mut().outer_newer = true;
         disk.borrow_mut().journal = Some(vec![0xaa; 64]);
@@ -1248,10 +1248,44 @@ fn newer_sealing_header_version_or_suite_is_newer_while_damaged_v1_stays_corrupt
     for (at, value) in [(6, 2u8), (6, 0u8), (7, 2u8)] {
         let mut newer_sealed = valid_sealed.clone();
         newer_sealed[at] = value;
+        assert_eq!(
+            seal::open(&key, &COLLECTION, Purpose::Credentials, &mut newer_sealed.clone()),
+            Err(newt_hub_protocol::device::Error::Newer),
+            "direct seal::open must report Newer (at={at}, value={value})",
+        );
         let disk = Shared::default();
         disk.borrow_mut().key = Some(key);
         disk.borrow_mut().journal = Some(active_journal_bytes(true, &newer_sealed));
         assert_readable_newer_blocks_everything_except_warned_forget(&disk);
+    }
+
+    // M1: v2 LocalSealingHeader with sealed lengths 950, 951 and 1,014 (all fit
+    // in MAX_JOURNAL = 1,019 after the 5-byte Active prefix) must read Newer,
+    // while v1 headers over MAX_RECORD (950) stay Corrupt.
+    for sealed_len in [950usize, 951, 1014] {
+        let mut v2 = vec![0xaa; sealed_len];
+        v2[..8].copy_from_slice(&[0x85, 0x18, 35, 0x85, 0x18, 34, 2, 1]);
+        let disk = Shared::default();
+        disk.borrow_mut().key = Some(key);
+        disk.borrow_mut().journal = Some(active_journal_bytes(true, &v2));
+        let (device, restored) = boot(&disk, Fault::None);
+        assert_eq!(
+            (device.status(), restored),
+            (Status::Newer, Restored::Newer),
+            "v2 sealing header of {sealed_len} B must read Newer",
+        );
+
+        if sealed_len > MAX_RECORD {
+            let mut v1_oversize = v2;
+            v1_oversize[6] = 1;
+            disk.borrow_mut().journal = Some(active_journal_bytes(true, &v1_oversize));
+            let (device, restored) = boot(&disk, Fault::None);
+            assert_eq!(
+                (device.status(), restored),
+                (Status::Off, Restored::Corrupt),
+                "v1 sealing header of {sealed_len} B must stay Corrupt",
+            );
+        }
     }
 
     // Damaged v1 LocalSealingHeader (version 1, suite 1, truncated or wrong inner bytes) stays Corrupt.
@@ -1384,4 +1418,217 @@ fn damaged_aead_or_known_v1_credentials_never_look_newer() {
         Some(Unopened::Refused(Refusal::Sealed)),
         "unknown tag must not look Newer",
     );
+}
+
+#[test]
+fn off_saves_when_key_is_unreadable_missing_or_stale_and_stays_off_when_key_returns() {
+    for case in ["unreadable", "missing", "stale"] {
+        let disk = Shared::default();
+        drop(active(&disk));
+        let real_key = disk.borrow().key.unwrap();
+        match case {
+            "unreadable" => disk.borrow_mut().key_unreadable = true,
+            "missing" => disk.borrow_mut().key = None,
+            _ => disk.borrow_mut().key = Some([0xee; 32]),
+        }
+        let expected_on_refusal = if case == "stale" { Refusal::Sealed } else { Refusal::Key };
+
+        // On requires a successful open, so it refuses under all three key states.
+        let (mut device, _) = boot(&disk, Fault::None);
+        assert_eq!(
+            device.set_enabled(&mut radio_off(), true),
+            Outcome::Refused(expected_on_refusal),
+            "On must refuse when key is {case}",
+        );
+
+        // Off must still save durably when the key is unreadable, missing or stale.
+        assert_eq!(
+            device.set_enabled(&mut radio_off(), false),
+            Outcome::Saved,
+            "Off must save when key is {case}",
+        );
+        assert_eq!(device.status(), Status::Active { enabled: false }, "{case}");
+
+        // Once the real key becomes readable again, the reader stays durably Off
+        // and the credentials still open under it.
+        disk.borrow_mut().key_unreadable = false;
+        disk.borrow_mut().key = Some(real_key);
+        let (mut cold, restored) = boot(&disk, Fault::None);
+        assert_eq!((cold.status(), restored), (Status::Active { enabled: false }, Restored::Loaded), "{case}");
+        assert!(!boot_status(&mut Card(disk.clone(), Fault::None)).may_connect(), "{case}");
+        assert!(cold.open().is_ok(), "{case}: credentials must still open once key returns");
+        // Re-enabling On now succeeds with the real key back.
+        assert_eq!(cold.set_enabled(&mut radio_off(), true), Outcome::Saved, "{case}");
+    }
+}
+
+#[test]
+fn idempotent_retries_obey_the_radio_fence_and_inner_newer_forget_reads_key_once() {
+    let disk = Shared::default();
+    let mut device = pending(&disk);
+    assert_eq!(device.record_candidate(&mut radio_off(), ATTEMPT, CORE), Outcome::Saved);
+    let reads = disk.borrow().key_reads;
+    assert_eq!(
+        device.begin_pending(&mut Wifi { on: true }, &mut entropy(), &credentials(Trust::Ca), ATTEMPT, ForgetRole::Member),
+        Outcome::Refused(Refusal::RadioOn),
+        "begin_pending retry bypassed the radio fence",
+    );
+    assert_eq!(
+        device.record_candidate(&mut Wifi { on: true }, ATTEMPT, CORE),
+        Outcome::Refused(Refusal::RadioOn),
+        "record_candidate retry bypassed the radio fence",
+    );
+    assert_eq!(disk.borrow().key_reads, reads, "radio-on retry read the NVS key");
+
+    let disk = Shared::default();
+    let mut device = active(&disk);
+    let reads = disk.borrow().key_reads;
+    assert_eq!(
+        device.set_enabled(&mut Wifi { on: true }, true),
+        Outcome::Refused(Refusal::RadioOn),
+        "set_enabled(true) retry bypassed the radio fence",
+    );
+    assert_eq!(disk.borrow().key_reads, reads, "radio-on On retry read the NVS key");
+
+    // Inner-newer member Forget must stop after open() discovers Newer and
+    // never fall through to KeyChange::for_empty_key for a second key read.
+    let key = [0x73; 32];
+    let sealed = sealed_raw_payload(&key, newer_credentials_cbor(2));
+    let disk = Shared::default();
+    disk.borrow_mut().key = Some(key);
+    disk.borrow_mut().journal = Some(active_journal_bytes(true, &sealed));
+    let (mut device, _) = boot(&disk, Fault::None);
+    let reads = disk.borrow().key_reads;
+    assert_eq!(device.forget(&mut radio_off(), ForgetRole::Member), Err(Refusal::WarnSoleAuthority));
+    assert_eq!(disk.borrow().key_reads, reads + 1, "inner-newer member Forget fell through to a second key read");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn verify_inner_leaves_no_secrets_in_dead_stack() {
+    #[inline(never)]
+    fn warm_stack() {
+        let mut buf = [0u8; 16_384];
+        core::hint::black_box(&mut buf);
+    }
+
+    #[inline(never)]
+    fn capture_dead_stack(out: &mut [u8; 16_384]) {
+        // Copy the already-mapped dead stack region below rsp into heap memory
+        // without creating a Rust reference to uninitialized stack memory.
+        unsafe {
+            core::arch::asm!(
+                "mov rsi, rsp",
+                "sub rsi, {len}",
+                "cld",
+                "rep movsb",
+                in("rdi") out.as_mut_ptr(),
+                in("rcx") out.len(),
+                len = const 16_384usize,
+                out("rsi") _,
+                lateout("rdi") _,
+                lateout("rcx") _,
+                options(nostack),
+            );
+        }
+    }
+
+    let make_secret = |tag: u8| -> [u8; 32] {
+        core::array::from_fn(|i| tag.wrapping_mul(17).wrapping_add(i as u8).wrapping_add(0x31))
+    };
+    let signing = make_secret(1);
+    let service = make_secret(2);
+    let wrap = make_secret(3);
+    let id_key = make_secret(4);
+    let content_key = make_secret(5);
+    let creds = DeviceCredentials::new(
+        ORIGIN,
+        Trust::Pin([0x5e; 32]),
+        [4; 16],
+        [5; 16],
+        DeviceSecrets {
+            signing: Zeroizing::new(signing),
+            service: Zeroizing::new(service),
+            wrap: Zeroizing::new(wrap),
+        },
+        checkpoint(1),
+    )
+    .unwrap();
+    let ckeys = CollectionKeys {
+        id: Zeroizing::new(id_key),
+        content: Zeroizing::new(content_key),
+    };
+
+    // Pending record for begin_pending retry and record_candidate.
+    let pdisk = Shared::default();
+    let mut pdev = Box::new(Activation::restore_in(
+        Card(pdisk.clone(), Fault::None),
+        Nvs(pdisk.clone()),
+        Box::new([0u8; ACTIVATION_BYTES]),
+    ).0);
+    assert_eq!(
+        pdev.begin_pending(&mut radio_off(), &mut entropy(), &creds, ATTEMPT, ForgetRole::Member),
+        Outcome::Saved,
+    );
+    let p_nvs = pdisk.borrow().key.unwrap();
+
+    // Active record for Off and On.
+    let adisk = Shared::default();
+    let mut adev = Box::new(Activation::restore_in(
+        Card(adisk.clone(), Fault::None),
+        Nvs(adisk.clone()),
+        Box::new([0u8; ACTIVATION_BYTES]),
+    ).0);
+    assert_eq!(
+        adev.begin_pending(&mut radio_off(), &mut entropy(), &creds, ATTEMPT, ForgetRole::Member),
+        Outcome::Saved,
+    );
+    assert_eq!(
+        adev.activate(&mut radio_off(), &mut entropy(), ATTEMPT, CORE, checkpoint(2), ckeys),
+        Outcome::Saved,
+    );
+    let a_nvs = adisk.borrow().key.unwrap();
+
+    let mut dump = Box::new([0u8; 16_384]);
+    let mut check = |label: &str, needles: &[(&str, [u8; 32])], f: &mut dyn FnMut()| {
+        #[inline(never)]
+        fn run(f: &mut dyn FnMut()) {
+            f();
+        }
+        warm_stack();
+        run(f);
+        capture_dead_stack(&mut dump);
+        for &(name, needle) in needles {
+            assert!(
+                !dump.windows(needle.len()).any(|w| w == needle),
+                "{label} left {name} secret bytes in dead stack",
+            );
+        }
+    };
+
+    let p_needles = [("signing", signing), ("service", service), ("wrap", wrap), ("nvs", p_nvs)];
+    let a_needles = [
+        ("signing", signing),
+        ("service", service),
+        ("wrap", wrap),
+        ("id", id_key),
+        ("content", content_key),
+        ("nvs", a_nvs),
+    ];
+
+    check("begin_pending retry", &p_needles, &mut || {
+        assert_eq!(
+            pdev.begin_pending(&mut radio_off(), &mut entropy(), &creds, ATTEMPT, ForgetRole::Member),
+            Outcome::Saved,
+        );
+    });
+    check("record_candidate", &p_needles, &mut || {
+        assert_eq!(pdev.record_candidate(&mut radio_off(), ATTEMPT, CORE), Outcome::Saved);
+    });
+    check("set_enabled(false)", &a_needles, &mut || {
+        assert_eq!(adev.set_enabled(&mut radio_off(), false), Outcome::Saved);
+    });
+    check("set_enabled(true)", &a_needles, &mut || {
+        assert_eq!(adev.set_enabled(&mut radio_off(), true), Outcome::Saved);
+    });
 }
