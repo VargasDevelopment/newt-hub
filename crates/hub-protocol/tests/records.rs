@@ -1,5 +1,7 @@
 #![cfg(all(feature = "client-crypto", feature = "host-verify"))]
 
+#[path = "support/passage.rs"]
+mod passage;
 #[allow(dead_code)]
 mod support;
 
@@ -10,6 +12,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use passage::{Anywhere, Book, Fault, Layout, Spot, Store};
 use support::hub::*;
 
 use newt_hub_protocol::{
@@ -18,7 +21,10 @@ use newt_hub_protocol::{
         Hash, Id, Operation,
         client::{self, Binding, Client, Error, Failure, Outcome, Position, Transport},
         storage::{Record, Storage, Transaction},
-        sync::{Journal, Session},
+        sync::{
+            Boot, Journal, Locator, MAX_ATTEMPTS, Passage, Progress, Reader, Reason, Resolved,
+            Session, identity,
+        },
     },
     record::{Settle, Verdict},
     roster::{Checkpoint, P256, VerifiedRoster, durable::DurableRoster},
@@ -659,6 +665,7 @@ fn a_migrated_base_reseals_the_saved_locator_after_the_key_is_retired() {
     for (seed, book) in [after, before].into_iter().enumerate() {
         world.write(book, &locator(0), seed as u64);
         assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+        answer_anywhere(&mut roster, book, false);
         world.fault(Operation::RecordCas, 4, 0);
         let upload = world
             .b(&mut roster, 0)
@@ -696,79 +703,126 @@ fn a_migrated_base_reseals_the_saved_locator_after_the_key_is_retired() {
     }
 }
 
-// SPEC-REPLAY-3 rule 4: a signed drop of the saved base holds the upload
-// by the adopted chain alone, whichever read comes first. Copies of B hold
-// one unsent upload over a base that a rotation then drops. One reconciles
+// SPEC-REPLAY-3 rule 4 and SPEC-CUTOVER-2: a signed drop of the saved base
+// leaves no position to choose, so B keeps its own with no prompt,
+// whichever read comes first. The upload clears, reported as kept by the
+// reconcile that clears it and shown as the drop by an observe that does,
+// the observation moves to the drop, and local progress uploads again over
+// it. Copies of B hold one
+// unsent upload over a base that a rotation then drops. One reconciles
 // before it observes the drop, one observes first, and one observes first
-// and reconciles only after A re-uploads over the drop. Each gives the
-// reader's choice, and all end with the same journal: the upload kept, no
-// rival copied, the observation on A's re-upload.
+// and reconciles only after A re-uploads over the drop. All end with the
+// same journal: nothing saved, no rival, A's re-upload offered. A fourth
+// uploads over the drop itself.
 #[test]
-fn a_signed_drop_holds_the_upload_whichever_read_comes_first() {
+fn a_signed_drop_of_the_base_keeps_the_readers_position_whichever_read_comes_first() {
     let book = BOOKS[0];
     let mut world = World::new();
     world.add(C, 7);
     let (dir, mut first) = world.reader();
     world.write(book, &locator(0), 1);
     assert_eq!(world.b(&mut first, 0).observe(&book), Ok(Verdict::New));
+    answer_anywhere(&mut first, book, false);
     world.fault(Operation::RecordCas, 4, 0);
     let upload = world
         .b(&mut first, 0)
         .upload(&mut fresh(1), &book, &locator(1));
     assert_eq!(upload, Err(Error::Pending));
     world.fault(Operation::RecordCas, 0, 0);
-    let intent = world.b(&mut first, 0).journal(&book).unwrap();
-    let [(_observed, mut observed), (_late, mut late)] =
-        [(); 2].map(|()| copy_reader(&world, &dir));
+    let [
+        (_observed, mut observed),
+        (_late, mut late),
+        (_over, mut over),
+    ] = [(); 3].map(|()| copy_reader(&world, &dir));
     world.remove(C, &BOOKS, &[book]);
+    let drop = world.record(&book).unwrap();
 
     let observe = |world: &mut World, roster: &mut DurableRoster| world.b(roster, 1).observe(&book);
     let reconcile = |world: &mut World, roster: &mut DurableRoster| {
         world.b(roster, 1).reconcile(&mut fresh(2), &book)
     };
-    let choice = Ok(Some(Settle::Choice));
-    assert_eq!(reconcile(&mut world, &mut first), choice);
-    assert_eq!(observe(&mut world, &mut first), Ok(Verdict::Dropped));
+    assert_eq!(reconcile(&mut world, &mut first), Ok(Some(Settle::Kept)));
+    let kept = world.b(&mut first, 1).journal(&book).unwrap();
+    assert_eq!((kept.intent(), kept.rival()), (None, None));
+    assert_eq!(kept.observed().map(|seen| seen.digest), Some(drop.digest));
+    assert_eq!(prompt_anywhere(&mut first, book), None);
+    assert_eq!(observe(&mut world, &mut first), Ok(Verdict::Repeat));
     assert_eq!(observe(&mut world, &mut observed), Ok(Verdict::Dropped));
-    assert_eq!(reconcile(&mut world, &mut observed), choice);
+    assert_eq!(reconcile(&mut world, &mut observed), Ok(None));
     assert_eq!(observe(&mut world, &mut late), Ok(Verdict::Dropped));
+
+    assert_eq!(reconcile(&mut world, &mut over), Ok(Some(Settle::Kept)));
+    let mine = aside(&mut world, |world| {
+        let upload = world
+            .b(&mut over, 1)
+            .upload(&mut fresh(4), &book, &locator(1));
+        assert_eq!(upload, Ok(Some(Settle::Confirmed)));
+        world.record(&book).unwrap()
+    });
+    assert_eq!(mine.revision, drop.revision + 1);
+
     world.write(book, &locator(0), 3);
     for roster in [&mut late, &mut first, &mut observed] {
-        assert_eq!(reconcile(&mut world, roster), choice);
+        assert_eq!(reconcile(&mut world, roster), Ok(None));
     }
     let journals = [first, observed, late].map(|mut roster| {
         assert_eq!(observe(&mut world, &mut roster), Ok(Verdict::Successor));
         world.b(&mut roster, 1).journal(&book).unwrap()
     });
-    assert_eq!(journals[0].intent(), intent.intent());
-    assert_eq!(journals[0].rival(), None);
-    assert_eq!(
-        journals[0].observed().map(|seen| seen.digest),
-        world.record(&book).map(|record| record.digest)
-    );
+    assert_eq!((journals[0].intent(), journals[0].rival()), (None, None));
+    let reupload = world.record(&book).unwrap();
+    let offered = journals[0]
+        .offer()
+        .map(|offer| offer.candidate.record.digest);
+    assert_eq!(offered, Some(reupload.digest));
     assert!(
         journals.iter().all(|journal| *journal == journals[0]),
         "{journals:#?}"
     );
-    // The rotation starts a new request log: only A's re-upload was sent.
-    let reupload = world.record(&book).unwrap().envelope;
-    assert_eq!(world.sent(), [reupload]);
+    // The rotation starts a new request log: only the fourth copy's upload,
+    // since put back, and A's re-upload were sent.
+    assert_eq!(world.sent(), [mine.envelope, reupload.envelope]);
+}
+
+/// Answer `book`'s prompt over a text model that places any locator.
+fn answer_anywhere(roster: &mut DurableRoster, book: Id, approve: bool) {
+    let mut reader = Reader { roster };
+    let token = reader.prompt(&book, &mut Anywhere).unwrap().unwrap().token;
+    let answered = reader.answer(&book, token, approve, &mut Anywhere, &Store::default());
+    assert_eq!(answered, Ok(true));
+}
+
+/// The prompt for `book` over a text model that places any locator.
+fn prompt_anywhere(roster: &mut DurableRoster, book: Id) -> Option<Shown> {
+    let prompt = Reader { roster }.prompt(&book, &mut Anywhere).unwrap();
+    prompt.map(|prompt| Shown {
+        position: prompt.position,
+        approximate: prompt.labels.approximate,
+        gap: prompt.labels.gap,
+        choice: prompt.labels.choice,
+    })
 }
 
 // TEST-S6-02 and TEST-S6-04. A competing edit, before or after a rotation,
-// and a signed drop of the base go to reader choice; nothing is sent, and
-// the competing edit is held beside the unmoved observation. The drop
-// needs no copy: the adopted chain keeps it. A withheld record or an
-// unreachable chain leaves the intent unconfirmed.
+// goes to reader choice; nothing is sent, and the competing edit is held
+// beside the unmoved observation. A signed drop offers nothing to choose,
+// whether of the base or of an edit over it that only the Hub's drop proof
+// shows: the reader's position stays, the upload clears and the
+// observation moves to the drop. A withheld record or an unreachable chain
+// leaves the intent unconfirmed.
 #[test]
 fn competing_records_and_missing_evidence_keep_the_intent() {
-    let [same, edited, dropped, withheld, ..] = BOOKS;
+    let [same, edited, dropped, withheld, crossed, ..] = BOOKS;
     let mut world = World::new();
     world.add(C, 7);
     let (_dir, mut roster) = world.reader();
-    for (seed, book) in [same, edited, dropped, withheld].into_iter().enumerate() {
+    for (seed, book) in [same, edited, dropped, withheld, crossed]
+        .into_iter()
+        .enumerate()
+    {
         world.write(book, &locator(0), seed as u64);
         assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+        answer_anywhere(&mut roster, book, false);
         world.fault(Operation::RecordCas, 4, 0);
         let upload = world
             .b(&mut roster, 0)
@@ -778,6 +832,7 @@ fn competing_records_and_missing_evidence_keep_the_intent() {
     let journals = BOOKS.map(|book| world.b(&mut roster, 0).journal(&book).unwrap());
     world.write(same, &locator(1), 20);
     world.write(edited, &locator(1), 21);
+    world.write(crossed, &locator(1), 22);
     let sent = world.sent().len();
     assert_eq!(
         world.b(&mut roster, 0).reconcile(&mut fresh(1), &same),
@@ -785,7 +840,7 @@ fn competing_records_and_missing_evidence_keep_the_intent() {
     );
     assert_eq!(world.sent().len(), sent);
 
-    world.remove(C, &BOOKS, &[dropped]);
+    world.remove(C, &BOOKS, &[dropped, crossed]);
     world.withhold(&withheld, &BOOKS);
     let reconcile = |world: &mut World, roster: &mut DurableRoster, book| {
         world.b(roster, 1).reconcile(&mut fresh(2), &book)
@@ -796,11 +851,15 @@ fn competing_records_and_missing_evidence_keep_the_intent() {
     );
     assert_eq!(
         reconcile(&mut world, &mut roster, dropped),
-        Ok(Some(Settle::Choice))
+        Ok(Some(Settle::Kept))
     );
     assert_eq!(
         reconcile(&mut world, &mut roster, withheld),
         Ok(Some(Settle::Unconfirmed))
+    );
+    assert_eq!(
+        reconcile(&mut world, &mut roster, crossed),
+        Ok(Some(Settle::Kept))
     );
     // A failed read takes no signed evidence away: A's migrated edit still
     // competes, and only the undecided book reports the failure.
@@ -815,8 +874,19 @@ fn competing_records_and_missing_evidence_keep_the_intent() {
         Err(Error::Pending)
     );
     assert!(world.sent().is_empty());
+    // Past the skipped edit the observation stays where it was.
+    let drop = world.record(&dropped).map(|record| record.digest);
+    let observed = |book: usize| journals[book].observed().map(|seen| seen.digest);
+    for (book, at) in [(dropped, drop), (crossed, observed(4))] {
+        let kept = world.b(&mut roster, 1).journal(&book).unwrap();
+        assert_eq!(kept.observed().map(|seen| seen.digest), at);
+        assert_eq!(kept.intent(), None);
+    }
     for (book, journal) in BOOKS.iter().zip(&journals) {
         let now = world.b(&mut roster, 1).journal(book).unwrap();
+        if [dropped, crossed].contains(book) {
+            continue;
+        }
         assert_eq!(
             (now.observed(), now.intent()),
             (journal.observed(), journal.intent())
@@ -906,8 +976,9 @@ fn records_citing_newer_state_are_judged_after_adoption() {
 // confirms from the signed source. One the Hub never saw reseals at the
 // first revision on verified absence: a cut after its journal replacement
 // retries those bytes, a cut before it reseals afresh. A competing creation
-// migrated by the rotation or a signed drop goes to reader choice. An
-// unreachable chain leaves the intent unconfirmed.
+// migrated by the rotation goes to reader choice; a signed drop of it
+// leaves nothing to choose, so the upload clears and the observation moves
+// to the drop. An unreachable chain leaves the intent unconfirmed.
 #[test]
 fn first_uploads_across_a_removal() {
     let [accepted, absent, created, dropped, unreachable, cut] = BOOKS;
@@ -988,8 +1059,11 @@ fn first_uploads_across_a_removal() {
     );
     assert_eq!(
         reconcile(&mut world, &mut roster, dropped),
-        Ok(Some(Settle::Choice))
+        Ok(Some(Settle::Kept))
     );
+    let kept = world.b(&mut roster, 1).journal(&dropped).unwrap();
+    let drop = world.record(&dropped).map(|record| record.digest);
+    assert_eq!(kept.observed().map(|seen| seen.digest), drop);
     world.fault(Operation::RosterRead, 4, 0);
     assert_eq!(
         reconcile(&mut world, &mut roster, unreachable),
@@ -1170,6 +1244,7 @@ fn an_upload_over_an_older_epoch_observation_is_refused() {
     let (dir, mut roster) = world.reader();
     world.write(book, &locator(0), 1);
     assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    answer_anywhere(&mut roster, book, false);
     world.remove(C, &BOOKS, &[]);
     assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
     let old = fs::read(journal_path(&dir, &book)).unwrap();
@@ -1249,6 +1324,7 @@ fn an_unconfirmed_journal_sends_nothing_until_reopened() {
     let (dir, mut roster) = world.reader();
     world.write(book, &locator(0), 1);
     assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    answer_anywhere(&mut roster, book, false);
     world.fault(Operation::RecordCas, 4, 0);
     let upload = world
         .b(&mut roster, 0)
@@ -1280,10 +1356,12 @@ fn an_unconfirmed_journal_sends_nothing_until_reopened() {
 // adopted manifests. With no observation, a signed drop stands for the
 // record: observe shows it, and the upload is a re-upload over it, never a
 // first revision; it confirms once the Hub serves the drop again. A
-// withheld replacement is no absence: observe stops, upload asks for an
-// observation, and a saved first upload under a signed competing creation
-// goes to reader choice with nothing sent. A book no manifest lists still
-// uploads at the first revision.
+// withheld replacement is no absence: observe stops and upload asks for an
+// observation. A saved first upload under a signed competing creation the
+// Hub withholds keeps its intent unconfirmed with nothing sent: the
+// creation is not in hand to choose, and once the Hub serves it, it is
+// offered as the choice. A book no manifest lists still uploads at the
+// first revision.
 #[test]
 fn absence_is_judged_against_the_adopted_manifests() {
     let [dropped, migrated, unlisted, saved_first, ..] = BOOKS;
@@ -1295,12 +1373,13 @@ fn absence_is_judged_against_the_adopted_manifests() {
         .b(&mut roster, 0)
         .upload(&mut fresh(1), &saved_first, &locator(1));
     assert_eq!(upload, Err(Error::Pending));
-    let journal = world.b(&mut roster, 0).journal(&saved_first).unwrap();
     world.write(saved_first, &locator(0), 7);
     world.write(dropped, &locator(0), 1);
     world.write(migrated, &locator(0), 2);
     world.remove(C, &BOOKS, &[dropped]);
     let drop = world.record(&dropped).unwrap();
+    let creation = world.record(&saved_first).unwrap();
+    let held = world.b(&mut roster, 0).journal(&saved_first).unwrap();
     assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
     world.republish(Vec::new());
 
@@ -1349,18 +1428,26 @@ fn absence_is_judged_against_the_adopted_manifests() {
         world
             .b(&mut roster, 1)
             .reconcile(&mut fresh(7), &saved_first),
-        Ok(Some(Settle::Choice))
+        Ok(Some(Settle::Unconfirmed))
     );
     assert_eq!(world.sent().len(), sent);
-    assert_eq!(
-        world.b(&mut roster, 1).journal(&saved_first).unwrap(),
-        journal
-    );
+    assert_eq!(world.b(&mut roster, 1).journal(&saved_first).unwrap(), held);
     let upload = world
         .b(&mut roster, 1)
         .upload(&mut fresh(6), &unlisted, &locator(1));
     assert_eq!(upload, Ok(Some(Settle::Confirmed)));
     assert_eq!(world.record(&unlisted).unwrap().revision, 1);
+
+    world
+        .net
+        .store(|tx| tx.save_record(collection, saved_first, creation));
+    assert_eq!(
+        world
+            .b(&mut roster, 1)
+            .reconcile(&mut fresh(8), &saved_first),
+        Ok(Some(Settle::Choice))
+    );
+    assert!(prompt_anywhere(&mut roster, saved_first).is_some_and(|shown| shown.choice));
 }
 
 // A chain reply must end at the pinned head: the first add served twice is
@@ -1766,6 +1853,7 @@ fn a_conflicting_first_edge_stops_a_reseal() {
     world.write(book, &locator(0), 1);
     let first = world.record(&book).unwrap();
     assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    answer_anywhere(&mut roster, book, false);
     world.fault(Operation::RecordCas, 4, 0);
     let upload = world
         .b(&mut roster, 0)
@@ -1915,6 +2003,7 @@ fn a_migration_past_a_gap_does_not_confirm_an_unsent_upload() {
     let (_dir, mut roster) = world.reader();
     world.write(book, &locator(0), 1);
     assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    answer_anywhere(&mut roster, book, false);
     world.fault(Operation::RecordCas, 4, 0);
     let upload = world
         .b(&mut roster, 0)
@@ -1992,7 +2081,8 @@ fn a_gap_does_not_mask_a_conflicting_record() {
 // SPEC-REPLAY-3 rule 4 from signed evidence alone. B's upload over rev 1
 // never arrived; a rotation dropped rev 1, A re-uploaded, and a second
 // rotation migrated that. The Hub withholds the copy, but the signed drop
-// of B's base already makes it the reader's choice.
+// of B's base already settles it: nothing to choose, so the upload clears
+// with no send and the observation moves to the drop.
 #[test]
 fn a_signed_drop_of_the_base_needs_no_live_record() {
     let book = BOOKS[0];
@@ -2001,12 +2091,14 @@ fn a_signed_drop_of_the_base_needs_no_live_record() {
     let (_dir, mut roster) = world.reader();
     world.write(book, &locator(0), 1);
     assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+    answer_anywhere(&mut roster, book, false);
     world.fault(Operation::RecordCas, 4, 0);
     let upload = world
         .b(&mut roster, 0)
         .upload(&mut fresh(2), &book, &locator(1));
     assert_eq!(upload, Err(Error::Pending));
     world.remove(C, &BOOKS, &[book]);
+    let drop = world.record(&book).unwrap().digest;
     world.add(C, 7);
     world.write(book, &locator(0), 3);
     world.remove(C, &BOOKS, &[]);
@@ -2016,9 +2108,12 @@ fn a_signed_drop_of_the_base_needs_no_live_record() {
     let sent = world.sent().len();
     assert_eq!(
         world.b(&mut roster, 2).reconcile(&mut fresh(4), &book),
-        Ok(Some(Settle::Choice))
+        Ok(Some(Settle::Kept))
     );
     assert_eq!(world.sent().len(), sent);
+    let journal = world.b(&mut roster, 2).journal(&book).unwrap();
+    assert_eq!(journal.intent(), None);
+    assert_eq!(journal.observed().map(|seen| seen.digest), Some(drop));
 }
 
 // A Hub behind the pin proves no absence, but takes no evidence away: the
@@ -2140,9 +2235,10 @@ fn an_observed_upload_confirms_after_a_later_edit() {
 
 // SPEC-REPLAY-3 rule 4 from signed evidence alone. B's first upload never
 // reached the Hub, A created another rev 1, and a rotation signed its
-// drop. With every roster read failing, the adopted drop still makes it
-// the reader's choice, as when the Hub serves it. Without a signed entry
-// the same failure leaves the intent unconfirmed.
+// drop. With every roster read failing, the adopted drop still settles it
+// with nothing to choose: the reader's position is kept, the upload clears
+// with no send and the observation moves to the drop. Without a signed
+// entry the same failure leaves the intent unconfirmed.
 #[test]
 fn a_signed_drop_under_a_first_upload_needs_no_read() {
     let [book, unlisted, ..] = BOOKS;
@@ -2159,6 +2255,7 @@ fn a_signed_drop_under_a_first_upload_needs_no_read() {
     world.fault(Operation::RecordCas, 0, 0);
     world.write(book, &locator(0), 2);
     world.remove(C, &BOOKS, &[book]);
+    let drop = world.record(&book).map(|record| record.digest);
     assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
     let sent = world.sent().len();
     let reconcile = |world: &mut World, roster: &mut DurableRoster, book| {
@@ -2167,23 +2264,98 @@ fn a_signed_drop_under_a_first_upload_needs_no_read() {
     world.fault(Operation::RosterRead, 4, 0);
     assert_eq!(
         reconcile(&mut world, &mut roster, book),
-        Ok(Some(Settle::Choice))
+        Ok(Some(Settle::Kept))
     );
+    let kept = world.b(&mut roster, 1).journal(&book).unwrap();
+    assert_eq!(kept.observed().map(|seen| seen.digest), drop);
     world.fault(Operation::RosterRead, 4, 0);
     assert_eq!(
         reconcile(&mut world, &mut roster, unlisted),
         Err(Error::Pending)
     );
-    world.fault(Operation::RosterRead, 0, 0);
+    assert_eq!(world.sent().len(), sent);
+    for (book, saved) in [(book, false), (unlisted, true)] {
+        let journal = world.b(&mut roster, 1).journal(&book).unwrap();
+        assert_eq!(journal.intent().is_some(), saved);
+    }
+}
+
+// SPEC-REPLAY-3 rule 4: a first upload decides on the book's signed path,
+// as an upload over a base decides on the base's walk. B's first upload
+// never reached the Hub; A created rev 1, a rotation dropped it and A
+// wrote over the drop. Whether B reads A's record, the read fails or B
+// holds only the retired key, the drop keeps the reader's position and is
+// observed, and the next observe offers A's record.
+#[test]
+fn a_first_upload_decides_on_the_signed_path() {
+    let book = BOOKS[0];
+    for (epoch, unread) in [(1, false), (1, true), (0, false)] {
+        let mut world = World::new();
+        world.add(C, 7);
+        let (_dir, mut roster) = world.reader();
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload = world
+            .b(&mut roster, 0)
+            .upload(&mut fresh(1), &book, &locator(1));
+        assert_eq!(upload, Err(Error::Pending));
+        world.fault(Operation::RecordCas, 0, 0);
+        world.write(book, &locator(0), 2);
+        world.remove(C, &BOOKS, &[book]);
+        let drop = world.record(&book).map(|record| record.digest);
+        world.write(book, &locator(1), 3);
+        assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+        if unread {
+            world.fault(Operation::RecordRead, 4, 0);
+        }
+        let sent = world.sent().len();
+        assert_eq!(
+            world.b(&mut roster, epoch).reconcile(&mut fresh(4), &book),
+            Ok(Some(Settle::Kept)),
+            "epoch {epoch}, unread {unread}"
+        );
+        assert_eq!(world.sent().len(), sent);
+        let kept = world.b(&mut roster, 1).journal(&book).unwrap();
+        assert_eq!(kept.observed().map(|seen| seen.digest), drop);
+        assert!(kept.intent().is_none() && kept.rival().is_none());
+        world.fault(Operation::RecordRead, 0, 0);
+        assert_eq!(
+            world.b(&mut roster, 1).observe(&book),
+            Ok(Verdict::Successor)
+        );
+    }
+}
+
+// The same walk decides past a gap: a rotation migrated A's rev 1, A wrote
+// over the copy, and a second rotation dropped A's record. The drop keeps
+// the reader's position, but a drop past a gap is never observed, so the
+// observation stays unset.
+#[test]
+fn a_first_upload_observes_no_drop_past_a_gap() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (_dir, mut roster) = world.reader();
+    world.fault(Operation::RecordCas, 4, 0);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(1), &book, &locator(1));
+    assert_eq!(upload, Err(Error::Pending));
+    world.fault(Operation::RecordCas, 0, 0);
+    world.write(book, &locator(0), 2);
+    world.add(X, 9);
+    world.remove(C, &BOOKS, &[]);
+    world.write(book, &locator(1), 3);
+    world.remove(X, &BOOKS, &[book]);
+    assert_eq!(world.b(&mut roster, 0).catch_up(), Ok(()));
+    let sent = world.sent().len();
     assert_eq!(
-        reconcile(&mut world, &mut roster, book),
-        Ok(Some(Settle::Choice))
+        world.b(&mut roster, 2).reconcile(&mut fresh(4), &book),
+        Ok(Some(Settle::Kept))
     );
     assert_eq!(world.sent().len(), sent);
-    for book in [book, unlisted] {
-        let journal = world.b(&mut roster, 1).journal(&book).unwrap();
-        assert!(journal.intent().is_some());
-    }
+    let kept = world.b(&mut roster, 2).journal(&book).unwrap();
+    assert_eq!(kept.observed(), None);
+    assert!(kept.intent().is_none() && kept.rival().is_none());
 }
 
 // SPEC-REPLAY-1: a fork stops sync before any record read. B pins its
@@ -2422,6 +2594,7 @@ fn a_verified_rival_holds_the_upload_after_it_disappears() {
         world.write(book, &locator(0), 1);
         let base = world.record(&book).unwrap();
         assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::New));
+        answer_anywhere(&mut roster, book, false);
         world.fault(Operation::RecordCas, 4, 0);
         let upload = world
             .b(&mut roster, 0)
@@ -2750,6 +2923,21 @@ impl History {
             at = self.records.get(&digest)?.base;
         }
         Some(path)
+    }
+
+    /// Whether signed edges alone lead to `to` from `from`, from one of B's
+    /// own uploads, which B observes by itself, or with no observation from
+    /// the book's earliest signed entry. Past a gap the skipped records may
+    /// be another history (SPEC-REPLAY-1).
+    fn unbroken(&self, to: Hash, from: Option<Hash>, own: &HashSet<Hash>) -> bool {
+        let mut at = to;
+        while let Some(sig) = self.signed.iter().find(|sig| sig.out == at) {
+            at = sig.source;
+            if Some(at) == from || own.contains(&at) {
+                return true;
+            }
+        }
+        from.is_none() && self.signed.first().is_some_and(|sig| sig.source == at)
     }
 
     /// An automatic send's base is the observation while no rotation B
@@ -3106,7 +3294,7 @@ fn drain(
     dir: &Scratch,
     history: &mut History,
     verified: &Verified,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     let (book, epoch) = (history.book, world.epoch());
     let mut verified = verified.clone();
     fork(world, dir, |world, (roster, path)| {
@@ -3123,7 +3311,7 @@ fn drain(
             verified.take(history, &seen)?;
             done = Some(result);
             if journal(world, roster, &book).intent().is_none() {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let journal = journal(world, roster, &book);
@@ -3137,7 +3325,77 @@ fn drain(
         if done != Some(Done::Settled(Ok(Some(Settle::Choice)))) {
             return Err(format!("an honest Hub kept an upload as {done:?}"));
         }
-        Ok(true)
+        // Property 5: the choice has its prompt, and one answer plus one
+        // boot leave nothing stuck.
+        let approve = upload[0].is_multiple_of(2);
+        let mut reader = Reader {
+            roster: &mut *roster,
+        };
+        let prompt = reader.prompt(&book, &mut Anywhere);
+        let Ok(Some(prompt)) = prompt
+            .as_ref()
+            .map(|prompt| prompt.filter(|prompt| prompt.labels.choice))
+        else {
+            return Err(format!("a choice without its prompt: {prompt:?}"));
+        };
+        let mut progress = Store::default();
+        let answered = reader.answer(&book, prompt.token, approve, &mut Anywhere, &progress);
+        let booted = reader.boot(&book, &mut Anywhere, &mut progress);
+        let applied = if approve { Boot::Applied } else { Boot::Idle };
+        if (answered, booted) != (Ok(true), Ok(applied)) {
+            return Err(format!("the answer and boot: {answered:?} {booted:?}"));
+        }
+        let settled = Reader {
+            roster: &mut *roster,
+        }
+        .journal(&book)
+        .map_err(|error| format!("{error:?}"))?;
+        if settled.intent().is_some() || settled.rival().is_some() || settled.staged().is_some() {
+            return Err(format!("an answer and a boot left it stuck: {settled:?}"));
+        }
+        let (done, _) = run(world, (&mut *roster, path), book, epoch, Act::Upload, 9);
+        if done == Done::Settled(Err(Error::Pending)) {
+            return Err("uploads stayed blocked after the answer".into());
+        }
+        Ok(Some(approve))
+    })
+}
+
+/// Property 5 (I1) on a copy of B: a boot, an answer to any prompt and
+/// another boot leave no offer, stage or rival, and with no upload saved,
+/// uploads run again.
+fn exit(world: &mut World, dir: &Scratch, book: Id, progress: &Store) -> Result<(), String> {
+    let epoch = world.epoch();
+    fork(world, dir, |world, (roster, path)| {
+        let mut progress = progress.clone();
+        let mut reader = Reader {
+            roster: &mut *roster,
+        };
+        let booted = reader.boot(&book, &mut Anywhere, &mut progress);
+        let prompt = reader.prompt(&book, &mut Anywhere);
+        let prompt = prompt.map_err(|error| format!("prompt after {booted:?}: {error:?}"))?;
+        if let Some(prompt) = prompt {
+            let approve = prompt.position.offset.is_multiple_of(2);
+            let answered = reader.answer(&book, prompt.token, approve, &mut Anywhere, &progress);
+            if answered != Ok(true) {
+                return Err(format!("the answer: {answered:?}"));
+            }
+        }
+        let booted = reader.boot(&book, &mut Anywhere, &mut progress);
+        if !matches!(booted, Ok(Boot::Idle | Boot::Applied | Boot::Kept)) {
+            return Err(format!("the boot: {booted:?}"));
+        }
+        let settled = journal(world, roster, &book);
+        if settled.offer().is_some() || settled.staged().is_some() || settled.rival().is_some() {
+            return Err(format!("still waiting: {settled:?}"));
+        }
+        if settled.intent().is_none() {
+            let (done, _) = run(world, (&mut *roster, path), book, epoch, Act::Upload, 9);
+            if done == Done::Settled(Err(Error::Pending)) {
+                return Err("uploads stayed blocked".into());
+            }
+        }
+        Ok(())
     })
 }
 
@@ -3245,7 +3503,7 @@ fn the_model_refuses_what_the_walk_refuses() {
 }
 
 /// Every case the generator must reach.
-const CASES: [&str; 28] = [
+const CASES: [&str; 37] = [
     "reseal",
     "reseal over a standing drop",
     "Hub behind",
@@ -3274,6 +3532,15 @@ const CASES: [&str; 28] = [
     "a refused reply leaves the journal as it was",
     "a refused reply in reconcile",
     "other order over an unobserved drop of the base",
+    "kept mine over a signed drop",
+    "kept mine past a skipped edit",
+    "a record held back behind a rival",
+    "choice approved and applied",
+    "choice declined",
+    "an upload waits for the reader",
+    "an offer waits beside a stage",
+    "the reader boot applies",
+    "a refused reply keeps the upload",
 ];
 
 // A model check of SPEC-REPLAY-1 and 3 as safety properties over the true
@@ -3284,19 +3551,22 @@ const CASES: [&str; 28] = [
 // between B's requests, withheld reads, a Hub behind B's pin or failing
 // roster reads, a Hub that loses the record or rolls back (even right
 // after B's send), stale content keys, B rebooting or forgetting a book,
-// and two first revisions before B reads. After each step:
+// two first revisions before B reads, and the reader answering prompts
+// and booting. After each step:
 // 1. B never sends over a record verified since sealing outside the
 //    send's own history, and gives `Choice` only over a verified record it
 //    cannot place on the upload's line. A held rival lies off that line,
-//    and it and its upload never change, as only the reader's choice
+//    and it and its upload never change, as only the reader's answer
 //    clears them.
 // 2. No saved upload survives a step after B verified its acceptance,
 //    unless a rival holds it; an intent clears only once the Hub committed
 //    it, and a confirmation clears it; the observation only moves to a
-//    descendant without skipping a drop; every send is over the
+//    descendant without skipping a drop, answered or not, and to a drop
+//    only along an unbroken signed path; every send is over the
 //    observation or its migrated copy; an honest Hub draws no stop, a
 //    stop saves nothing from the reply it refuses, whichever action read
-//    it, and a cleared intent rests on acceptance B verified.
+//    it (its upload stays unless B verified its acceptance), and a cleared
+//    intent rests on acceptance B verified.
 // 3. Over a few clean steps, a copy of B that observes before each
 //    reconcile sends and keeps the same, rival included; one that
 //    reconciles before each observation and sends nothing keeps the same,
@@ -3304,6 +3574,15 @@ const CASES: [&str; 28] = [
 // 4. While the Hub has been honest, a copy of B with the head's key
 //    settles every upload within three passes, or gives `Choice` over a
 //    competing record the Hub held or one it cannot place.
+// 5. (I1) Every state has an exit: one boot, an answer to any prompt and
+//    another boot leave no offer, rival or stage, and with no upload saved,
+//    uploads run again. A `Choice` always has its prompt. An intent that
+//    clears without acceptance or an answer rests on a signed drop B
+//    adopted since sealing, over a record B cannot place, with no rival.
+// 6. (I2) No verified newer record is lost: the observation never moves
+//    past a record B opened live with a position of its own unless the
+//    reader answered it or a later record on its line, or it still waits.
+//    What B sealed itself, migrated copies and drops carry none.
 // Each listed case must come up. The rival checks of 1 and 3 hold only
 // while the Hub has been honest here; `strict` keeps them on after it
 // misbehaves.
@@ -3404,6 +3683,13 @@ fn scenario(seed: u64, strict: bool) -> Reached {
     let mut rotations = 0;
     let mut advances = 0;
     let mut honest = true;
+    // Property 6, per book: what the reader answered, and what B opened
+    // live and sealed.
+    let mut answered: [HashSet<Hash>; 2] = Default::default();
+    let mut opened: [HashSet<Hash>; 2] = Default::default();
+    // The reader's durable progress, per book.
+    let mut progress: [Store; 2] = Default::default();
+    let mut own: [HashSet<Hash>; 2] = Default::default();
     let mut reached = Reached::new();
     let mut reach = |case: &'static str, now: bool| {
         if now {
@@ -3416,22 +3702,30 @@ fn scenario(seed: u64, strict: bool) -> Reached {
     // rotation migrates its base, an accepted upload with its reply lost
     // that A then edits over (before or after B observes it), a held rival
     // whose record a Hub rolls back or loses, an upload over a standing
-    // drop that a later rotation carries, and an unsent upload whose base a
-    // rotation drops before B observes it. Past the random picks: 16 B
-    // observes, 17 B uploads and every send fails, 18 a rotation keeps the
-    // books, 19 B reconciles, 21 B uploads and every reply is lost, 23 a
-    // rotation drops the first book.
-    let opening: &[u64] = match rng.below(10) {
+    // drop that a later rotation carries, an unsent upload whose base a
+    // rotation drops before B observes it, and one whose base A edits
+    // before a rotation drops the book. The reader answers each offer
+    // before B uploads. Past the random picks: 16 B observes, 17 B uploads
+    // and every send fails, 18 a rotation keeps the books, 19 B reconciles,
+    // 21 B uploads and every reply is lost, 23 a rotation drops the first
+    // book, 24 the reader declines the offer and 25 approves it, and 26 the
+    // reader boots.
+    let opening: &[u64] = match rng.below(13) {
         0 => &[0, 16],
         1 => &[0],
         2 => &[0, 15, 0],
-        3 => &[0, 16, 17, 18, 19],
-        4 => &[0, 16, 21, 0, 19],
-        5 => &[0, 16, 21, 16, 0, 16, 19],
-        6 => &[0, 16, 17, 0, 19, 14, 19],
-        7 => &[0, 16, 17, 0, 19, 15, 19],
-        8 => &[0, 16, 23, 16, 17, 18, 19],
-        _ => &[0, 16, 17, 23, 19],
+        3 => &[0, 16, 24, 17, 18, 19],
+        4 => &[0, 16, 24, 21, 0, 19],
+        5 => &[0, 16, 24, 21, 16, 0, 16, 19],
+        6 => &[0, 16, 24, 17, 0, 19, 14, 19],
+        7 => &[0, 16, 24, 17, 0, 19, 15, 19],
+        8 => &[0, 16, 24, 23, 16, 17, 18, 19],
+        9 => &[0, 16, 24, 17, 0, 23, 19],
+        // A first upload under A's rev 1, then a drop and A's next record,
+        // or a migration, A's next record and a drop past the gap.
+        10 => &[17, 0, 23, 0, 19, 24],
+        11 => &[17, 0, 18, 0, 23, 19],
+        _ => &[0, 16, 24, 17, 23, 19],
     };
     let mut adopted = 0;
     for index in 0..20 {
@@ -3455,18 +3749,21 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         }
         let before = journal(&mut world, &mut roster, &book);
         let seen = before.observed().map(|seen| seen.digest);
-        let pick = scripted.unwrap_or_else(|| match rng.below(16) {
+        let pick = scripted.unwrap_or_else(|| match rng.below(19) {
             0..=2 => 0,
             3..=8 => 2,
             9 => 20,
             10..=12 => 11,
             13 => 14,
             14 => 15,
-            _ => 22,
+            15 => 22,
+            16 | 17 => 24 + rng.below(2),
+            _ => 26,
         });
         let mut seen_now = Vec::new();
         let mut done_now = None;
         let mut act_now = None;
+        let mut answered_now = None;
         let step = match pick {
             0..=1 => {
                 world.write(book, &locator(rng.below(2) as usize), rng.below(1 << 32));
@@ -3799,9 +4096,56 @@ fn scenario(seed: u64, strict: bool) -> Reached {
                 honest = false;
                 format!("Hub loses book {b}")
             }
+            pick @ (24 | 25) => {
+                if shadow.as_ref().is_some_and(|shadow| shadow.book == b) {
+                    shadow = None;
+                }
+                let approve = pick == 25;
+                let mut reader = Reader {
+                    roster: &mut roster,
+                };
+                let prompt = reader.prompt(&book, &mut Anywhere);
+                let prompt = prompt
+                    .unwrap_or_else(|error| broken(seed, &log, &format!("prompt: {error:?}")));
+                let Some(prompt) = prompt else {
+                    continue;
+                };
+                let token = prompt.token;
+                let taken = reader.answer(&book, token, approve, &mut Anywhere, &progress[b]);
+                if taken != Ok(true) {
+                    broken(seed, &log, &format!("the answer: {taken:?}"));
+                }
+                answered_now = before.offer().map(|offer| offer.candidate.record.digest);
+                answered[b].extend(answered_now);
+                let choice = if prompt.labels.choice {
+                    "choice"
+                } else {
+                    "offer"
+                };
+                let answer = if approve { "approves" } else { "declines" };
+                format!("the reader {answer} the {choice} on book {b}")
+            }
+            26 => {
+                if shadow.as_ref().is_some_and(|shadow| shadow.book == b) {
+                    shadow = None;
+                }
+                let booted = Reader {
+                    roster: &mut roster,
+                }
+                .boot(&book, &mut Anywhere, &mut progress[b]);
+                let booted =
+                    booted.unwrap_or_else(|error| broken(seed, &log, &format!("boot: {error:?}")));
+                if booted == Boot::Idle {
+                    continue;
+                }
+                reach("the reader boot applies", booted == Boot::Applied);
+                format!("the reader boots book {b}: {booted:?}")
+            }
             // A fresh reader on B's adopted chain: no observation, no intent.
             20 => {
                 let _ = fs::remove_file(journal_path(&dir, &book));
+                // What it opened and sealed goes with it.
+                (opened[b], own[b], verifieds[b].read) = Default::default();
                 if shadow.as_ref().is_some_and(|shadow| shadow.book == b) {
                     shadow = None;
                 }
@@ -3833,6 +4177,22 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         check(verified.take(history, &seen_now), &log);
         let sent = sends(&seen_now);
         let after = journal(&mut world, &mut roster, &book);
+        opened[b].extend(verified.read.iter().copied());
+        let sealed = [before.intent(), after.intent()].into_iter().flatten();
+        let sealed = sealed.map(|intent| &intent.envelope);
+        own[b].extend(
+            sent.iter()
+                .map(|(envelope, _)| envelope)
+                .chain(sealed)
+                .map(|envelope| sha256(envelope)),
+        );
+        let waiting = [after.offer().map(|offer| &offer.candidate)]
+            .into_iter()
+            .chain([after.staged().map(|stage| &stage.candidate)]);
+        let waiting: Vec<_> = waiting
+            .flatten()
+            .map(|candidate| candidate.record.digest)
+            .collect();
         for (envelope, epoch) in &sent {
             let digest = history.learn(envelope);
             let base = history.records[&digest].base;
@@ -3850,12 +4210,29 @@ fn scenario(seed: u64, strict: bool) -> Reached {
             let dropped = base.is_some_and(|base| history.records[&base].dropped);
             reach("reseal over a standing drop", resealed && dropped);
         }
+        // Property 5 (I1): whatever the state, one boot, one answer and
+        // another boot leave nothing waiting.
+        if let Err(why) = exit(&mut world, &dir, book, &progress[b]) {
+            broken(seed, &log, &format!("no exit: {why}"));
+        }
         if pick == 20 {
             continue;
         }
+        let chose = answered_now.is_some();
+        reach(
+            "an upload waits for the reader",
+            act_now == Some(Act::Upload)
+                && done_now == Some(Done::Settled(Err(Error::Pending)))
+                && (before.offer().is_some() || before.staged().is_some()),
+        );
+        reach(
+            "an offer waits beside a stage",
+            after.offer().is_some() && after.staged().is_some(),
+        );
         // Property 1, the held rival: it and its upload clear only by the
         // reader's choice, whatever the Hub serves or confirms.
         if before.rival().is_some()
+            && !chose
             && (before.rival(), before.intent()) != (after.rival(), after.intent())
         {
             broken(seed, &log, "a held rival or its upload changed");
@@ -3889,8 +4266,9 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         // SPEC-REPLAY-1: a stop refuses the reply, whichever action read
         // it. The journal keeps only what signed evidence proves about B's
         // own upload, its confirmation and its observation on the upload's
-        // own line, and a reseal that does not build on the refused record
-        // (after a refused absence, one over a base).
+        // own line, a reseal that does not build on the refused record
+        // (after a refused absence, one over a base), and an upload's first
+        // seal, saved before its first read.
         let refused = seen_now
             .iter()
             .rev()
@@ -3915,10 +4293,24 @@ fn scenario(seed: u64, strict: bool) -> Reached {
                 .map(|upload| history.line(upload))
                 .unwrap_or_default();
             let observed = after.observed().map(|seen| seen.digest);
+            let epoch = epoch_of(&roster);
+            // Only B's own confirmation clears its upload over a refusal.
+            let cleared = after.intent().is_none()
+                && last.is_some_and(|envelope| {
+                    let upload = history.learn(envelope);
+                    !history.proves(verified, epoch, upload)
+                });
             if after.rival() != before.rival()
+                || cleared
                 || (observed != seen && !observed.is_some_and(|seen| own.contains(&seen)))
                 || after.intent().is_some_and(|intent| {
+                    let first = act_now == Some(Act::Upload)
+                        && before.intent().is_none()
+                        && sent
+                            .first()
+                            .is_none_or(|(envelope, _)| *envelope == intent.envelope);
                     Some(intent) != before.intent()
+                        && !first
                         && (stopped || {
                             let upload = history.learn(&intent.envelope);
                             refused == Some(history.records[&upload].base)
@@ -3935,17 +4327,41 @@ fn scenario(seed: u64, strict: bool) -> Reached {
                 "a refused reply in reconcile",
                 act_now == Some(Act::Reconcile),
             );
+            reach(
+                "a refused reply keeps the upload",
+                before.intent().is_some() && after.intent() == before.intent(),
+            );
         }
         // A cleared intent rests on what B verified, never on a refused
-        // reply.
+        // reply: its acceptance, the reader's choice, or (property 5) a
+        // signed drop B adopted since sealing that leaves nothing to
+        // offer, over a record B cannot place and with no rival held.
+        let mut kept = false;
         if after.intent().is_none()
+            && !chose
             && let Some(envelope) = last
         {
             let upload = history.learn(envelope);
-            if !history.proves(verified, epoch_of(&roster), upload) {
-                broken(seed, &log, "an intent cleared without verified acceptance");
+            let epoch = epoch_of(&roster);
+            if !history.proves(verified, epoch, upload) {
+                let dropped = history
+                    .signed
+                    .iter()
+                    .any(|sig| sig.dropped && verified.sealed < sig.epoch && sig.epoch <= epoch);
+                kept = before.rival().is_none()
+                    && after.rival().is_none()
+                    && dropped
+                    && verified.unplaced(history, epoch, upload);
+                if !kept {
+                    broken(seed, &log, "an intent cleared without verified acceptance");
+                }
             }
         }
+        reach("kept mine over a signed drop", kept);
+        reach(
+            "kept mine past a skipped edit",
+            kept && after.observed() == before.observed(),
+        );
         if let Some(intent) = before.intent().filter(|_| after.intent().is_none()) {
             let upload = history.learn(&intent.envelope);
             let epoch = epoch_of(&roster);
@@ -3956,6 +4372,8 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         // Property 2, what B reports and keeps. From the Hub's own store:
         // an intent clears only once the Hub committed its last sealed bytes.
         if after.intent().is_none()
+            && !kept
+            && !chose
             && let Some(envelope) = last
             && !history.committed.contains(&sha256(envelope))
         {
@@ -3964,7 +4382,7 @@ fn scenario(seed: u64, strict: bool) -> Reached {
         if matches!(
             done_now,
             Some(Done::Settled(Ok(Some(
-                Settle::Confirmed | Settle::ConfirmedLost
+                Settle::Confirmed | Settle::ConfirmedLost | Settle::Kept
             ))))
         ) && after.intent().is_some()
         {
@@ -3981,25 +4399,1144 @@ fn scenario(seed: u64, strict: bool) -> Reached {
             broken(seed, &log, "an honest Hub drew a stop");
         }
         let now = after.observed().map(|seen| seen.digest);
+        // An answer raises the observation to the answered record, which
+        // may compete with it. A move along the observation's history never
+        // skips a signed drop, answered or not, and reaches a drop only
+        // along an unbroken signed path.
         if now != seen {
-            match now.and_then(|now| history.between(now, seen)) {
+            if chose && now != answered_now {
+                broken(seed, &log, "an answer moved the observation elsewhere");
+            }
+            match now.and_then(|now| Some((now, history.between(now, seen)?))) {
+                None if chose => {}
                 None => broken(seed, &log, "the observation moved off its history"),
-                Some(path) if path.iter().any(|digest| history.records[digest].dropped) => {
+                Some((_, path)) if path.iter().any(|digest| history.records[digest].dropped) => {
                     broken(seed, &log, "the observation skipped a signed drop")
+                }
+                Some((now, _))
+                    if history.records[&now].dropped && !history.unbroken(now, seen, &own[b]) =>
+                {
+                    broken(seed, &log, "the observation reached a drop past a gap")
                 }
                 Some(_) => {}
             }
         }
+        // Property 6: a position the observation moves past was answered,
+        // or still waits, itself or through a later record on its line.
+        if let Some(now) = now.filter(|now| Some(*now) != seen) {
+            let mut passed = vec![now];
+            passed.extend(history.between(now, seen).unwrap_or_default());
+            let migrated = |record: &Hash| history.signed.iter().any(|sig| sig.out == *record);
+            let offered = |record: &Hash| answered[b].contains(record) || waiting.contains(record);
+            let lost = passed.iter().enumerate().any(|(at, record)| {
+                opened[b].contains(record)
+                    && !own[b].contains(record)
+                    && !passed[..=at].iter().any(offered)
+                    && !history.records[record].dropped
+                    && !migrated(record)
+            });
+            if lost {
+                broken(
+                    seed,
+                    &log,
+                    "the observation moved past a record never offered",
+                );
+            }
+        }
+        reach(
+            "a record held back behind a rival",
+            act_now == Some(Act::Observe)
+                && before.rival().is_some()
+                && matches!(
+                    done_now,
+                    Some(Done::Verdict(Ok(Verdict::New | Verdict::Successor)))
+                )
+                && after.observed() == before.observed(),
+        );
         // Property 4: no deadlock while the Hub is honest.
         if honest && after.intent().is_some() && (index == 19 || rng.below(4) == 0) {
             match drain(&mut world, &dir, history, verified) {
-                Ok(kept) => {
-                    reach("drain confirms", !kept);
-                    reach("drain keeps for a competing record", kept);
+                Ok(answered) => {
+                    reach("drain confirms", answered.is_none());
+                    reach("drain keeps for a competing record", answered.is_some());
+                    reach("choice approved and applied", answered == Some(true));
+                    reach("choice declined", answered == Some(false));
                 }
                 Err(why) => broken(seed, &log, &format!("drain: {why}")),
             }
         }
     }
     reached
+}
+
+// TEST-S8-01. A locator names the passage, not the page: captured from a
+// page on one layout it restores that passage on another, deep in a book
+// of many spine items, with quotes in mixed scripts kept within 82 bytes.
+// Negative control: the page number from the first layout shows another
+// passage on the second.
+#[test]
+fn a_locator_restores_the_same_passage_across_layouts() {
+    let mut book = Book::generated(300, "text", 1);
+    let (small, large) = (Layout(150), Layout(400));
+    for spine in [0, 7, 150, 287, 299] {
+        for page in 0..book.chapters[spine].1.len().div_ceil(large.0) {
+            let shown = large.start(spine, page);
+            let locator = book.capture(shown);
+            let restored = book.resolve(&Locator::decode(&locator).unwrap());
+            assert_eq!(restored, Resolved::Exact(shown));
+            assert!(book.quote(shown).len() <= 82);
+            assert_eq!(page > 0, !small.shows(small.start(spine, page), shown));
+        }
+    }
+}
+
+// TEST-S8-01 and SPEC-RECORD-1. Restore checks book, spine, text model,
+// length and anchor. A drifted chapter recovers its passage by a unique
+// quote, a quote the chapter repeats gives only a labelled approximation,
+// and another edition or an invalid locator is refused.
+#[test]
+fn restore_checks_the_locator_then_recovers_or_labels_drift() {
+    let book = Book::generated(40, "text", 2);
+    let resolve =
+        |book: &Book, bytes: &[u8]| book.clone().resolve(&Locator::decode(bytes).unwrap());
+    let spot = Spot {
+        spine: 30,
+        offset: 7,
+    };
+    let refrain = book.refrain(30, 0);
+    let (locator, repeated) = (book.capture(spot), book.capture(refrain));
+    assert_eq!(resolve(&book, &locator), Resolved::Exact(spot));
+    assert_eq!(resolve(&book, &repeated), Resolved::Exact(refrain));
+
+    let mut drifted = book.clone();
+    drifted.drift(30, 0, "a few new words ");
+    let moved = |spot: Spot| Spot {
+        offset: spot.offset + 16,
+        ..spot
+    };
+    assert_eq!(
+        resolve(&drifted, &locator),
+        Resolved::Recovered(moved(spot))
+    );
+    assert!(matches!(
+        resolve(&drifted, &repeated),
+        Resolved::Approximate(near) if near != moved(refrain)
+    ));
+
+    assert_eq!(
+        resolve(&Book::generated(40, "part", 2), &locator),
+        Resolved::Refused
+    );
+    let fields = Locator::decode(&locator).unwrap();
+    for invalid in [
+        Locator {
+            offset: fields.length + 1,
+            ..fields
+        },
+        Locator {
+            text_model: 2,
+            ..fields
+        },
+        Locator {
+            spine: 40,
+            ..fields
+        },
+    ] {
+        assert_eq!(book.clone().resolve(&invalid), Resolved::Refused);
+    }
+}
+
+/// A's record of `book` at `spot` in `text`, observed by B as `verdict`.
+fn offer(
+    world: &mut World,
+    roster: &mut DurableRoster,
+    (book, text, spot): (Id, &Book, Spot),
+    verdict: Verdict,
+    seed: u64,
+) -> Hash {
+    let digest = world.write(book, &text.capture(spot), seed);
+    assert_eq!(world.b(roster, 0).observe(&book), Ok(verdict));
+    digest
+}
+
+/// What a prompt shows, apart from its token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shown {
+    position: Spot,
+    approximate: bool,
+    gap: bool,
+    choice: bool,
+}
+
+fn prompt(roster: &mut DurableRoster, book: Id, text: &Book) -> Option<Shown> {
+    let prompt = Reader { roster }.prompt(&book, &mut text.clone()).unwrap();
+    prompt.map(|prompt| Shown {
+        position: prompt.position,
+        approximate: prompt.labels.approximate,
+        gap: prompt.labels.gap,
+        choice: prompt.labels.choice,
+    })
+}
+
+/// Answer the prompt the reader sees.
+fn answer(roster: &mut DurableRoster, book: Id, approve: bool, text: &Book, progress: &Store) {
+    let mut reader = Reader { roster };
+    let mut text = text.clone();
+    let token = reader.prompt(&book, &mut text).unwrap().unwrap().token;
+    let answered = reader.answer(&book, token, approve, &mut text, progress);
+    assert_eq!(answered, Ok(true));
+}
+
+fn boot(roster: &mut DurableRoster, book: Id, text: &Book, progress: &mut Store) -> Boot {
+    Reader { roster }
+        .boot(&book, &mut text.clone(), progress)
+        .unwrap()
+}
+
+fn plain(position: Spot) -> Option<Shown> {
+    Some(Shown {
+        position,
+        approximate: false,
+        gap: false,
+        choice: false,
+    })
+}
+
+// TEST-S8-01 and SPEC-REPLAY-2. The offer is journaled with its
+// observation before the prompt and the approval before the reboot, so
+// both survive a cut, and nothing moves before approval. The reader boot
+// applies once: after a cut between the durable commit and the stage
+// clearing, the matching apply identity retires the stage with no second
+// apply, and the record is never offered again.
+#[test]
+fn an_accepted_position_applies_once_across_cuts() {
+    let book = BOOKS[0];
+    let text = Book::generated(300, "text", 3);
+    let remote = Spot {
+        spine: 287,
+        offset: 120,
+    };
+    let mut world = World::new();
+    let (dir, mut roster) = world.reader();
+    let mut progress = Store::at(Spot {
+        spine: 2,
+        offset: 40,
+    });
+    let local = progress.record;
+    let digest = offer(
+        &mut world,
+        &mut roster,
+        (book, &text, remote),
+        Verdict::New,
+        1,
+    );
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(prompt(&mut roster, book, &text), plain(remote));
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+    assert_eq!(progress.record, local);
+
+    answer(&mut roster, book, true, &text, &progress);
+    let staged = fs::read(journal_path(&dir, &book)).unwrap();
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    let apply = identity(&book, &digest, &text.capture(remote));
+    assert_eq!(progress.record, Some((2, remote, Some(apply))));
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+
+    // The stage as it stood before that boot, as a cut leaves it.
+    fs::write(journal_path(&dir, &book), &staged).unwrap();
+    let mut roster = world.reboot(&dir, roster);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    assert_eq!(progress.writes, 1);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::Repeat));
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+}
+
+// TEST-S8-01 and SPEC-REPLAY-2. Local reading after the approval, or a
+// passage that became an approximation, asks the same prompt again, now
+// labelled where it approximates. Only the answer to it applies.
+#[test]
+fn changed_progress_or_a_drifted_passage_asks_again() {
+    let book = BOOKS[1];
+    let text = Book::generated(120, "text", 4);
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    let turned = Spot {
+        spine: 5,
+        offset: 9,
+    };
+    let mut progress = Store::at(Spot {
+        spine: 4,
+        offset: 0,
+    });
+    let remote = Spot {
+        spine: 90,
+        offset: 33,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, remote),
+        Verdict::New,
+        1,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    progress.read(turned);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Ask);
+    assert_eq!(progress.spot(), Some(turned));
+    assert_eq!(prompt(&mut roster, book, &text), plain(remote));
+    answer(&mut roster, book, true, &text, &progress);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    assert_eq!(progress.spot(), Some(remote));
+
+    let refrain = text.refrain(100, 0);
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, refrain),
+        Verdict::Successor,
+        2,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    let mut drifted = text.clone();
+    drifted.drift(100, 0, "more words ");
+    assert_eq!(boot(&mut roster, book, &drifted, &mut progress), Boot::Ask);
+    let Some(Shown {
+        position,
+        approximate: true,
+        ..
+    }) = prompt(&mut roster, book, &drifted)
+    else {
+        panic!("the prompt labels the approximation");
+    };
+    assert_eq!(progress.spot(), Some(remote));
+    answer(&mut roster, book, true, &drifted, &progress);
+    assert_eq!(
+        boot(&mut roster, book, &drifted, &mut progress),
+        Boot::Applied
+    );
+    assert_eq!(progress.spot(), Some(position));
+}
+
+// TEST-S8-01 and SPEC-RECORD-1. A passage this book refuses, offered or
+// accepted, keeps local progress with no prompt and no error, and the
+// record is not offered again.
+#[test]
+fn a_refused_passage_keeps_local_progress_without_a_word() {
+    let book = BOOKS[2];
+    let text = Book::generated(60, "text", 5);
+    let other = Book::generated(60, "part", 5);
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    let mut progress = Store::at(Spot {
+        spine: 1,
+        offset: 2,
+    });
+    let local = progress.record;
+    let remote = Spot {
+        spine: 40,
+        offset: 5,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &other, remote),
+        Verdict::New,
+        1,
+    );
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(
+        world.b(&mut roster, 0).journal(&book).unwrap().offer(),
+        None
+    );
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::Repeat));
+    assert_eq!(prompt(&mut roster, book, &text), None);
+
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, remote),
+        Verdict::Successor,
+        2,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    assert_eq!(boot(&mut roster, book, &other, &mut progress), Boot::Kept);
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+    assert_eq!(progress.record, local);
+}
+
+// TEST-S8-01 and SPEC-REPLAY-2. A failed commit leaves progress as it
+// was and an uncertain one is never reported as applied; the next boot
+// retries, or retires the stage once the write is seen by its apply
+// identity at the passage's position; when the text has moved the passage
+// since, the reader is asked again. Tries are bounded and the reason is
+// given, so a commit that never confirms stops writing.
+#[test]
+fn unconfirmed_commits_are_bounded_and_never_applied() {
+    let book = BOOKS[3];
+    let text = Book::generated(30, "text", 6);
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    let mut progress = Store::at(Spot {
+        spine: 0,
+        offset: 0,
+    });
+    let local = progress.record;
+    let remote = Spot {
+        spine: 20,
+        offset: 11,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, remote),
+        Verdict::New,
+        1,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    progress.faults = [Fault::Fail, Fault::Lost, Fault::Landed].into();
+    for reason in [Reason::Failed, Reason::Uncertain] {
+        let booted = boot(&mut roster, book, &text, &mut progress);
+        assert_eq!(booted, Boot::Unconfirmed(reason));
+        assert_eq!(progress.record, local);
+    }
+    let booted = boot(&mut roster, book, &text, &mut progress);
+    assert_eq!(booted, Boot::Unconfirmed(Reason::Uncertain));
+    assert_eq!(progress.spot(), Some(remote));
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    assert_eq!(progress.writes, 1);
+
+    let next = Spot {
+        spine: 21,
+        offset: 0,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, next),
+        Verdict::Successor,
+        2,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    progress.faults = vec![Fault::Fail; MAX_ATTEMPTS.into()].into();
+    for _ in 0..MAX_ATTEMPTS {
+        let booted = boot(&mut roster, book, &text, &mut progress);
+        assert_eq!(booted, Boot::Unconfirmed(Reason::Failed));
+    }
+    let booted = boot(&mut roster, book, &text, &mut progress);
+    assert_eq!(booted, Boot::Unconfirmed(Reason::Exhausted));
+    assert_eq!(progress.spot(), Some(remote));
+    assert_eq!(prompt(&mut roster, book, &text), plain(next));
+    answer(&mut roster, book, true, &text, &progress);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    assert_eq!(progress.spot(), Some(next));
+
+    let landed = Spot {
+        spine: 22,
+        offset: 5,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, landed),
+        Verdict::Successor,
+        3,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    progress.faults = [Fault::Landed].into();
+    let booted = boot(&mut roster, book, &text, &mut progress);
+    assert_eq!(booted, Boot::Unconfirmed(Reason::Uncertain));
+    assert_eq!(progress.spot(), Some(landed));
+    let mut moved = text.clone();
+    moved.drift(22, 0, "new words ");
+    let shifted = Spot {
+        offset: landed.offset + "new words ".len(),
+        ..landed
+    };
+    assert_eq!(boot(&mut roster, book, &moved, &mut progress), Boot::Ask);
+    assert_eq!(prompt(&mut roster, book, &moved), plain(shifted));
+    answer(&mut roster, book, true, &moved, &progress);
+    assert_eq!(
+        boot(&mut roster, book, &moved, &mut progress),
+        Boot::Applied
+    );
+    assert_eq!(progress.spot(), Some(shifted));
+}
+
+// TEST-S8-01. The attempt is counted durably before the commit, so a
+// commit that resets the device is bounded too; text that cannot be read
+// now waits, counted the same, and is never a refusal. Negative control:
+// once readable, the same stage applies.
+#[test]
+fn a_reset_or_unreadable_text_counts_against_the_bound() {
+    let book = BOOKS[4];
+    let mut text = Book::generated(30, "text", 10);
+    let mut world = World::new();
+    let (dir, mut roster) = world.reader();
+    let mut progress = Store::at(Spot {
+        spine: 0,
+        offset: 0,
+    });
+    let local = progress.record;
+    let remote = Spot {
+        spine: 12,
+        offset: 6,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, remote),
+        Verdict::New,
+        1,
+    );
+    text.unavailable = 1;
+    assert_eq!(
+        Reader {
+            roster: &mut roster
+        }
+        .prompt(&book, &mut text),
+        Ok(None)
+    );
+    assert!(
+        world
+            .b(&mut roster, 0)
+            .journal(&book)
+            .unwrap()
+            .offer()
+            .is_some()
+    );
+    answer(&mut roster, book, true, &text, &progress);
+
+    progress.faults = [Fault::Reset].into();
+    let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        boot(&mut roster, book, &text, &mut progress)
+    }));
+    assert!(cut.is_err());
+    let mut roster = world.reboot(&dir, roster);
+    let attempts = |roster: &mut DurableRoster| {
+        let journal = Reader { roster }.journal(&book).unwrap();
+        journal.staged().map(|stage| stage.accepted.attempts)
+    };
+    assert_eq!(attempts(&mut roster), Some(1));
+
+    text.unavailable = 1;
+    let booted = Reader {
+        roster: &mut roster,
+    }
+    .boot(&book, &mut text, &mut progress);
+    assert_eq!(booted, Ok(Boot::Unconfirmed(Reason::Unavailable)));
+    assert_eq!((attempts(&mut roster), progress.record), (Some(2), local));
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    assert_eq!(progress.spot(), Some(remote));
+}
+
+// SPEC-REPLAY-2. An answer is bound to the prompt it answers: once a newer
+// record replaces the offer, or the same one is labelled differently (past
+// a gap, or approximate), the old answer changes nothing and the current
+// prompt asks. Negative control: the current prompt's answer is taken.
+#[test]
+fn a_stale_answer_changes_nothing() {
+    let book = BOOKS[5];
+    let text = Book::generated(120, "text", 11);
+    let mut world = World::new();
+    let (dir, mut roster) = world.reader();
+    let progress = Store::at(Spot {
+        spine: 0,
+        offset: 0,
+    });
+    let token = |roster: &mut DurableRoster, text: &Book| {
+        let prompt = Reader { roster }.prompt(&book, &mut text.clone());
+        prompt.unwrap().unwrap().token
+    };
+    let stale = |roster: &mut DurableRoster, token, text: &Book| {
+        let before = Reader {
+            roster: &mut *roster,
+        }
+        .journal(&book)
+        .unwrap();
+        let answered = Reader {
+            roster: &mut *roster,
+        }
+        .answer(&book, token, true, &mut text.clone(), &progress);
+        assert_eq!(answered, Ok(false));
+        assert_eq!(Reader { roster }.journal(&book).unwrap(), before);
+    };
+    let first = Spot {
+        spine: 40,
+        offset: 2,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, first),
+        Verdict::New,
+        1,
+    );
+    let old = token(&mut roster, &text);
+    let refrain = text.refrain(90, 0);
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, refrain),
+        Verdict::Successor,
+        2,
+    );
+    stale(&mut roster, old, &text);
+    assert_eq!(prompt(&mut roster, book, &text), plain(refrain));
+
+    // The waiting offer relabelled past a gap, as a path change that puts
+    // one before it would: its gap flag sits before the rival and empty
+    // stage flags.
+    let unlabelled = token(&mut roster, &text);
+    let path = journal_path(&dir, &book);
+    let mut bytes = fs::read(&path).unwrap();
+    let body = bytes.len() - 32;
+    assert_eq!(bytes[body - 3..body], [0, 0, 0]);
+    bytes[body - 3] = 1;
+    let digest = sha256(&bytes[..body]);
+    bytes[body..].copy_from_slice(&digest);
+    fs::write(&path, bytes).unwrap();
+    let gap = Shown {
+        gap: true,
+        ..plain(refrain).unwrap()
+    };
+    assert_eq!(prompt(&mut roster, book, &text), Some(gap));
+    stale(&mut roster, unlabelled, &text);
+
+    let exact = token(&mut roster, &text);
+    let mut drifted = text.clone();
+    drifted.drift(90, 0, "new words ");
+    stale(&mut roster, exact, &drifted);
+    let current = token(&mut roster, &drifted);
+    let answered = Reader {
+        roster: &mut roster,
+    }
+    .answer(&book, current, true, &mut drifted, &progress);
+    assert_eq!(answered, Ok(true));
+    let journal = world.b(&mut roster, 0).journal(&book).unwrap();
+    assert!(
+        journal
+            .staged()
+            .is_some_and(|stage| stage.accepted.approximate)
+    );
+}
+
+// SPEC-REPLAY-2. No upload overwrites a position the reader has not
+// settled: while an offer waits for the answer, or accepted work for the
+// reader boot, uploads wait with nothing saved or sent. Accepted work and a
+// newer offer have their own slots: a newer record arriving meanwhile is
+// kept as the offer and asked once the stage settles. Negative control:
+// after the boot and the answer, the upload goes.
+#[test]
+fn a_waiting_stage_holds_uploads_and_keeps_a_newer_record() {
+    let book = BOOKS[2];
+    let text = Book::generated(40, "text", 12);
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    let mut progress = Store::at(Spot {
+        spine: 0,
+        offset: 0,
+    });
+    let (first, second) = (
+        Spot {
+            spine: 10,
+            offset: 4,
+        },
+        Spot {
+            spine: 30,
+            offset: 2,
+        },
+    );
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, first),
+        Verdict::New,
+        1,
+    );
+    let mine = text.capture(Spot {
+        spine: 1,
+        offset: 0,
+    });
+    let waiting = world.b(&mut roster, 0).journal(&book).unwrap();
+    let upload = world.b(&mut roster, 0).upload(&mut fresh(2), &book, &mine);
+    assert_eq!(upload, Err(Error::Pending));
+    assert_eq!(world.b(&mut roster, 0).journal(&book), Ok(waiting));
+    answer(&mut roster, book, true, &text, &progress);
+    let upload = world.b(&mut roster, 0).upload(&mut fresh(2), &book, &mine);
+    assert_eq!(upload, Err(Error::Pending));
+    assert_eq!(
+        world.b(&mut roster, 0).journal(&book).unwrap().intent(),
+        None
+    );
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, second),
+        Verdict::Successor,
+        3,
+    );
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Applied);
+    assert_eq!(progress.spot(), Some(first));
+    assert_eq!(prompt(&mut roster, book, &text), plain(second));
+    answer(&mut roster, book, false, &text, &progress);
+    let upload = world.b(&mut roster, 0).upload(&mut fresh(4), &book, &mine);
+    assert_eq!(upload, Ok(Some(Settle::Confirmed)));
+}
+
+// TEST-S8-01 and SPEC-SCOPE-1. A backward move waits for the same
+// approval as any other, a gap is text on the same prompt, and declining
+// observes the record so it is not offered again.
+#[test]
+fn a_backward_move_or_a_gap_waits_for_the_reader() {
+    let book = BOOKS[4];
+    let text = Book::generated(250, "text", 7);
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    let mut progress = Store::at(Spot {
+        spine: 200,
+        offset: 50,
+    });
+    let local = progress.record;
+    let behind = Spot {
+        spine: 3,
+        offset: 1,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, behind),
+        Verdict::New,
+        1,
+    );
+    assert_eq!(prompt(&mut roster, book, &text), plain(behind));
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+    answer(&mut roster, book, false, &text, &progress);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::Repeat));
+    assert_eq!(prompt(&mut roster, book, &text), None);
+
+    let past = Spot {
+        spine: 210,
+        offset: 0,
+    };
+    world.plant(
+        book,
+        world.seal_at(book, Some((2, [9; 32])), &text.capture(past), 2),
+    );
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::Gap));
+    let gap = Shown {
+        gap: true,
+        ..plain(past).unwrap()
+    };
+    assert_eq!(prompt(&mut roster, book, &text), Some(gap));
+    answer(&mut roster, book, false, &text, &progress);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Ok(Verdict::Repeat));
+    assert_eq!(prompt(&mut roster, book, &text), None);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+    assert_eq!(progress.record, local);
+}
+
+// TEST-S8-01 and SPEC-REPLAY-3 rule 4. Two offline edits reach one
+// prompt. Approving moves to the other device's position; declining keeps
+// this reader's. Either answer observes the rival and clears it with the
+// saved upload in one save, so a later upload of this reader's position
+// builds on the rival. An approval that must ask again asks as a plain
+// offer, its upload cleared, and the choice prompt's answer is stale there.
+#[test]
+fn two_offline_edits_reach_one_choice() {
+    let [theirs, mine, asked] = [BOOKS[0], BOOKS[1], BOOKS[2]];
+    let text = Book::generated(80, "text", 8);
+    let start = Spot {
+        spine: 10,
+        offset: 0,
+    };
+    let (here, there) = (
+        Spot {
+            spine: 11,
+            offset: 3,
+        },
+        Spot {
+            spine: 60,
+            offset: 8,
+        },
+    );
+    let mut world = World::new();
+    let (dir, mut roster) = world.reader();
+    let mut progress = Store::at(here);
+    let mut rivals = Vec::new();
+    for (seed, book) in [theirs, mine, asked].into_iter().enumerate() {
+        let seed = 10 * seed as u64;
+        offer(
+            &mut world,
+            &mut roster,
+            (book, &text, start),
+            Verdict::New,
+            seed + 1,
+        );
+        answer(&mut roster, book, false, &text, &progress);
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload =
+            world
+                .b(&mut roster, 0)
+                .upload(&mut fresh(seed + 2), &book, &text.capture(here));
+        assert_eq!(upload, Err(Error::Pending));
+        rivals.push(world.write(book, &text.capture(there), seed + 3));
+        let reconciled = world
+            .b(&mut roster, 0)
+            .reconcile(&mut fresh(seed + 4), &book);
+        assert_eq!(reconciled, Ok(Some(Settle::Choice)));
+        let choice = Shown {
+            choice: true,
+            ..plain(there).unwrap()
+        };
+        assert_eq!(prompt(&mut roster, book, &text), Some(choice));
+    }
+
+    for (book, approve) in [(theirs, true), (mine, false)] {
+        answer(&mut roster, book, approve, &text, &progress);
+    }
+    let mut own = Store::at(here);
+    let token = Reader {
+        roster: &mut roster,
+    }
+    .prompt(&asked, &mut text.clone())
+    .unwrap()
+    .unwrap()
+    .token;
+    let answered = Reader {
+        roster: &mut roster,
+    }
+    .answer(&asked, token, true, &mut text.clone(), &own);
+    assert_eq!(answered, Ok(true));
+    let mut roster = world.reboot(&dir, roster);
+    for (book, rival) in [theirs, mine, asked].into_iter().zip(&rivals) {
+        let journal = world.b(&mut roster, 0).journal(&book).unwrap();
+        let observed = journal.observed().map(|seen| seen.digest);
+        assert_eq!(observed, Some(*rival));
+        assert_eq!((journal.intent(), journal.rival()), (None, None));
+    }
+    assert_eq!(
+        boot(&mut roster, theirs, &text, &mut progress),
+        Boot::Applied
+    );
+    assert_eq!(progress.spot(), Some(there));
+    assert_eq!(boot(&mut roster, mine, &text, &mut progress), Boot::Idle);
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(30), &mine, &text.capture(here));
+    assert_eq!(upload, Ok(Some(Settle::Confirmed)));
+    assert_eq!(world.record(&mine).map(|record| record.revision), Some(3));
+
+    own.read(start);
+    assert_eq!(boot(&mut roster, asked, &text, &mut own), Boot::Ask);
+    assert_eq!(prompt(&mut roster, asked, &text), plain(there));
+    let answered = Reader {
+        roster: &mut roster,
+    }
+    .answer(&asked, token, true, &mut text.clone(), &own);
+    assert_eq!(answered, Ok(false));
+    answer(&mut roster, asked, true, &text, &own);
+    assert_eq!(boot(&mut roster, asked, &text, &mut own), Boot::Applied);
+    assert_eq!(own.spot(), Some(there));
+}
+
+// SPEC-REPLAY-2 and SPEC-REPLAY-3 rule 4. A rival past a gap carries the
+// gap label from its verdict on the one choice prompt. A rival this book's
+// text model refuses is declined without a word, at the prompt or in an
+// approval: the rival and its upload clear, the observation moves to the
+// rival, nothing is staged, and uploads go again. Negative control: the
+// same rival on this edition is a labelled choice.
+#[test]
+fn a_rival_past_a_gap_is_labelled_and_a_refused_one_settles_quietly() {
+    let [labelled, prompted, approved, ..] = BOOKS;
+    let text = Book::generated(80, "text", 13);
+    let other = Book::generated(80, "part", 13);
+    let (start, here, there) = (
+        Spot {
+            spine: 10,
+            offset: 0,
+        },
+        Spot {
+            spine: 11,
+            offset: 3,
+        },
+        Spot {
+            spine: 60,
+            offset: 8,
+        },
+    );
+    let mut world = World::new();
+    let (_dir, mut roster) = world.reader();
+    let progress = Store::at(here);
+    let mut rivals = Vec::new();
+    for (seed, book) in [labelled, prompted, approved].into_iter().enumerate() {
+        let seed = 10 * seed as u64;
+        offer(
+            &mut world,
+            &mut roster,
+            (book, &text, start),
+            Verdict::New,
+            seed + 1,
+        );
+        answer(&mut roster, book, false, &text, &progress);
+        world.fault(Operation::RecordCas, 4, 0);
+        let upload =
+            world
+                .b(&mut roster, 0)
+                .upload(&mut fresh(seed + 2), &book, &text.capture(here));
+        assert_eq!(upload, Err(Error::Pending));
+        let past = world.seal_at(book, Some((2, [9; 32])), &text.capture(there), seed + 3);
+        rivals.push(sha256(&past));
+        world.plant(book, past);
+        let reconciled = world
+            .b(&mut roster, 0)
+            .reconcile(&mut fresh(seed + 4), &book);
+        assert_eq!(reconciled, Ok(Some(Settle::Choice)));
+    }
+    let choice = Shown {
+        gap: true,
+        choice: true,
+        ..plain(there).unwrap()
+    };
+    assert_eq!(prompt(&mut roster, labelled, &text), Some(choice));
+
+    assert_eq!(prompt(&mut roster, prompted, &other), None);
+    let token = Reader {
+        roster: &mut roster,
+    }
+    .prompt(&approved, &mut text.clone())
+    .unwrap()
+    .unwrap()
+    .token;
+    let answered = Reader {
+        roster: &mut roster,
+    }
+    .answer(&approved, token, true, &mut other.clone(), &progress);
+    assert_eq!(answered, Ok(false));
+    for (book, rival) in [prompted, approved].into_iter().zip(&rivals[1..]) {
+        let journal = world.b(&mut roster, 0).journal(&book).unwrap();
+        assert_eq!(journal.observed().map(|seen| seen.digest), Some(*rival));
+        assert_eq!((journal.intent(), journal.rival()), (None, None));
+        assert_eq!((journal.offer(), journal.staged()), (None, None));
+        assert_eq!(prompt(&mut roster, book, &text), None);
+    }
+    let upload = world
+        .b(&mut roster, 0)
+        .upload(&mut fresh(40), &prompted, &text.capture(here));
+    assert_eq!(upload, Ok(Some(Settle::Confirmed)));
+}
+
+// TEST-S8-01. A frozen roster never blocks reading: prompt, answer and
+// boot each fail with nothing saved and local progress untouched, while
+// an offer waits beside a stage. Negative control: a copy taken before the
+// freeze applies the stage.
+#[test]
+fn a_frozen_roster_changes_nothing_in_the_reader() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (dir, mut roster) = world.reader();
+    let text = Book::generated(40, "text", 4);
+    let local = Spot {
+        spine: 4,
+        offset: 0,
+    };
+    let mut progress = Store::at(local);
+    let first = Spot {
+        spine: 10,
+        offset: 3,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, first),
+        Verdict::New,
+        1,
+    );
+    let mut reader = Reader {
+        roster: &mut roster,
+    };
+    let token = reader
+        .prompt(&book, &mut text.clone())
+        .unwrap()
+        .unwrap()
+        .token;
+    let answered = reader.answer(&book, token, true, &mut text.clone(), &progress);
+    assert_eq!(answered, Ok(true));
+    let second = Spot {
+        spine: 20,
+        offset: 5,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, second),
+        Verdict::Successor,
+        2,
+    );
+    let (_copy, mut control) = copy_reader(&world, &dir);
+    let saved = fs::read(journal_path(&dir, &book)).unwrap();
+
+    let mut fork = World::new();
+    fork.add(X, 9);
+    world.net.preload(&world.genesis, fork.chain.clone(), false);
+    assert_eq!(world.b(&mut roster, 0).observe(&book), Err(Error::Frozen));
+    let mut reader = Reader {
+        roster: &mut roster,
+    };
+    let prompt = reader.prompt(&book, &mut text.clone());
+    assert!(matches!(prompt, Err(Error::Frozen)));
+    let answered = reader.answer(&book, token, true, &mut text.clone(), &progress);
+    assert_eq!(answered, Err(Error::Frozen));
+    let booted = reader.boot(&book, &mut text.clone(), &mut progress);
+    assert_eq!(booted, Err(Error::Frozen));
+    assert_eq!((progress.spot(), progress.writes), (Some(local), 0));
+    assert_eq!(fs::read(journal_path(&dir, &book)).unwrap(), saved);
+
+    let booted = boot(&mut control, book, &text, &mut progress);
+    assert_eq!((booted, progress.spot()), (Boot::Applied, Some(first)));
+}
+
+// TEST-S8-01. A reader save whose directory sync fails is unconfirmed, not
+// unsaved: a reopen finds it landed, and nothing applies twice. The silent
+// decline of a refused passage and the answer land whole; a failed attempt
+// save tries no commit, so the boot after the reopen applies once; a
+// failed retire save after the commit leaves the position applied once.
+#[cfg(feature = "test-faults")]
+#[test]
+fn a_failed_reader_save_never_applies_twice() {
+    use newt_hub_protocol::roster::durable::faults;
+
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (dir, mut roster) = world.reader();
+    let text = Book::generated(40, "text", 4);
+    let mut progress = Store::at(Spot {
+        spine: 4,
+        offset: 0,
+    });
+    let first = Spot {
+        spine: 10,
+        offset: 3,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, first),
+        Verdict::New,
+        1,
+    );
+    faults::fail_next_directory_sync();
+    let other = &mut Book::generated(40, "part", 4);
+    let declined = Reader {
+        roster: &mut roster,
+    }
+    .prompt(&book, other);
+    assert!(matches!(declined, Err(Error::Store)));
+    roster = world.reboot(&dir, roster);
+    assert_eq!(prompt(&mut roster, book, &text), None);
+
+    let second = Spot {
+        spine: 20,
+        offset: 5,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, second),
+        Verdict::Successor,
+        2,
+    );
+    let mut reader = Reader {
+        roster: &mut roster,
+    };
+    let token = reader
+        .prompt(&book, &mut text.clone())
+        .unwrap()
+        .unwrap()
+        .token;
+    faults::fail_next_directory_sync();
+    let answered = reader.answer(&book, token, true, &mut text.clone(), &progress);
+    assert_eq!(answered, Err(Error::Store));
+    roster = world.reboot(&dir, roster);
+
+    faults::fail_next_directory_sync();
+    let booted = Reader {
+        roster: &mut roster,
+    }
+    .boot(&book, &mut text.clone(), &mut progress);
+    assert_eq!((booted, progress.writes), (Err(Error::Store), 0));
+    roster = world.reboot(&dir, roster);
+    let booted = boot(&mut roster, book, &text, &mut progress);
+    assert_eq!(booted, Boot::Applied);
+    assert_eq!((progress.spot(), progress.writes), (Some(second), 1));
+
+    let third = Spot {
+        spine: 30,
+        offset: 7,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, third),
+        Verdict::Successor,
+        3,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    progress.on_commit = Some(faults::fail_next_directory_sync);
+    let booted = Reader {
+        roster: &mut roster,
+    }
+    .boot(&book, &mut text.clone(), &mut progress);
+    assert_eq!(booted, Err(Error::Store));
+    assert_eq!((progress.spot(), progress.writes), (Some(third), 2));
+    roster = world.reboot(&dir, roster);
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Idle);
+    assert_eq!(progress.writes, 2);
+}
+
+// TEST-S8-01. Local progress that moves away and back has changed: the
+// reader read elsewhere after approving, so the boot asks again instead of
+// jumping. Negative control: untouched progress applies.
+#[test]
+fn progress_that_moves_away_and_back_asks_again() {
+    let book = BOOKS[0];
+    let mut world = World::new();
+    world.add(C, 7);
+    let (dir, mut roster) = world.reader();
+    let text = Book::generated(40, "text", 4);
+    let local = Spot {
+        spine: 4,
+        offset: 0,
+    };
+    let mut progress = Store::at(local);
+    let remote = Spot {
+        spine: 30,
+        offset: 7,
+    };
+    offer(
+        &mut world,
+        &mut roster,
+        (book, &text, remote),
+        Verdict::New,
+        1,
+    );
+    answer(&mut roster, book, true, &text, &progress);
+    let (_copy, mut control) = copy_reader(&world, &dir);
+    let mut untouched = progress.clone();
+    progress.read(Spot {
+        spine: 5,
+        offset: 0,
+    });
+    progress.read(local);
+    assert_ne!(progress.identity(), untouched.identity());
+    assert_eq!(boot(&mut roster, book, &text, &mut progress), Boot::Ask);
+    assert_eq!(progress.spot(), Some(local));
+    let booted = boot(&mut control, book, &text, &mut untouched);
+    assert_eq!((booted, untouched.spot()), (Boot::Applied, Some(remote)));
 }
