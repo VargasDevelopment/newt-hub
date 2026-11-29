@@ -114,6 +114,11 @@ impl Journal for Card {
             }
         }
     }
+    fn commit_off(&mut self, bytes: &[u8]) -> Saved {
+        // This fake models a single durable outcome.
+        self.commit(bytes)
+    }
+
     fn commit(&mut self, bytes: &[u8]) -> Saved {
         let mut disk = self.0.borrow_mut();
         let fault = std::mem::replace(&mut self.1, Fault::None);
@@ -238,6 +243,36 @@ fn borrowed_plaintext_scratch_is_wiped_after_sealing_and_opening() {
     }
 }
 
+#[test]
+fn borrowed_plaintext_is_wiped_when_resealed_or_rejected() {
+    let disk = Shared::default();
+    drop(pending(&disk));
+    let plain = ACTIVATION_BYTES - MAX_RECORD;
+    let mut scratch = [0xa5; ACTIVATION_BYTES];
+    {
+        let (mut device, _) = Activation::restore_in(Card(disk.clone(), Fault::None), Nvs(disk.clone()), &mut scratch);
+        assert_eq!(device.activate(&mut radio_off(), &mut entropy(), ATTEMPT, CORE, checkpoint(2), keys()), Outcome::Saved);
+    }
+    assert!(scratch[plain..].iter().all(|&byte| byte == 0), "activate left plaintext");
+
+    scratch.fill(0xa5);
+    {
+        let (mut device, _) = Activation::restore_in(Card(disk.clone(), Fault::None), Nvs(disk.clone()), &mut scratch);
+        assert_eq!(device.replace_trust(&mut radio_off(), &mut entropy(), ApprovedTrust(Trust::Pin([8; 32]))),
+            Outcome::Saved);
+    }
+    assert!(scratch[plain..].iter().all(|&byte| byte == 0), "replace trust left plaintext");
+
+    scratch.fill(0xa5);
+    disk.borrow_mut().key = Some([0xff; 32]);
+    {
+        let (mut device, _) = Activation::restore_in(Card(disk.clone(), Fault::None), Nvs(disk), &mut scratch);
+        assert_eq!(device.replace_trust(&mut radio_off(), &mut entropy(), ApprovedTrust(Trust::Ca)),
+            Outcome::Refused(Refusal::Sealed));
+    }
+    assert!(scratch[plain..].iter().all(|&byte| byte == 0), "rejected credentials left plaintext");
+}
+
 fn active(disk: &Shared) -> Activation<Card, Nvs> {
     let mut device = pending(disk);
     let outcome =
@@ -352,6 +387,26 @@ fn missing_corrupt_or_unreadable_journals_are_off() {
     let (device, restored) = boot(&disk, Fault::None);
     assert_eq!((device.status(), restored), (Status::Off, Restored::Unreadable));
     assert_eq!(disk.borrow().key_reads, 0, "restore loads no key");
+}
+
+#[test]
+fn unreadable_active_allows_only_forget_and_verified_forget_reopens_setup() {
+    let disk = Shared::default();
+    drop(active(&disk));
+    let old = disk.borrow().journal.clone();
+    disk.borrow_mut().unreadable = true;
+    let (mut device, restored) = boot(&disk, Fault::None);
+    assert_eq!(restored, Restored::Unreadable);
+    assert!(!device.status().may_connect());
+    let pending = credentials(Trust::Ca);
+    let mut entropy = entropy();
+    assert_eq!(device.open().err(), Some(Refusal::Uncertain));
+    assert_eq!(device.begin_pending(&mut radio_off(), &mut entropy, &pending, ATTEMPT),
+        Outcome::Refused(Refusal::Uncertain));
+    assert_eq!(disk.borrow().journal, old);
+    disk.borrow_mut().unreadable = false;
+    assert!(device.forget(&mut radio_off(), ForgetRole::Member).unwrap().verified());
+    assert_eq!(device.begin_pending(&mut radio_off(), &mut entropy, &pending, ATTEMPT), Outcome::Saved);
 }
 
 #[test]
