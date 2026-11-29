@@ -68,9 +68,34 @@ pub fn seal<'a>(
     Ok(codec().validate(Form::LocalSealedRecord, out.finish())?)
 }
 
+/// Known tag-35/tag-34 local sealed record naming a version or suite this
+/// image does not know.
+fn is_newer_sealed(record: &[u8]) -> bool {
+    let mut input = Decoder::new(record);
+    let Ok(outer) = input.array(record.len()) else { return false };
+    if outer < 2 || input.uint() != Ok(Form::LocalSealedRecord as u64) {
+        return false;
+    }
+    let header = input.remaining();
+    if super::newer_tagged_version(header, Form::LocalSealingHeader) {
+        return true;
+    }
+    let mut header = Decoder::new(header);
+    let Ok(count) = header.array(record.len()) else { return false };
+    count >= 3
+        && header.uint() == Ok(Form::LocalSealingHeader as u64)
+        && header.uint() == Ok(1)
+        && matches!(header.uint(), Ok(suite) if suite != 1)
+}
+
 /// The collection a sealed record names, read before any key is loaded.
 pub fn collection(record: &[u8]) -> Result<Hash, Error> {
-    let view = codec().decode(Form::LocalSealedRecord, record)?;
+    let view = match codec().decode(Form::LocalSealedRecord, record) {
+        Ok(view) => view,
+        Err(error) => {
+            return Err(if is_newer_sealed(record) { Error::Newer } else { error.into() });
+        }
+    };
     let header = view.field(0)?.view(Form::LocalSealingHeader);
     Ok(*Decoder::new(header.field(2)?.encoded()).fixed::<32>()?)
 }

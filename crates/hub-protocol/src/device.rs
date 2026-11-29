@@ -8,7 +8,10 @@ pub mod credentials;
 pub mod seal;
 pub mod trust;
 
-use crate::wire::{Codec, V1Bounds};
+use crate::{
+    Decoder,
+    wire::{Codec, Form, V1Bounds},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -18,6 +21,8 @@ pub enum Error {
     Mismatch,
     /// A caller buffer is too small or a value is out of bounds.
     Bounds,
+    /// Known record tag with a version or suite this image does not know.
+    Newer,
 }
 
 impl From<crate::Error> for Error {
@@ -35,4 +40,15 @@ impl From<crate::crypto::Error> for Error {
 // The forms decoded here carry no P-256 keys, so the point check is unused.
 fn codec() -> Codec<'static> {
     Codec::new(&V1Bounds, |_| false)
+}
+
+/// True when `bytes` is a canonical CBOR array beginning with `form`'s tag and
+/// any unsigned-integer version this image does not know (anything other than 1).
+pub(crate) fn newer_tagged_version(bytes: &[u8], form: Form) -> bool {
+    let mut input = Decoder::new(bytes);
+    let Ok(count) = input.array(bytes.len()) else { return false };
+    let Some(tag) = form.tag() else { return false };
+    count >= 2
+        && input.uint() == Ok(tag)
+        && matches!(input.uint(), Ok(version) if version != 1)
 }

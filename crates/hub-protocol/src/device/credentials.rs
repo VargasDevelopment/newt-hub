@@ -169,9 +169,51 @@ impl DeviceCredentials {
     /// line for the same reason as `seal::open`.
     #[inline(never)]
     pub fn decode(bytes: &[u8], active: bool) -> Result<Self, Error> {
-        let view = codec().decode(Form::DeviceCredentials, bytes)?;
-        let fixed = |index| -> Result<[u8; 32], Error> {
-            Ok(*Decoder::new(view.field(index)?.encoded()).fixed::<32>()?)
+        Self::decode_checked(bytes, active, None, |error| error)
+    }
+
+    /// Validate a credentials payload in place without copying any secret bytes
+    /// out of `bytes`.
+    #[inline(never)]
+    pub(crate) fn verify_checked(
+        bytes: &[u8],
+        active: bool,
+        expected_collection: &Hash,
+    ) -> Result<(), Error> {
+        Self::parse_fields(bytes, active, Some(expected_collection)).map(|_| ())
+    }
+
+    fn parse_fields<'a>(
+        bytes: &'a [u8],
+        active: bool,
+        expected_collection: Option<&Hash>,
+    ) -> Result<
+        (
+            Origin,
+            Trust,
+            Id,
+            Id,
+            &'a [u8; 32],
+            &'a [u8; 32],
+            &'a [u8; 32],
+            &'a [u8; 32],
+            &'a [u8; 32],
+            Checkpoint,
+        ),
+        Error,
+    > {
+        let view = match codec().decode(Form::DeviceCredentials, bytes) {
+            Ok(view) => view,
+            Err(error) => {
+                return Err(if super::newer_tagged_version(bytes, Form::DeviceCredentials) {
+                    Error::Newer
+                } else {
+                    error.into()
+                });
+            }
+        };
+        let fixed_ref = |index| -> Result<&'a [u8; 32], Error> {
+            Ok(Decoder::new(view.field(index)?.encoded()).fixed::<32>()?)
         };
         let id = |index| -> Result<Id, Error> {
             Ok(*Decoder::new(view.field(index)?.encoded()).fixed::<16>()?)
@@ -183,11 +225,9 @@ impl DeviceCredentials {
             let pin = trust.view(Form::PinTrust).field(1)?;
             Trust::Pin(*Decoder::new(pin.encoded()).fixed::<32>()?)
         };
-        let keys = CollectionKeys {
-            id: Zeroizing::new(fixed(8)?),
-            content: Zeroizing::new(fixed(9)?),
-        };
-        let zero = *keys.id == [0; 32] && *keys.content == [0; 32];
+        let id_key = fixed_ref(8)?;
+        let content_key = fixed_ref(9)?;
+        let zero = *id_key == [0; 32] && *content_key == [0; 32];
         if zero == active {
             return Err(Error::Mismatch);
         }
@@ -195,23 +235,62 @@ impl DeviceCredentials {
         let hash = |index| -> Result<Hash, Error> {
             Ok(*Decoder::new(at.field(index)?.encoded()).fixed::<32>()?)
         };
-        Ok(Self {
-            origin: Origin::copy(view.named(Name::Origin)?.text()?)?,
+        let collection = hash(0)?;
+        if expected_collection.is_some_and(|want| *want != collection) {
+            return Err(Error::Mismatch);
+        }
+        Ok((
+            Origin::copy(view.named(Name::Origin)?.text()?)?,
             trust,
-            device: id(3)?,
-            grant: id(4)?,
-            secrets: DeviceSecrets {
-                signing: Zeroizing::new(fixed(5)?),
-                service: Zeroizing::new(fixed(6)?),
-                wrap: Zeroizing::new(fixed(7)?),
-            },
-            keys: active.then_some(keys),
-            checkpoint: Checkpoint {
-                collection: hash(0)?,
+            id(3)?,
+            id(4)?,
+            fixed_ref(5)?,
+            fixed_ref(6)?,
+            fixed_ref(7)?,
+            id_key,
+            content_key,
+            Checkpoint {
+                collection,
                 head: hash(1)?,
                 version: at.field(2)?.uint()?,
                 epoch: at.field(3)?.uint()?,
             },
+        ))
+    }
+
+    /// Decode directly into the caller's `Result<Self, E>` return slot so no
+    /// intermediate credentials copy is left unwiped on the stack.
+    #[inline(never)]
+    pub(crate) fn decode_checked<E>(
+        bytes: &[u8],
+        active: bool,
+        expected_collection: Option<&Hash>,
+        map_err: impl FnOnce(Error) -> E,
+    ) -> Result<Self, E> {
+        let (origin, trust, device, grant, signing, service, wrap, id_key, content_key, checkpoint) =
+            match Self::parse_fields(bytes, active, expected_collection) {
+                Ok(fields) => fields,
+                Err(error) => return Err(map_err(error)),
+            };
+        Ok(Self {
+            origin,
+            trust,
+            device,
+            grant,
+            secrets: DeviceSecrets {
+                signing: Zeroizing::new(*signing),
+                service: Zeroizing::new(*service),
+                wrap: Zeroizing::new(*wrap),
+            },
+            keys: if active {
+                Some(CollectionKeys {
+                    id: Zeroizing::new(*id_key),
+                    content: Zeroizing::new(*content_key),
+                })
+            } else {
+                None
+            },
+            checkpoint,
         })
     }
 }
