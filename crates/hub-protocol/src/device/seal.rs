@@ -114,12 +114,7 @@ pub fn open<'a>(
 ) -> Result<&'a mut [u8], Error> {
     let expected = header(collection, purpose);
     let (nonce, tag, at, len) = {
-        let view = match codec().decode(Form::LocalSealedRecord, record) {
-            Ok(view) => view,
-            Err(error) => {
-                return Err(if is_newer_sealed(record) { Error::Newer } else { error.into() });
-            }
-        };
+        let view = codec().decode(Form::LocalSealedRecord, record)?;
         if view.field(0)?.encoded() != expected {
             return Err(Error::Mismatch);
         }

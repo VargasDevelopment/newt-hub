@@ -677,7 +677,7 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         Err(Refusal::WarnSoleAuthority)
     }
 
-    // Drop nothing secret on the stack: verify in place inside the wiped scratch.
+    // Verify in place inside the wiped scratch without constructing credentials on the stack.
     #[inline(never)]
     fn record_opens(&mut self) -> bool { self.verify_inner().is_ok() }
 

@@ -1248,16 +1248,26 @@ fn newer_sealing_header_version_or_suite_is_newer_while_damaged_v1_stays_corrupt
     for (at, value) in [(6, 2u8), (6, 0u8), (7, 2u8)] {
         let mut newer_sealed = valid_sealed.clone();
         newer_sealed[at] = value;
-        assert_eq!(
-            seal::open(&key, &COLLECTION, Purpose::Credentials, &mut newer_sealed.clone()),
-            Err(newt_hub_protocol::device::Error::Newer),
-            "direct seal::open must report Newer (at={at}, value={value})",
-        );
         let disk = Shared::default();
         disk.borrow_mut().key = Some(key);
         disk.borrow_mut().journal = Some(active_journal_bytes(true, &newer_sealed));
         assert_readable_newer_blocks_everything_except_warned_forget(&disk);
     }
+
+    // Wrong outer tag (not Form::LocalSealedRecord = 35) with a v2 inner header
+    // must stay Corrupt rather than reading as Newer.
+    let mut wrong_outer = valid_sealed.clone();
+    wrong_outer[2] = 36;
+    wrong_outer[6] = 2;
+    let disk = Shared::default();
+    disk.borrow_mut().key = Some(key);
+    disk.borrow_mut().journal = Some(active_journal_bytes(true, &wrong_outer));
+    let (device, restored) = boot(&disk, Fault::None);
+    assert_eq!(
+        (device.status(), restored),
+        (Status::Off, Restored::Corrupt),
+        "wrong outer tag with v2 header looked Newer",
+    );
 
     // M1: v2 LocalSealingHeader with sealed lengths 950, 951 and 1,014 (all fit
     // in MAX_JOURNAL = 1,019 after the 5-byte Active prefix) must read Newer,
@@ -1501,6 +1511,110 @@ fn idempotent_retries_obey_the_radio_fence_and_inner_newer_forget_reads_key_once
     let reads = disk.borrow().key_reads;
     assert_eq!(device.forget(&mut radio_off(), ForgetRole::Member), Err(Refusal::WarnSoleAuthority));
     assert_eq!(disk.borrow().key_reads, reads + 1, "inner-newer member Forget fell through to a second key read");
+}
+
+#[test]
+fn wrong_collection_and_bad_payload_refuse_on_and_member_forget() {
+    let key = [0x82; 32];
+
+    // 1. Valid active credentials sealed under a different outer collection hash.
+    let mut active_creds = credentials(Trust::Ca);
+    active_creds.keys = Some(keys());
+    let mut plain = active_creds.encode(&mut [0; MAX_PAYLOAD]).unwrap().to_vec();
+    let other_collection = [0x99; 32];
+    assert_ne!(other_collection, COLLECTION);
+    let mut out = [0; MAX_RECORD];
+    let wrong_collection_sealed =
+        seal::seal(&mut entropy(), &key, &other_collection, Purpose::Credentials, &mut plain, &mut out)
+            .unwrap()
+            .to_vec();
+
+    // 2. Malformed plaintext sealed cleanly under the right key and collection.
+    let bad_payload_sealed = sealed_raw_payload(&key, vec![0x82, 0x18, 36, 1]);
+
+    for (label, sealed) in [
+        ("wrong collection", wrong_collection_sealed),
+        ("bad payload", bad_payload_sealed),
+    ] {
+        let disk = Shared::default();
+        disk.borrow_mut().key = Some(key);
+        let before = active_journal_bytes(false, &sealed);
+        disk.borrow_mut().journal = Some(before.clone());
+
+        let (mut device, restored) = boot(&disk, Fault::None);
+        assert_eq!(restored, Restored::Loaded, "{label}");
+        assert_eq!(device.status(), Status::Active { enabled: false }, "{label}");
+
+        assert_eq!(
+            device.set_enabled(&mut radio_off(), true),
+            Outcome::Refused(Refusal::Sealed),
+            "{label} allowed On",
+        );
+        assert_eq!(device.status(), Status::Active { enabled: false }, "{label}");
+        assert_eq!(disk.borrow().journal.as_deref(), Some(before.as_slice()), "{label}");
+
+        assert_eq!(
+            device.forget(&mut radio_off(), ForgetRole::Member),
+            Err(Refusal::WarnSoleAuthority),
+            "{label} authorized member Forget",
+        );
+        assert_eq!(disk.borrow().key, Some(key), "{label} erased key");
+        assert_eq!(disk.borrow().journal.as_deref(), Some(before.as_slice()), "{label}");
+    }
+}
+
+#[test]
+fn off_over_inner_newer_without_key_changes_only_off_byte_and_reads_newer_when_key_returns() {
+    let key = [0x83; 32];
+    let sealed = sealed_raw_payload(&key, newer_credentials_cbor(2));
+    let before = active_journal_bytes(true, &sealed);
+
+    for (label, key_present, key_unreadable) in [
+        ("missing key", None, false),
+        ("unreadable key", Some(key), true),
+    ] {
+        let disk = Shared::default();
+        disk.borrow_mut().key = key_present;
+        disk.borrow_mut().key_unreadable = key_unreadable;
+        disk.borrow_mut().journal = Some(before.clone());
+
+        let (mut device, restored) = boot(&disk, Fault::None);
+        assert_eq!(restored, Restored::Loaded, "{label}");
+        assert_eq!(device.status(), Status::Active { enabled: true }, "{label}");
+        assert_eq!(
+            device.set_enabled(&mut radio_off(), false),
+            Outcome::Saved,
+            "{label}: Off over inner-Newer without key must save",
+        );
+        assert_eq!(device.status(), Status::Active { enabled: false }, "{label}");
+
+        let after = disk.borrow().journal.clone().unwrap();
+        assert_eq!(after.len(), before.len(), "{label}: journal length changed");
+        assert_eq!((before[2], after[2]), (1, 0), "{label}: enabled/Off byte did not flip");
+        assert_eq!(&after[..2], &before[..2], "{label}: header bytes changed");
+        assert_eq!(&after[3..], &before[3..], "{label}: sealed bytes changed");
+
+        // Once the key returns, the saved Off record reads Newer again.
+        disk.borrow_mut().key = Some(key);
+        disk.borrow_mut().key_unreadable = false;
+        assert_eq!(
+            open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone())).err(),
+            Some(Unopened::Refused(Refusal::Newer)),
+            "{label}: open_journal must read Newer once key returns",
+        );
+        let (mut device, restored) = boot(&disk, Fault::None);
+        assert_eq!(restored, Restored::Loaded, "{label}");
+        assert_eq!(device.status(), Status::Active { enabled: false }, "{label}");
+        assert!(!device.status().may_connect(), "{label}");
+        assert_eq!(
+            device.set_enabled(&mut radio_off(), true),
+            Outcome::Refused(Refusal::Newer),
+            "{label}: On must read Newer once key returns",
+        );
+        assert_eq!(device.status(), Status::Newer, "{label}");
+        assert_eq!(device.open().err(), Some(Refusal::Newer), "{label}");
+        assert_eq!(device.forget(&mut radio_off(), ForgetRole::Member), Err(Refusal::WarnSoleAuthority), "{label}");
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
