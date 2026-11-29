@@ -590,12 +590,12 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         };
         let outcome = write_status(&mut self.journal, work.journal, at, len,
             status == (Status::Active { enabled: false }));
-        self.observe(outcome, status);
         if outcome == Outcome::Saved {
             work.sealed[..len].copy_from_slice(&work.journal[at..at + len]);
             work.sealed[len..].fill(0);
             self.sealed_len = len;
         }
+        self.observe(outcome, status);
         outcome
     }
 
