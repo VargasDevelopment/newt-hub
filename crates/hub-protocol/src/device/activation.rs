@@ -535,7 +535,11 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
     /// key with verification. Both steps run even if one fails, and each
     /// reports separately. Forget revokes nothing on the Hub.
     pub fn forget(&mut self, radio: &mut impl Radio, role: ForgetRole) -> Result<ForgetReport, Refusal> {
-        if role == (ForgetRole::SoleAuthority { warned_and_offered_transfer: false }) {
+        let authorized = match role {
+            ForgetRole::Member => self.known().is_ok(),
+            ForgetRole::SoleAuthority { warned_and_offered_transfer } => warned_and_offered_transfer,
+        };
+        if !authorized {
             return Err(Refusal::WarnSoleAuthority);
         }
         if !radio.fenced() {

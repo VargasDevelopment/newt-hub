@@ -403,9 +403,11 @@ fn unreadable_active_allows_only_forget_and_verified_forget_reopens_setup() {
     assert_eq!(device.open().err(), Some(Refusal::Uncertain));
     assert_eq!(device.begin_pending(&mut radio_off(), &mut entropy, &pending, ATTEMPT),
         Outcome::Refused(Refusal::Uncertain));
+    assert_eq!(device.forget(&mut radio_off(), ForgetRole::Member), Err(Refusal::WarnSoleAuthority));
     assert_eq!(disk.borrow().journal, old);
     disk.borrow_mut().unreadable = false;
-    assert!(device.forget(&mut radio_off(), ForgetRole::Member).unwrap().verified());
+    let warned = ForgetRole::SoleAuthority { warned_and_offered_transfer: true };
+    assert!(device.forget(&mut radio_off(), warned).unwrap().verified());
     assert_eq!(device.begin_pending(&mut radio_off(), &mut entropy, &pending, ATTEMPT), Outcome::Saved);
 }
 
@@ -542,7 +544,9 @@ fn an_unconfirmed_key_erase_blocks_progress_until_a_restore() {
         };
         assert_eq!(begin(&mut device), Outcome::Refused(Refusal::Uncertain), "erase, lands {lands}");
         // Forget itself stays available, and a verified one is enough to stop.
-        assert!(device.forget(&mut radio_off(), ForgetRole::Member).unwrap().verified());
+        assert_eq!(device.forget(&mut radio_off(), ForgetRole::Member), Err(Refusal::WarnSoleAuthority));
+        let warned = ForgetRole::SoleAuthority { warned_and_offered_transfer: true };
+        assert!(device.forget(&mut radio_off(), warned).unwrap().verified());
         drop(device);
         assert_eq!(begin(&mut boot(&disk, Fault::None).0), Outcome::Saved);
     }
