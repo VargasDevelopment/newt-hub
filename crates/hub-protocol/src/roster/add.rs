@@ -186,7 +186,7 @@ impl VerifiedRoster {
             &mut payload[..PAYLOAD_LEN],
         )
         .map_err(|error| match error {
-            crypto::Error::Entropy => Error::Entropy,
+            crypto::Error::Entropy | crypto::Error::ClonedState => Error::Entropy,
             _ => Error::Wrap,
         })?;
         payload[PAYLOAD_LEN..].copy_from_slice(&sealed.tag);

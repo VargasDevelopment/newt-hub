@@ -602,37 +602,43 @@ fn a_peer_that_pinned_another_history_cannot_enroll_the_joiner_on_this_one() {
 // enrolls no one.
 #[test]
 fn an_approval_without_entropy_says_so_and_changes_nothing() {
-    let (cast, mut roster) = Cast::new();
-    let (mut a, hello, mut b) = cast.readers(&roster, 1);
-    let run = exchange(&mut a, &mut b, hello, 11, false, |_, message| message).unwrap();
-    let before = roster.verified().unwrap().checkpoint();
-    let mut dead = fresh(9);
-    dead.suspend_for_entropy_failure();
-    let refused = approve(
-        &mut roster,
-        &cast.endpoint(),
-        &run.sent[10],
-        &mut dead,
-        &ID_KEY,
-        &CONTENT_KEY,
-        &cast.keys[0],
-    );
-    assert_eq!(refused, Err(Error::Crypto));
-    assert_eq!(roster.verified().unwrap().checkpoint(), before);
-    assert!(roster.retry().unwrap().is_none());
-    let (mut body, mut wrap) = (vec![0; 4096], vec![0; 512]);
-    let refused = roster.verified().unwrap().add_device(
-        &descriptor(C, &Key::new(7), &Key::new(8), C_WRAP_PUBLIC),
-        &mut dead,
-        &ID_KEY,
-        &CONTENT_KEY,
-        &mut body,
-        &mut wrap,
-    );
-    assert_eq!(
-        refused.err(),
-        Some(newt_hub_protocol::roster::Error::Entropy)
-    );
+    for cloned in [false, true] {
+        let (cast, mut roster) = Cast::new();
+        let (mut a, hello, mut b) = cast.readers(&roster, 1);
+        let run = exchange(&mut a, &mut b, hello, 11, false, |_, message| message).unwrap();
+        let before = roster.verified().unwrap().checkpoint();
+        let mut dead = fresh(9);
+        if cloned {
+            dead.suspend_for_clone();
+        } else {
+            dead.suspend_for_entropy_failure();
+        }
+        let refused = approve(
+            &mut roster,
+            &cast.endpoint(),
+            &run.sent[10],
+            &mut dead,
+            &ID_KEY,
+            &CONTENT_KEY,
+            &cast.keys[0],
+        );
+        assert_eq!(refused, Err(Error::Crypto));
+        assert_eq!(roster.verified().unwrap().checkpoint(), before);
+        assert!(roster.retry().unwrap().is_none());
+        let (mut body, mut wrap) = (vec![0; 4096], vec![0; 512]);
+        let refused = roster.verified().unwrap().add_device(
+            &descriptor(C, &Key::new(7), &Key::new(8), C_WRAP_PUBLIC),
+            &mut dead,
+            &ID_KEY,
+            &CONTENT_KEY,
+            &mut body,
+            &mut wrap,
+        );
+        assert_eq!(
+            refused.err(),
+            Some(newt_hub_protocol::roster::Error::Entropy)
+        );
+    }
 }
 
 // TEST-S5-01. A wrap that B's wrap secret cannot open leaves B inactive with
