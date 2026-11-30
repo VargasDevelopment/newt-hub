@@ -221,13 +221,13 @@ fn mac(key: &[u8; 32], value: &[u8; 32], data: &[&[u8]], out: &mut [u8; 32]) {
     let mut pad = Zeroizing::new([0x36; 64]);
     pad.iter_mut().zip(key).for_each(|(pad, key)| *pad ^= key);
     let mut hash = Sha256::new();
-    hash.update(&*pad);
+    hash.update(&pad[..]);
     hash.update(value);
     data.iter().for_each(|part| hash.update(part));
     hash.finalize_into_reset(out.into());
     // 0x36 becomes 0x5c.
     pad.iter_mut().for_each(|pad| *pad ^= 0x6a);
-    hash.update(&*pad);
-    hash.update(&*out);
+    hash.update(&pad[..]);
+    hash.update(&out[..]);
     hash.finalize_into_reset(out.into());
 }

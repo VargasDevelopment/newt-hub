@@ -63,13 +63,15 @@ impl From<Unavailable> for Error {
     }
 }
 
+type Verify = fn(&[u8; 65], &Hash, &[u8; 64]) -> core::result::Result<bool, Unavailable>;
+
 /// A port's P-256 operations, so the host and the device run the same
 /// verifier. Only a port makes one, and `ecdsa::verify` holds every signature
 /// to the profile before the port sees it.
 #[derive(Clone, Copy)]
 pub struct P256 {
     point: P256PointCheck,
-    verify: fn(&[u8; 65], &Hash, &[u8; 64]) -> core::result::Result<bool, Unavailable>,
+    verify: Verify,
 }
 
 impl P256 {
