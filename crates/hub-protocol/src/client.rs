@@ -9,8 +9,8 @@ use crate::{
     Decoder, Encoder,
     crypto::{NetworkEntropy, TryCryptoRng, open_record, seal_record, sha256},
     ecdsa::SignError,
-    roster::Checkpoint,
-    wire::{self, Codec, Form, MAX_SUCCESSORS, Name, RECORD_BUCKET, V1Bounds, Value, View},
+    roster::{Checkpoint, P256, SignedSuccessor},
+    wire::{self, Codec, Fault, Form, MAX_SUCCESSORS, Name, RECORD_BUCKET, V1Bounds, Value, View},
 };
 
 pub type Id = [u8; 16];
@@ -45,7 +45,18 @@ pub enum Error {
     /// The record cites roster state this reader has not adopted.
     Ahead,
     Crypto,
+    /// A platform operation could not run. Nothing was judged; try again.
+    Unavailable,
     Sign(SignError),
+}
+
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Form(error) => Self::Wire(error),
+            Fault::Unavailable => Self::Unavailable,
+        }
+    }
 }
 
 impl From<crate::Error> for Error {
@@ -315,21 +326,21 @@ impl<'b> Body<'b> {
 /// A roster/read reply: genesis (null for a suffix) and the signed
 /// successors in order. Each object still needs verification against the
 /// durable head.
-pub struct Chain<'a, 'c> {
+pub struct Chain<'a> {
     pub genesis: Option<&'a [u8]>,
-    codec: &'c Codec<'c>,
+    p256: P256,
     input: Decoder<'a>,
     left: usize,
 }
 
-pub fn chain<'a, 'c>(codec: &'c Codec<'c>, reply: &'a [u8]) -> Result<Chain<'a, 'c>> {
+pub fn chain(p256: P256, reply: &[u8]) -> Result<Chain<'_>> {
     let mut input = Decoder::new(reply);
     array(&mut input, 2)?;
     let genesis = if input.next()? == 0xf6 {
         input.null()?;
         None
     } else {
-        Some(codec.take(Form::Genesis, &mut input)?.encoded())
+        Some(p256.codec().take(Form::Genesis, &mut input)?.encoded())
     };
     let left = input.array(MAX_SUCCESSORS as usize)?;
     if left == 0 {
@@ -337,26 +348,24 @@ pub fn chain<'a, 'c>(codec: &'c Codec<'c>, reply: &'a [u8]) -> Result<Chain<'a, 
     }
     Ok(Chain {
         genesis,
-        codec,
+        p256,
         input,
         left,
     })
 }
 
-impl<'a> Iterator for Chain<'a, '_> {
-    type Item = Result<&'a [u8]>;
+impl<'a> Iterator for Chain<'a> {
+    type Item = Result<SignedSuccessor<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.left = self.left.checked_sub(1)?;
-        let next = self
-            .codec
-            .take(Form::SignedSuccessor, &mut self.input)
-            .map_err(Error::Wire)
+        let next = SignedSuccessor::take(self.p256, &mut self.input)
+            .map_err(Error::from)
             .and_then(|signed| {
                 if self.left == 0 {
                     end(&self.input)?;
                 }
-                Ok(signed.encoded())
+                Ok(signed)
             });
         if next.is_err() {
             self.left = 0;
@@ -365,31 +374,24 @@ impl<'a> Iterator for Chain<'a, '_> {
     }
 }
 
-/// The head of the state a signed successor adopts: the hash of its signed
-/// body.
-pub fn successor_head(codec: &Codec<'_>, signed: &[u8]) -> Result<Hash> {
-    let successor = codec.decode(Form::SignedSuccessor, signed)?;
-    Ok(sha256(successor.field(0)?.encoded()))
-}
-
 /// A record/read drop proof: the signed rotation whose manifest drops the
 /// book, the hash of its signed body (the state it adopts) and the book ID.
 /// None of it counts until the rotation is found in the durable chain.
 pub struct DropProof<'a> {
-    pub successor: &'a [u8],
+    pub successor: SignedSuccessor<'a>,
     pub head: Hash,
     pub book: Id,
 }
 
-pub fn drop_proof<'a>(codec: &Codec<'_>, reply: &'a [u8]) -> Result<DropProof<'a>> {
+pub fn drop_proof(p256: P256, reply: &[u8]) -> Result<DropProof<'_>> {
     let mut input = Decoder::new(reply);
     array(&mut input, 2)?;
-    let successor = codec.take(Form::SignedSuccessor, &mut input)?.encoded();
+    let successor = SignedSuccessor::take(p256, &mut input)?;
     let book = *input.fixed()?;
     end(&input)?;
     Ok(DropProof {
         successor,
-        head: successor_head(codec, successor)?,
+        head: successor.head()?,
         book,
     })
 }
@@ -408,28 +410,17 @@ impl<'a> Read<'a> {
     /// state. An envelope names both in its header; a drop proof names its
     /// book and its rotation's core names the collection. An absent reply
     /// names nothing. Only a drop proof holds P-256 points.
-    pub fn decode(
-        codec: &Codec<'_>,
-        reply: &'a [u8],
-        collection: &Hash,
-        book: &Id,
-    ) -> Result<Self> {
+    pub fn decode(p256: P256, reply: &'a [u8], collection: &Hash, book: &Id) -> Result<Self> {
         match reply.first() {
             Some(0xf6) if reply.len() == 1 => Ok(Self::Absent),
             Some(0x82) => {
-                let proof = drop_proof(codec, reply)?;
-                let core = codec
-                    .decode(Form::SignedSuccessor, proof.successor)?
-                    .field(0)?
-                    .view(Form::SignedBody)
-                    .field(0)?
-                    .view(Form::Core);
-                if core.field(2)?.bytes()? != collection || proof.book != *book {
+                let proof = drop_proof(p256, reply)?;
+                if proof.successor.collection()? != collection || proof.book != *book {
                     return Err(Error::Refused);
                 }
                 Ok(Self::Dropped(proof))
             }
-            _ => Envelope::decode(codec, reply, collection, book).map(Self::Record),
+            _ => Envelope::decode(reply, collection, book).map(Self::Record),
         }
     }
 }
@@ -441,8 +432,8 @@ pub struct Envelope<'a> {
 }
 
 impl<'a> Envelope<'a> {
-    fn decode(codec: &Codec<'_>, bytes: &'a [u8], collection: &Hash, book: &Id) -> Result<Self> {
-        let view = codec.decode(Form::Envelope, bytes)?;
+    fn decode(bytes: &'a [u8], collection: &Hash, book: &Id) -> Result<Self> {
+        let view = codec().decode(Form::Envelope, bytes)?;
         let header = view.field(0)?.view(Form::RecordHeader);
         if header.field(2)?.bytes()? != collection || header.field(3)?.bytes()? != book {
             return Err(Error::Refused);
@@ -709,9 +700,9 @@ fn seal(
     Ok(length)
 }
 
-/// The forms here that hold no P-256 point need no port.
+/// Only a successor and a genesis hold points; those take the caller's port.
 fn codec() -> Codec<'static> {
-    Codec::new(&V1Bounds, |_| false)
+    Codec::without_points(&V1Bounds)
 }
 
 fn fixed<const N: usize>(value: Value<'_>) -> Result<[u8; N]> {

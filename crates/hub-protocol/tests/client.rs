@@ -16,7 +16,7 @@ use newt_hub_protocol::{
         client::{self as host, Client, Failure, Transport},
         service_proof,
     },
-    roster::Checkpoint,
+    roster::{Checkpoint, P256},
     verify::HostPort,
     wire::RECORD_BUCKET,
 };
@@ -150,7 +150,7 @@ fn seal(position: &Position<'_>) -> Vec<u8> {
 
 fn open(reply: &[u8], key: &[u8; 32], bucket: &mut [u8; RECORD_BUCKET]) -> Result<Vec<u8>, Error> {
     let head = checkpoint(3, 0);
-    let Read::Record(envelope) = Read::decode(&codec(), reply, &head.collection, &BOOK)? else {
+    let Read::Record(envelope) = Read::decode(P256::HOST, reply, &head.collection, &BOOK)? else {
         panic!("not a record");
     };
     let record = envelope.admit(&head, |_| Ok(checkpoint(3, 0)))?;
@@ -415,7 +415,8 @@ fn a_body_is_served_once_and_its_receipt_answers_only_it() {
         );
     }
     let reply = send(&mut net, &mut read, &service).0.unwrap();
-    let Read::Record(envelope) = Read::decode(&codec(), &reply, &collection, &BOOK).unwrap() else {
+    let Read::Record(envelope) = Read::decode(P256::HOST, &reply, &collection, &BOOK).unwrap()
+    else {
         panic!("not a record");
     };
     assert_eq!(envelope.revision(), Ok(2));
@@ -529,7 +530,8 @@ fn a_record_opens_only_whole_in_scope_by_an_adopted_writer_and_with_its_key() {
     assert_eq!(bucket, [0; RECORD_BUCKET], "a wrong key leaves nothing");
 
     let head = checkpoint(3, 0);
-    let decode = |collection: &[u8; 32], book| Read::decode(&codec(), &envelope, collection, book);
+    let decode =
+        |collection: &[u8; 32], book| Read::decode(P256::HOST, &envelope, collection, book);
     assert!(matches!(decode(&[0; 32], &BOOK), Err(Error::Refused)));
     assert!(matches!(
         decode(&head.collection, &[6; 16]),
@@ -623,10 +625,9 @@ fn a_chain_reply_yields_its_objects_and_nothing_after_a_bad_one() {
         .concat()
     };
     let collect = |reply: &[u8]| {
-        let codec = codec();
-        client::chain(&codec, reply).map(|chain| {
+        client::chain(P256::HOST, reply).map(|chain| {
             chain
-                .map(|item| item.map(<[u8]>::to_vec))
+                .map(|item| item.map(|signed| signed.encoded().to_vec()))
                 .collect::<Vec<_>>()
         })
     };

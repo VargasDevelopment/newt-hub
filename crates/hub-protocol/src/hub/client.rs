@@ -11,8 +11,8 @@ use crate::{
     Decoder,
     client::{self, Body, Challenge, Cites, MAX_ENVELOPE, Read, Request, Service, Writer},
     crypto::{NetworkEntropy, TryCryptoRng, sha256},
-    roster::{Checkpoint, VerifiedRoster, durable::DurableRoster},
-    wire::{Form, Name, RECORD_BUCKET},
+    roster::{Checkpoint, P256, SignedSuccessor, VerifiedRoster, durable::DurableRoster},
+    wire::{Fault, Form, Name, RECORD_BUCKET},
 };
 
 /// Waits after consecutive retryable failures. After the last one the
@@ -41,11 +41,19 @@ pub enum Error {
     Rekey,
     /// A local durable read or write failed.
     Store,
+    /// A platform operation could not run. Nothing was judged; try again.
+    Unavailable,
 }
 
 impl From<crate::Error> for Error {
     fn from(_: crate::Error) -> Self {
         Self::Invalid
+    }
+}
+
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Self {
+        client::Error::from(fault).into()
     }
 }
 
@@ -61,6 +69,7 @@ impl From<client::Error> for Error {
             client::Error::Wire(_) | client::Error::Invalid => Self::Invalid,
             client::Error::Refused => Self::Refused,
             client::Error::Ahead => Self::Ahead,
+            client::Error::Unavailable => Self::Unavailable,
             client::Error::Crypto | client::Error::Sign(_) => Self::Crypto,
         }
     }
@@ -287,25 +296,26 @@ pub struct Chain<'a> {
 }
 
 pub fn chain(reply: &[u8]) -> Result<Chain<'_>> {
-    let codec = codec();
-    let mut chain = client::chain(&codec, reply)?;
+    let chain = client::chain(P256::HOST, reply)?;
     Ok(Chain {
         genesis: chain.genesis,
-        successors: chain.by_ref().collect::<client::Result<_>>()?,
+        successors: chain
+            .map(|signed| signed.map(|signed| signed.encoded()))
+            .collect::<client::Result<_>>()?,
     })
 }
 
 pub fn drop_proof(reply: &[u8]) -> Result<DropProof<'_>> {
-    Ok(client::drop_proof(&codec(), reply)?)
+    Ok(client::drop_proof(P256::HOST, reply)?)
 }
 
 pub fn scoped(reply: &[u8], collection: &Hash, book: &Id) -> Result<()> {
-    Read::decode(&codec(), reply, collection, book)?;
+    Read::decode(P256::HOST, reply, collection, book)?;
     Ok(())
 }
 
 pub fn successor_head(signed: &[u8]) -> Result<Hash> {
-    Ok(client::successor_head(&codec(), signed)?)
+    Ok(SignedSuccessor::decode(P256::HOST, signed)?.head()?)
 }
 
 pub fn seal_position(
@@ -338,7 +348,7 @@ pub fn open_position(
     bytes: &[u8],
 ) -> Result<Opened> {
     let head = roster.verified().map_err(|_| Error::Refused)?.checkpoint();
-    let Read::Record(envelope) = Read::decode(&codec(), bytes, &head.collection, book)? else {
+    let Read::Record(envelope) = Read::decode(P256::HOST, bytes, &head.collection, book)? else {
         return Err(Error::Invalid);
     };
     let epoch = envelope.current(&head)?;

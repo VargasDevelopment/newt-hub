@@ -35,7 +35,7 @@ use crate::{
         signed_successor,
     },
     verify::p256_prehash,
-    wire::{Form, MAX_SUCCESSORS, Name, View},
+    wire::{Fault, Form, MAX_SUCCESSORS, Name, View},
 };
 
 const STEPS: usize = 11;
@@ -68,11 +68,19 @@ pub enum Error {
     Invalid,
     Crypto,
     Store,
+    /// A platform operation could not run. Nothing was judged.
+    Unavailable,
 }
 
 impl From<crate::Error> for Error {
     fn from(_: crate::Error) -> Self {
         Self::Invalid
+    }
+}
+
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Self {
+        client::Error::from(fault).into()
     }
 }
 
@@ -83,8 +91,11 @@ impl From<super::Error> for Error {
 }
 
 impl From<crate::roster::Error> for Error {
-    fn from(_: crate::roster::Error) -> Self {
-        Self::Invalid
+    fn from(error: crate::roster::Error) -> Self {
+        match error {
+            crate::roster::Error::Unavailable => Self::Unavailable,
+            _ => Self::Invalid,
+        }
     }
 }
 
@@ -95,8 +106,11 @@ impl From<StoreError> for Error {
 }
 
 impl From<client::Error> for Error {
-    fn from(_: client::Error) -> Self {
-        Self::Invalid
+    fn from(error: client::Error) -> Self {
+        match error {
+            client::Error::Unavailable => Self::Unavailable,
+            _ => Self::Invalid,
+        }
     }
 }
 

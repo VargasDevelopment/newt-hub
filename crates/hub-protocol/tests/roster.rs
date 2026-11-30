@@ -446,16 +446,33 @@ fn a_body_rebuilds_only_the_state_whose_head_it_is() {
     assert!(slot.is_none());
 }
 
-fn accept_any(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {
-    true
-}
+const NO: u8 = 0;
+const YES: u8 = 1;
 
-fn reject_any(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {
-    false
-}
+/// A port with fixed answers; any other number must not be asked for.
+struct Says<const POINT: u8, const VERIFY: u8>;
 
-fn reject_point(_: &[u8; 65]) -> bool {
-    false
+impl<const POINT: u8, const VERIFY: u8> P256Port for Says<POINT, VERIFY> {
+    fn point(_: &[u8; 65]) -> Result<bool, Unavailable> {
+        assert!(POINT <= YES, "a point reached the port");
+        Ok(POINT == YES)
+    }
+
+    fn verify(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> Result<bool, Unavailable> {
+        assert!(VERIFY <= YES, "a signature reached the port");
+        Ok(VERIFY == YES)
+    }
+
+    fn sign(
+        _: &[u8; 32],
+        _: &[u8; 32],
+        _: &mut Nonces,
+        _: &mut [u8; 64],
+    ) -> Result<(), Unavailable> {
+        Err(Unavailable)
+    }
+
+    fn scrub() {}
 }
 
 // The device supplies its own P-256 port. The roster must consult it for both
@@ -465,17 +482,7 @@ fn injected_p256_port_decides_signatures_but_cannot_admit_high_s() {
     let genesis = fixture("genesis");
     let collection = sha256(&genesis);
     let high_s = fixture("high-s");
-    let anchor = |prehash| {
-        VerifiedRoster::genesis(
-            P256 {
-                point: p256_point,
-                prehash,
-            },
-            &collection,
-            &genesis,
-        )
-        .unwrap()
-    };
+    let anchor = |port| VerifiedRoster::genesis(port, &collection, &genesis).unwrap();
     assert_eq!(
         VerifiedRoster::genesis(P256::HOST, &collection, &genesis)
             .unwrap()
@@ -483,17 +490,16 @@ fn injected_p256_port_decides_signatures_but_cannot_admit_high_s() {
             .err(),
         Some(Error::Signature)
     );
-    let lenient = anchor(accept_any);
+    let lenient = anchor(P256::of::<Says<YES, YES>>());
     assert!(lenient.advance(&fixture("wrong-signer")).is_ok());
     assert_eq!(lenient.advance(&high_s).err(), Some(Error::Signature));
     assert_eq!(
-        anchor(reject_any).advance(&fixture("first-add")).err(),
+        anchor(P256::of::<Says<YES, NO>>())
+            .advance(&fixture("first-add"))
+            .err(),
         Some(Error::Signature)
     );
-    let no_points = P256 {
-        point: reject_point,
-        prehash: accept_any,
-    };
+    let no_points = P256::of::<Says<NO, YES>>();
     assert_eq!(
         VerifiedRoster::genesis(no_points, &collection, &genesis).err(),
         Some(Error::Wire(newt_hub_protocol::Error::Key))
@@ -528,27 +534,13 @@ fn halve(scalar: [u8; 32]) -> [u8; 32] {
     out
 }
 
-fn never_called(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {
-    panic!("an out-of-profile scalar reached the port");
-}
-
 // In-profile boundaries go to a port that accepts anything, so only the shared
 // scalar checks decide. Out-of-profile scalars go to a port that panics if
 // called. The signature is outside the signed body, so the head stays the same.
 #[test]
 fn scalars_outside_the_profile_never_reach_the_port() {
     let genesis = fixture("genesis");
-    let anchor = |prehash| {
-        VerifiedRoster::genesis(
-            P256 {
-                point: p256_point,
-                prehash,
-            },
-            &sha256(&genesis),
-            &genesis,
-        )
-        .unwrap()
-    };
+    let anchor = |port| VerifiedRoster::genesis(port, &sha256(&genesis), &genesis).unwrap();
     let mut successor = fixture("first-add");
     let signature = successor.len() - 64;
     let zero = [0; 32];
@@ -563,7 +555,11 @@ fn scalars_outside_the_profile_never_reach_the_port() {
     ] {
         successor[signature..signature + 32].copy_from_slice(&r);
         successor[signature + 32..].copy_from_slice(&s);
-        let port = if accepted { accept_any } else { never_called };
+        let port = if accepted {
+            P256::of::<Says<YES, YES>>()
+        } else {
+            P256::of::<Says<YES, 2>>()
+        };
         assert_eq!(
             anchor(port).advance(&successor).err(),
             (!accepted).then_some(Error::Signature),

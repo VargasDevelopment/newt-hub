@@ -5,6 +5,8 @@
 use hmac::Mac;
 use zeroize::Zeroizing;
 
+pub use crate::wire::Unavailable;
+
 use crate::crypto::mac;
 
 // The P-256 group order n and floor(n / 2). Checking 1 <= r < n and
@@ -18,7 +20,7 @@ const HALF_ORDER: [u8; 32] = [
     0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
 ];
 
-pub(crate) fn in_profile(signature: &[u8; 64]) -> bool {
+fn in_profile(signature: &[u8; 64]) -> bool {
     let (r, s) = signature.split_at(32);
     let zero = [0; 32];
     r != zero && r < &ORDER[..] && s != zero && s <= &HALF_ORDER[..]
@@ -36,11 +38,6 @@ fn minus(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     }
     out
 }
-
-/// The port could not run the operation, for example without memory. It says
-/// nothing about the input.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Unavailable;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignError {

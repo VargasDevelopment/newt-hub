@@ -5,10 +5,11 @@ pub mod durable;
 pub use add::{Add, signed_successor};
 
 use crate::{
+    Decoder,
     crypto::sha256,
-    ecdsa::{P256Port, in_profile},
+    ecdsa::{self, P256Port},
     wire::{
-        Codec, Form, MAX_DEVICES, MAX_SUCCESSORS, Name, P256PointCheck, P256PrehashVerify,
+        Codec, Fault, Form, MAX_DEVICES, MAX_SUCCESSORS, Name, P256PointCheck, Unavailable,
         V1Bounds, Value, View,
     },
 };
@@ -28,6 +29,9 @@ pub enum Error {
     Commitment,
     Manifest,
     Wrap,
+    /// A platform operation could not run. Nothing was judged and nothing
+    /// changed; try again.
+    Unavailable,
 }
 
 impl From<crate::Error> for Error {
@@ -44,35 +48,111 @@ pub struct Checkpoint {
     pub epoch: u64,
 }
 
-/// Platform P-256 operations, so the host and the device run the same verifier.
-/// The firmware supplies its SDK point check and prehash verifier.
-#[derive(Clone, Copy)]
-pub struct P256 {
-    pub point: P256PointCheck,
-    pub prehash: P256PrehashVerify,
-}
-
-impl P256 {
-    /// The operations of a port. One the port could not run reads as invalid,
-    /// so a refusal is never evidence of a forgery.
-    pub const fn of<P: P256Port>() -> Self {
-        Self {
-            point: |encoded| P::point(encoded) == Ok(true),
-            prehash: |public, digest, signature| P::verify(public, digest, signature) == Ok(true),
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Form(error) => Self::Wire(error),
+            Fault::Unavailable => Self::Unavailable,
         }
     }
 }
 
-#[cfg(all(feature = "host-verify", not(target_os = "none")))]
-impl P256 {
-    pub const HOST: Self = Self {
-        point: crate::verify::p256_point,
-        prehash: crate::verify::p256_prehash,
-    };
+impl From<Unavailable> for Error {
+    fn from(_: Unavailable) -> Self {
+        Self::Unavailable
+    }
 }
 
-/// A roster recipient. Recovery has role 3.
+/// A port's P-256 operations, so the host and the device run the same
+/// verifier. Only a port makes one, and `ecdsa::verify` holds every signature
+/// to the profile before the port sees it.
+#[derive(Clone, Copy)]
+pub struct P256 {
+    point: P256PointCheck,
+    verify: fn(&[u8; 65], &Hash, &[u8; 64]) -> core::result::Result<bool, Unavailable>,
+}
+
+impl P256 {
+    pub const fn of<P: P256Port>() -> Self {
+        Self {
+            point: P::point,
+            verify: ecdsa::verify::<P>,
+        }
+    }
+
+    #[cfg(all(feature = "host-verify", not(target_os = "none")))]
+    pub const HOST: Self = Self::of::<crate::verify::HostPort>();
+
+    pub(crate) fn codec(self) -> Codec<'static> {
+        Codec::new(&V1Bounds, self.point)
+    }
+}
+
+/// A signed successor whose form and points have been checked, so that no
+/// caller checks them again. Nothing in it is authenticated yet.
+#[derive(Clone, Copy)]
+pub struct SignedSuccessor<'a>(View<'a>);
+
+impl<'a> SignedSuccessor<'a> {
+    pub fn decode(p256: P256, bytes: &'a [u8]) -> core::result::Result<Self, Fault> {
+        p256.codec().decode(Form::SignedSuccessor, bytes).map(Self)
+    }
+
+    pub(crate) fn take(p256: P256, input: &mut Decoder<'a>) -> core::result::Result<Self, Fault> {
+        p256.codec().take(Form::SignedSuccessor, input).map(Self)
+    }
+
+    pub fn encoded(&self) -> &'a [u8] {
+        self.0.encoded()
+    }
+
+    /// The head of the state it adopts: the hash of its signed body.
+    pub fn head(&self) -> core::result::Result<Hash, crate::Error> {
+        Ok(sha256(self.body()?.encoded()))
+    }
+
+    pub(crate) fn collection(&self) -> core::result::Result<&'a [u8], crate::Error> {
+        self.body()?.field(0)?.view(Form::Core).field(2)?.bytes()
+    }
+
+    fn body(&self) -> core::result::Result<View<'a>, crate::Error> {
+        Ok(self.0.field(0)?.view(Form::SignedBody))
+    }
+}
+
+/// A roster recipient, read where it lies. Recovery has role 3.
 #[derive(Clone, Copy, PartialEq, Eq)]
+struct Row<'a> {
+    id: &'a Id,
+    role: u8,
+    signing: &'a [u8; 65],
+    service: &'a [u8; 65],
+    wrap: &'a [u8; 32],
+}
+
+impl<'a> Row<'a> {
+    fn decode(view: View<'a>) -> Result<Self> {
+        let role = match view.form() {
+            Form::Recovery => 3,
+            _ => u8::try_from(view.named(Name::Role)?.uint()?)
+                .map_err(|_| Error::Wire(crate::Error::Schema))?,
+        };
+        Ok(Self {
+            id: fixed(view.named(Name::Id)?)?,
+            role,
+            signing: fixed(view.named(Name::Signing)?)?,
+            service: fixed(view.named(Name::Service)?)?,
+            wrap: fixed(view.named(Name::WrapKey)?)?,
+        })
+    }
+
+    fn keys(&self) -> [&'a [u8]; 3] {
+        [self.signing, self.service, self.wrap]
+    }
+}
+
+/// A recipient the roster keeps.
+#[derive(Clone)]
 struct Member {
     id: Id,
     role: u8,
@@ -90,23 +170,22 @@ impl Member {
         wrap: [0; 32],
     };
 
-    fn decode(view: View<'_>) -> Result<Self> {
-        let role = match view.form() {
-            Form::Recovery => 3,
-            _ => u8::try_from(view.named(Name::Role)?.uint()?)
-                .map_err(|_| Error::Wire(crate::Error::Schema))?,
-        };
-        Ok(Self {
-            id: fixed(&view.named(Name::Id)?)?,
-            role,
-            signing: fixed(&view.named(Name::Signing)?)?,
-            service: fixed(&view.named(Name::Service)?)?,
-            wrap: fixed(&view.named(Name::WrapKey)?)?,
-        })
+    fn fill(&mut self, row: &Row<'_>) {
+        self.id = *row.id;
+        self.role = row.role;
+        self.signing = *row.signing;
+        self.service = *row.service;
+        self.wrap = *row.wrap;
     }
 
-    fn keys(&self) -> [&[u8]; 3] {
-        [&self.signing, &self.service, &self.wrap]
+    fn row(&self) -> Row<'_> {
+        Row {
+            id: &self.id,
+            role: self.role,
+            signing: &self.signing,
+            service: &self.service,
+            wrap: &self.wrap,
+        }
     }
 }
 
@@ -138,17 +217,17 @@ impl<'a> Successor<'a> {
         Ok(Self { body, core })
     }
 
-    fn devices(&self) -> Result<impl Iterator<Item = Result<Member>> + use<'a>> {
+    fn devices(&self) -> Result<impl Iterator<Item = Result<Row<'a>>> + use<'a>> {
         let rows = self.core.named(Name::Devices)?.items()?;
-        Ok(rows.map(|row| Member::decode(row?.view(Form::Device))))
+        Ok(rows.map(|row| Row::decode(row?.view(Form::Device))))
     }
 
-    fn recovery(&self) -> Result<Option<Member>> {
+    fn recovery(&self) -> Result<Option<Row<'a>>> {
         let recovery = self.core.named(Name::Recovery)?;
         if recovery.is_null() {
             return Ok(None);
         }
-        Member::decode(recovery.view(Form::Recovery)).map(Some)
+        Row::decode(recovery.view(Form::Recovery)).map(Some)
     }
 
     fn commitments(&self) -> Result<impl Iterator<Item = Result<Commitment>> + use<'a>> {
@@ -156,9 +235,9 @@ impl<'a> Successor<'a> {
         Ok(rows.map(|row| {
             let row = row?.view(Form::Commitment);
             Ok(Commitment {
-                id: fixed(&row.named(Name::Id)?)?,
+                id: *fixed(row.named(Name::Id)?)?,
                 version: row.field(1)?.uint()?,
-                digest: fixed(&row.field(2)?)?,
+                digest: *fixed(row.field(2)?)?,
             })
         }))
     }
@@ -206,12 +285,12 @@ impl VerifiedRoster {
         bytes: &[u8],
     ) -> Result<()> {
         *slot = None;
-        let genesis = codec(p256).decode(Form::Genesis, bytes)?;
+        let genesis = p256.codec().decode(Form::Genesis, bytes)?;
         let collection = sha256(genesis.encoded());
         if &collection != expected_collection {
             return Err(Error::Anchor);
         }
-        let initial = Member::decode(genesis.named(Name::Initial)?.view(Form::Device))?;
+        let initial = Row::decode(genesis.named(Name::Initial)?.view(Form::Device))?;
         let checkpoint = Checkpoint {
             collection,
             head: collection,
@@ -219,7 +298,7 @@ impl VerifiedRoster {
             epoch: 0,
         };
         let state = Self::empty_into(slot, p256, checkpoint);
-        state.devices[0] = initial;
+        state.devices[0].fill(&initial);
         state.device_count = 1;
         Ok(())
     }
@@ -236,9 +315,10 @@ impl VerifiedRoster {
         body: &[u8],
     ) -> Result<()> {
         *slot = None;
-        let body = codec(p256).decode(Form::SignedBody, body)?;
+        let body = p256.codec().decode(Form::SignedBody, body)?;
         let next = Successor::new(body)?;
-        if sha256(body.encoded()) != checkpoint.head
+        if !(1..=MAX_SUCCESSORS).contains(&checkpoint.version)
+            || sha256(body.encoded()) != checkpoint.head
             || next.core.field(2)?.bytes()? != checkpoint.collection
             || next.core.field(5)?.uint()? != checkpoint.version
             || next.core.field(6)?.uint()? != checkpoint.epoch
@@ -250,11 +330,11 @@ impl VerifiedRoster {
             .inspect_err(|_| *slot = None)
     }
 
-    /// Holds nothing and refuses every key and signature.
+    /// Holds nothing and can check nothing.
     const EMPTY: Self = Self {
         p256: P256 {
-            point: |_| false,
-            prehash: |_, _, _| false,
+            point: |_| Err(Unavailable),
+            verify: |_, _, _| Err(Unavailable),
         },
         checkpoint: Checkpoint {
             collection: [0; 32],
@@ -263,7 +343,7 @@ impl VerifiedRoster {
             epoch: 0,
         },
         core_hash: None,
-        devices: [Member::EMPTY; MAX_DEVICES],
+        devices: [const { Member::EMPTY }; MAX_DEVICES],
         device_count: 0,
         recovery: None,
         commitments: [Commitment::EMPTY; MAX_DEVICES + 1],
@@ -299,8 +379,14 @@ impl VerifiedRoster {
     /// Verify a signed successor and become its state. Nothing changes unless
     /// every check passes, and no second roster is held.
     pub fn advance_in_place(&mut self, bytes: &[u8]) -> Result<()> {
-        let successor = codec(self.p256).decode(Form::SignedSuccessor, bytes)?;
-        let body = successor.field(0)?.view(Form::SignedBody);
+        let signed = SignedSuccessor::decode(self.p256, bytes)?;
+        self.advance_signed(&signed)
+    }
+
+    /// `advance_in_place` with the successor already decoded, by this state's
+    /// own port.
+    pub fn advance_signed(&mut self, signed: &SignedSuccessor<'_>) -> Result<()> {
+        let body = signed.body()?;
         let next = Successor::new(body)?;
         let core = next.core;
         let parent = self.checkpoint;
@@ -323,8 +409,7 @@ impl VerifiedRoster {
         } else {
             self.authority()?
         };
-        let signature = fixed(&successor.field(1)?)?;
-        if !in_profile(&signature) || !(self.p256.prehash)(&signer.signing, &head, &signature) {
+        if !(self.p256.verify)(&signer.signing, &head, fixed(signed.0.field(1)?)?)? {
             return Err(Error::Signature);
         }
         self.check_transition(&next, kind)?;
@@ -352,7 +437,7 @@ impl VerifiedRoster {
         // The codec has already bounded both lists to these capacities.
         let mut devices = 0;
         for (slot, member) in self.devices.iter_mut().zip(next.devices()?) {
-            *slot = member?;
+            slot.fill(&member?);
             devices += 1;
         }
         let mut commitments = 0;
@@ -360,7 +445,9 @@ impl VerifiedRoster {
             *slot = row?;
             commitments += 1;
         }
-        self.recovery = next.recovery()?;
+        if let Some(recovery) = next.recovery()? {
+            self.recovery.insert(Member::EMPTY).fill(&recovery);
+        }
         self.core_hash = Some(sha256(next.core.encoded()));
         self.device_count = devices;
         self.commitment_count = commitments;
@@ -428,17 +515,18 @@ impl VerifiedRoster {
             .ok_or(Error::Transition)
     }
 
-    fn is_fresh(&self, member: &Member) -> bool {
+    fn is_fresh(&self, member: &Row<'_>) -> bool {
         !self.recipients().any(|old| {
+            let old = old.row();
             old.id == member.id || old.keys().iter().any(|key| member.keys().contains(key))
         })
     }
 
     fn check_transition(&self, next: &Successor<'_>, kind: u64) -> Result<()> {
         let old_count = self.device_count;
-        let old_authority = self.authority()?;
+        let old_authority = self.authority()?.row();
         let recovery = next.recovery()?;
-        let same_recovery = self.recovery == recovery;
+        let same_recovery = self.recovery.as_ref().map(Member::row) == recovery;
         let mut new_authority = None;
         let mut new_count = 0;
         let mut unchanged = 0;
@@ -448,11 +536,15 @@ impl VerifiedRoster {
             let device = device?;
             new_count += 1;
             keeps_authority |= device.id == old_authority.id;
-            if let Some(old) = self.devices().iter().find(|old| old.id == device.id)
+            if let Some(old) = self
+                .devices()
+                .iter()
+                .map(Member::row)
+                .find(|old| old.id == device.id)
                 && old.keys() == device.keys()
             {
                 same_keys += 1;
-                unchanged += usize::from(*old == device);
+                unchanged += usize::from(old == device);
             }
             if device.role == 1 {
                 new_authority.get_or_insert(device);
@@ -492,13 +584,13 @@ impl VerifiedRoster {
         let mut checked = 0;
         for member in next.devices()?.chain(next.recovery().transpose()) {
             let member = member?;
-            let new = next.commitment(&member.id)?;
-            let fresh = rotates || self.recipient(&member.id) != Some(&member);
+            let new = next.commitment(member.id)?;
+            let fresh = rotates || self.recipient(member.id).map(Member::row) != Some(member);
             if fresh {
                 if new.as_ref().ok_or(Error::Commitment)?.version != version {
                     return Err(Error::Commitment);
                 }
-            } else if new.as_ref() != self.commitment(&member.id) {
+            } else if new.as_ref() != self.commitment(member.id) {
                 return Err(Error::Commitment);
             }
             checked += usize::from(new.is_some());
@@ -530,7 +622,7 @@ impl VerifiedRoster {
     /// Validate a wrap against this head and its separately verified issuing
     /// state. The caller supplies the issuing state from this head's ancestry.
     pub fn verify_wrap(&self, issuing: &Self, recipient: &Id, bytes: &[u8]) -> Result<()> {
-        let wrap = codec(self.p256).decode(Form::Wrap, bytes)?;
+        let wrap = self.p256.codec().decode(Form::Wrap, bytes)?;
         let row = self.commitment(recipient).ok_or(Error::Commitment)?;
         let context = issuing.checkpoint;
         if row.version != context.version
@@ -540,18 +632,20 @@ impl VerifiedRoster {
         {
             return Err(Error::Wrap);
         }
-        let member = issuing.recipient(recipient).ok_or(Error::Wrap)?;
-        if self.recipient(recipient) != Some(member) || issuing.commitment(recipient) != Some(row) {
+        let member = issuing.recipient(recipient).ok_or(Error::Wrap)?.row();
+        if self.recipient(recipient).map(Member::row) != Some(member)
+            || issuing.commitment(recipient) != Some(row)
+        {
             return Err(Error::Wrap);
         }
         let header = wrap.field(0)?.view(Form::WrapHeader);
-        if Some(fixed(&header.field(0)?)?) != issuing.core_hash
+        if Some(fixed(header.field(0)?)?) != issuing.core_hash.as_ref()
             || header.field(1)?.uint()? != context.version
             || header.field(2)?.uint()? != context.epoch
-            || fixed(&header.field(3)?)? != context.collection
-            || &fixed(&header.field(5)?)? != recipient
+            || fixed(header.field(3)?)? != &context.collection
+            || fixed(header.field(5)?)? != recipient
             || header.field(6)?.uint()? != u64::from(member.role)
-            || header.field(7)?.bytes()? != member.wrap
+            || header.field(7)?.bytes()? != member.wrap.as_slice()
         {
             return Err(Error::Wrap);
         }
@@ -559,11 +653,7 @@ impl VerifiedRoster {
     }
 }
 
-fn codec(p256: P256) -> Codec<'static> {
-    Codec::new(&V1Bounds, p256.point)
-}
-
-fn fixed<const N: usize>(value: &Value<'_>) -> Result<[u8; N]> {
+fn fixed<'a, const N: usize>(value: Value<'a>) -> Result<&'a [u8; N]> {
     value
         .bytes()?
         .try_into()

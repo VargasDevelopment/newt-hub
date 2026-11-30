@@ -8,7 +8,7 @@ use std::{
     vec::Vec,
 };
 
-use super::{Checkpoint, Error, Hash, P256, VerifiedRoster, codec, fixed};
+use super::{Checkpoint, Error, Hash, P256, VerifiedRoster, fixed};
 use crate::{
     crypto::sha256,
     wire::{Form, MAX_DEVICES, MAX_SUCCESSORS},
@@ -491,10 +491,10 @@ fn object<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
 }
 
 fn parent_hash(signed: &[u8]) -> super::Result<Hash> {
-    let signed = codec(P256::HOST).decode(Form::SignedSuccessor, signed)?;
+    let signed = P256::HOST.codec().decode(Form::SignedSuccessor, signed)?;
     let body = signed.field(0)?.view(Form::SignedBody);
     let core = body.field(0)?.view(Form::Core);
-    fixed(&core.field(3)?)
+    fixed(core.field(3)?).copied()
 }
 
 /// The collection directory's exclusive lock, held while its files change.

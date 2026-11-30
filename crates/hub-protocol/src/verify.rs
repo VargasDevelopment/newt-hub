@@ -1,10 +1,11 @@
+use crate::wire::Unavailable;
 use p256::{
     PublicKey,
     ecdsa::{Signature, VerifyingKey, signature::hazmat::PrehashVerifier},
 };
 #[cfg(feature = "client-crypto")]
 use {
-    crate::ecdsa::{Nonces, P256Port, Unavailable},
+    crate::ecdsa::{Nonces, P256Port},
     p256::{
         FieldBytes, NonZeroScalar, ProjectivePoint, Scalar,
         elliptic_curve::{
@@ -16,8 +17,9 @@ use {
     zeroize::Zeroizing,
 };
 
-pub fn p256_point(encoded: &[u8; 65]) -> bool {
-    encoded[0] == 4 && PublicKey::from_sec1_bytes(encoded).is_ok()
+/// A `wire::P256PointCheck`, which the host can always run.
+pub fn p256_point(encoded: &[u8; 65]) -> Result<bool, Unavailable> {
+    Ok(encoded[0] == 4 && PublicKey::from_sec1_bytes(encoded).is_ok())
 }
 
 pub fn p256_prehash(public: &[u8; 65], digest: &[u8; 32], signature: &[u8; 64]) -> bool {
@@ -40,7 +42,7 @@ pub struct HostPort;
 #[cfg(feature = "client-crypto")]
 impl P256Port for HostPort {
     fn point(encoded: &[u8; 65]) -> Result<bool, Unavailable> {
-        Ok(p256_point(encoded))
+        p256_point(encoded)
     }
 
     fn verify(

@@ -5,7 +5,6 @@ use std::cell::{Cell, RefCell};
 use newt_hub_protocol::{
     crypto::{hmac_sha256, sha256},
     ecdsa::{Nonces, P256Port, SignError, Unavailable, sign, verify},
-    roster::P256,
     verify::{HostPort, p256_prehash},
 };
 use p256::ecdsa::{Signature, SigningKey, signature::hazmat::PrehashSigner};
@@ -283,8 +282,4 @@ fn a_port_that_could_not_run_is_unavailable_and_never_valid() {
         verify::<Scripted>(&key, &digest, &signature),
         Err(Unavailable)
     );
-    let port = P256::of::<Scripted>();
-    assert!(!(port.point)(&key) && !(port.prehash)(&key, &digest, &signature));
-    let port = P256::of::<HostPort>();
-    assert!((port.point)(&key) && (port.prehash)(&key, &digest, &signature));
 }

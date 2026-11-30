@@ -71,7 +71,7 @@ impl<S: Signer, T: Transport> Session<'_, S, T> {
                     // A held state's exact bytes are checked when judged.
                     let proof = client::drop_proof(&reply)?;
                     let held = self.roster.find(&proof.head).map_err(store)?.is_some();
-                    if !held && !self.admit(proof.successor)? {
+                    if !held && !self.admit(proof.successor.encoded())? {
                         continue;
                     }
                     Reply::Dropped(reply)

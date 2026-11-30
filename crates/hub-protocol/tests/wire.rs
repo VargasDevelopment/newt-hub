@@ -432,7 +432,7 @@ fn rejects_noncanonical_types_fields_and_lengths() {
     for nonminimal in [&[0x83, 0x18, 17, 1, 1][..], &[0x98, 3, 17, 1, 1]] {
         assert_eq!(
             codec.validate(ContentDerivationInfo, nonminimal),
-            Err(Error::NonCanonical)
+            Err(Error::NonCanonical.into())
         );
     }
     for invalid in [
@@ -454,10 +454,10 @@ fn rejects_noncanonical_types_fields_and_lengths() {
     }
     let mut locator = vector("Locator", 0);
     *locator.last_mut().unwrap() = 0xff;
-    assert_eq!(codec.validate(Locator, &locator), Err(Error::Utf8));
+    assert_eq!(codec.validate(Locator, &locator), Err(Error::Utf8.into()));
     let mut info = vector("SasInfo", 0);
     info[3] = 31;
-    assert_eq!(codec.validate(SasInfo, &info), Err(Error::Schema));
+    assert_eq!(codec.validate(SasInfo, &info), Err(Error::Schema.into()));
     let start = vector("PairStart", 0);
     for end in 0..start.len() {
         assert!(codec.validate(PairStart, &start[..end]).is_err());
@@ -470,11 +470,11 @@ fn limits_are_applied_before_consuming_each_variable_kind() {
     // The over-bound declarations are deliberately followed by no payload.
     assert_eq!(
         codec.validate(CaTrust, &[0x82, 0x18, 26, 0x78, 254]),
-        Err(Error::Bound)
+        Err(Error::Bound.into())
     );
     assert_eq!(
         codec.validate(RotationManifest, &[0x82, 0x18, 24, 0x98, 201]),
-        Err(Error::Bound)
+        Err(Error::Bound.into())
     );
     // The encoded local record ends with the ciphertext length and tag.
     let sealed = vector("LocalSealedRecord", 0);
@@ -484,7 +484,7 @@ fn limits_are_applied_before_consuming_each_variable_kind() {
     oversized.extend_from_slice(&[0x59, 0x03, 0x6b]); // 875, without payload
     assert_eq!(
         codec.validate(LocalSealedRecord, &oversized),
-        Err(Error::Bound)
+        Err(Error::Bound.into())
     );
 }
 
@@ -515,9 +515,9 @@ fn preserves_unicode_and_checks_padding_and_revision_overflow() {
     codec.pad_locator(&composed, &mut out).unwrap();
     assert_eq!(codec.unpad_locator(&out), Ok(composed.as_slice()));
     out[511] = 1;
-    assert_eq!(codec.unpad_locator(&out), Err(Error::NonCanonical));
+    assert_eq!(codec.unpad_locator(&out), Err(Error::NonCanonical.into()));
     out[0] = 255;
-    assert_eq!(codec.unpad_locator(&out), Err(Error::Bound));
+    assert_eq!(codec.unpad_locator(&out), Err(Error::Bound.into()));
     assert_eq!(next_revision(u32::MAX - 1), Ok(u32::MAX));
     assert_eq!(next_revision(u32::MAX), Err(Error::Bound));
 }
@@ -536,20 +536,23 @@ fn rejects_invalid_points_and_noncanonical_x25519_encodings() {
     let offset = find(&device, &[0x58, 65]) + 2;
     let mut off_curve = device.clone();
     off_curve[offset + 1..offset + 65].fill(0);
-    assert_eq!(codec.validate(Device, &off_curve), Err(Error::Key));
+    assert_eq!(codec.validate(Device, &off_curve), Err(Error::Key.into()));
     let mut wrong_prefix = device.clone();
     wrong_prefix[offset] = 0;
-    assert_eq!(codec.validate(Device, &wrong_prefix), Err(Error::Key));
+    assert_eq!(
+        codec.validate(Device, &wrong_prefix),
+        Err(Error::Key.into())
+    );
     let mut top_bit = device.clone();
     *top_bit.last_mut().unwrap() |= 0x80;
-    assert_eq!(codec.validate(Device, &top_bit), Err(Error::Key));
+    assert_eq!(codec.validate(Device, &top_bit), Err(Error::Key.into()));
     let mut prime = [0xff; 32];
     prime[0] = 0xed;
     prime[31] = 0x7f;
     let mut large = device;
     let len = large.len();
     large[len - 32..].copy_from_slice(&prime);
-    assert_eq!(codec.validate(Device, &large), Err(Error::Key));
+    assert_eq!(codec.validate(Device, &large), Err(Error::Key.into()));
     large[len - 32] -= 1;
     assert!(codec.validate(Device, &large).is_ok());
 }
@@ -563,18 +566,30 @@ fn rejects_duplicate_ids_and_keys_across_roles_and_slots() {
     let second = first + a.len();
     let mut duplicate_id = core.clone();
     duplicate_id[second + 2..second + 18].copy_from_slice(&a[2..18]);
-    assert_eq!(codec.validate(Core, &duplicate_id), Err(Error::Duplicate));
+    assert_eq!(
+        codec.validate(Core, &duplicate_id),
+        Err(Error::Duplicate.into())
+    );
     let mut decreasing_id = core.clone();
     decreasing_id[second + 2..second + 18].fill(0);
-    assert_eq!(codec.validate(Core, &decreasing_id), Err(Error::Order));
+    assert_eq!(
+        codec.validate(Core, &decreasing_id),
+        Err(Error::Order.into())
+    );
     let offset = find(&a, &[0x58, 65]) + 2;
     let mut cross_slot = core.clone();
     cross_slot[second + offset + 67..second + offset + 132]
         .copy_from_slice(&a[offset..offset + 65]);
-    assert_eq!(codec.validate(Core, &cross_slot), Err(Error::Duplicate));
+    assert_eq!(
+        codec.validate(Core, &cross_slot),
+        Err(Error::Duplicate.into())
+    );
     let mut same_member = a.clone();
     same_member[offset + 67..offset + 132].copy_from_slice(&a[offset..offset + 65]);
-    assert_eq!(codec.validate(Device, &same_member), Err(Error::Duplicate));
+    assert_eq!(
+        codec.validate(Device, &same_member),
+        Err(Error::Duplicate.into())
+    );
     for shared in [2..18, a.len() - 32..a.len()] {
         let mut colliding = vector("Recovery", 0);
         let len = colliding.len();
@@ -585,12 +600,18 @@ fn rejects_duplicate_ids_and_keys_across_roles_and_slots() {
         }
         let mut with_recovery = core[..core.len() - 1].to_vec();
         with_recovery.extend_from_slice(&colliding);
-        assert_eq!(codec.validate(Core, &with_recovery), Err(Error::Duplicate));
+        assert_eq!(
+            codec.validate(Core, &with_recovery),
+            Err(Error::Duplicate.into())
+        );
     }
     let mut start = vector("PairStart", 0);
     let second = find(&start, &a) + a.len();
     start[second..].copy_from_slice(&a);
-    assert_eq!(codec.validate(PairStart, &start), Err(Error::Duplicate));
+    assert_eq!(
+        codec.validate(PairStart, &start),
+        Err(Error::Duplicate.into())
+    );
 }
 
 #[test]
@@ -612,12 +633,12 @@ fn rejects_reordered_or_duplicate_commitments_manifests_and_inventory() {
         invalid.extend_from_slice(&row);
         invalid.extend_from_slice(&row);
         invalid.extend_from_slice(&list[position + row.len()..]);
-        assert_eq!(codec.validate(form, &invalid), Err(Error::Duplicate));
+        assert_eq!(codec.validate(form, &invalid), Err(Error::Duplicate.into()));
 
         let id_offset = find(&row, &[0x50]) + 1;
         let second_id = position + row.len() + id_offset;
         invalid[second_id..second_id + 16].fill(0);
-        assert_eq!(codec.validate(form, &invalid), Err(Error::Order));
+        assert_eq!(codec.validate(form, &invalid), Err(Error::Order.into()));
     }
 }
 
@@ -641,7 +662,7 @@ fn origin_and_trust_bytes_must_match() {
                 out.text(invalid)?;
                 out.bytes(&[3; 32])
             }),
-            Err(Error::Schema)
+            Err(Error::Schema.into())
         );
     }
     for pin in [origin, "https://example.com:444"] {
@@ -667,7 +688,11 @@ fn rejects_invalid_wire_relationships() {
         let label = parts.next().unwrap();
         let form = form(parts.next().unwrap());
         let bytes = hex(parts.next().unwrap());
-        assert_eq!(codec.validate(form, &bytes), Err(Error::Schema), "{label}");
+        assert_eq!(
+            codec.validate(form, &bytes),
+            Err(Error::Schema.into()),
+            "{label}"
+        );
     }
 }
 
@@ -700,7 +725,7 @@ fn rejects_noncanonical_ipv6_and_ip_ca_trust() {
             out.uint(26)?;
             out.text(&ip)
         }),
-        Err(Error::Schema)
+        Err(Error::Schema.into())
     );
 }
 
@@ -799,7 +824,7 @@ fn every_variable_bound_is_applied_by_the_codec() {
         );
         assert_eq!(
             Codec::new(&Exact(form, index, length - 1), p256_point).validate(form, &bytes),
-            Err(Error::Bound),
+            Err(Error::Bound.into()),
             "{form:?} {field:?}"
         );
     }
@@ -856,7 +881,7 @@ fn every_frozen_v1_bound_accepts_its_limit_and_refuses_one_more() {
         );
         assert_eq!(
             codec.validate(form, &hex(over)),
-            Err(Error::Bound),
+            Err(Error::Bound.into()),
             "{label}"
         );
     }

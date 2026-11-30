@@ -15,7 +15,7 @@ use crate::{
     crypto::sha256,
     roster::{P256, VerifiedRoster},
     verify::{p256_point, p256_prehash},
-    wire::{Codec, Form, Name, V1Bounds, next_revision, origin_host},
+    wire::{Codec, Fault, Form, Name, V1Bounds, next_revision, origin_host},
 };
 
 pub use crate::client::{Hash, Id, Operation};
@@ -48,6 +48,15 @@ pub enum Error {
 impl From<crate::Error> for Error {
     fn from(_: crate::Error) -> Self {
         Self::Invalid
+    }
+}
+
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Form(_) => Self::Invalid,
+            Fault::Unavailable => Self::Storage,
+        }
     }
 }
 
@@ -122,7 +131,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         service_key: [u8; 65],
         now: u64,
     ) -> Result<Id> {
-        if !p256_point(&service_key) {
+        if p256_point(&service_key) != Ok(true) {
             return Err(Error::Invalid);
         }
         let entropy = &mut self.entropy;
