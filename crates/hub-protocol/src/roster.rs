@@ -212,15 +212,13 @@ impl VerifiedRoster {
             return Err(Error::Anchor);
         }
         let initial = Member::decode(genesis.named(Name::Initial)?.view(Form::Device))?;
-        let state = slot.insert(Self::empty(
-            p256,
-            Checkpoint {
-                collection,
-                head: collection,
-                version: 0,
-                epoch: 0,
-            },
-        ));
+        let checkpoint = Checkpoint {
+            collection,
+            head: collection,
+            version: 0,
+            epoch: 0,
+        };
+        let state = Self::empty_into(slot, p256, checkpoint);
         state.devices[0] = initial;
         state.device_count = 1;
         Ok(())
@@ -247,22 +245,38 @@ impl VerifiedRoster {
         {
             return Err(Error::Anchor);
         }
-        slot.insert(Self::empty(p256, *checkpoint))
+        Self::empty_into(slot, p256, *checkpoint)
             .adopt(&next)
             .inspect_err(|_| *slot = None)
     }
 
-    fn empty(p256: P256, checkpoint: Checkpoint) -> Self {
-        Self {
-            p256,
-            checkpoint,
-            core_hash: None,
-            devices: [Member::EMPTY; MAX_DEVICES],
-            device_count: 0,
-            recovery: None,
-            commitments: [Commitment::EMPTY; MAX_DEVICES + 1],
-            commitment_count: 0,
-        }
+    /// Holds nothing and refuses every key and signature.
+    const EMPTY: Self = Self {
+        p256: P256 {
+            point: |_| false,
+            prehash: |_, _, _| false,
+        },
+        checkpoint: Checkpoint {
+            collection: [0; 32],
+            head: [0; 32],
+            version: 0,
+            epoch: 0,
+        },
+        core_hash: None,
+        devices: [Member::EMPTY; MAX_DEVICES],
+        device_count: 0,
+        recovery: None,
+        commitments: [Commitment::EMPTY; MAX_DEVICES + 1],
+        commitment_count: 0,
+    };
+
+    /// Copied from a constant: a literal with run-time fields is first built
+    /// on the stack.
+    fn empty_into(slot: &mut Option<Self>, p256: P256, checkpoint: Checkpoint) -> &mut Self {
+        let state = slot.insert(Self::EMPTY);
+        state.p256 = p256;
+        state.checkpoint = checkpoint;
+        state
     }
 
     pub fn checkpoint(&self) -> Checkpoint {
