@@ -5,7 +5,10 @@ use std::{
     net::SocketAddr,
     path::Path,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     task::{Context, Poll, ready},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -16,6 +19,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, Path as Suffix, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::map_response,
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -48,6 +52,8 @@ use crate::{
 
 const CBOR: HeaderValue = HeaderValue::from_static("application/cbor");
 const MAX_CONNECTIONS: usize = 64;
+// A kept connection carries a device's whole pass; the last reply closes it.
+const MAX_REQUESTS: u32 = 256;
 // Requests waiting for the single SQLite worker; more get 503 at once.
 const MAX_QUEUED: usize = 32;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -205,6 +211,8 @@ async fn accept(listener: TcpListener, acceptor: TlsAcceptor, app: Router, deadl
                 continue;
             }
         };
+        // A kept connection's small reply must not wait for an acknowledgement.
+        let _ = stream.set_nodelay(true);
         // At the connection bound, close new connections at once.
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             continue;
@@ -229,8 +237,17 @@ where
     let Ok(Ok(tls)) = timeout(deadlines.handshake, acceptor.accept(socket)).await else {
         return;
     };
+    let served = Arc::new(AtomicU32::new(0));
+    let app = app.layer(map_response(move |mut response: Response| {
+        if served.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_REQUESTS {
+            let close = HeaderValue::from_static("close");
+            response.headers_mut().insert(header::CONNECTION, close);
+        }
+        std::future::ready(response)
+    }));
     let _ = http1::Builder::new()
         .timer(TokioTimer::new())
+        // Also bounds how long a kept connection waits for its next request.
         .header_read_timeout(deadlines.header)
         .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
         .await;

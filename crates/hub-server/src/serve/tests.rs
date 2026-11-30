@@ -9,10 +9,7 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Mutex, atomic::AtomicUsize},
     task::Waker,
 };
 
@@ -319,6 +316,58 @@ fn each_stalled_phase_expires() {
                 assert!(seen.is_empty(), "{phase}");
             }
         }
+    });
+}
+
+/// One whole reply without a body, and nothing after it.
+async fn empty_reply(stream: &mut (impl AsyncRead + Unpin)) -> String {
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"\r\n\r\n") {
+        let mut buffer = [0; 1024];
+        let got = read(stream, &mut buffer).await.unwrap();
+        assert!(got > 0, "closed inside a reply");
+        seen.extend_from_slice(&buffer[..got]);
+    }
+    String::from_utf8(seen).unwrap().to_ascii_lowercase()
+}
+
+// One connection serves requests up to its limit. The last reply says so,
+// and then the server closes.
+#[test]
+fn a_kept_connection_ends_at_its_request_limit() {
+    let tls = tls_pair();
+    let request = b"POST /v1/none HTTP/1.1\r\nHost: hub.example.com\r\nContent-Length: 0\r\n\r\n";
+    paused(async {
+        let start = Instant::now();
+        let mut stream = tls.connect(serve_pipe(&tls)).await;
+        for at in 1..=MAX_REQUESTS {
+            write_all(&mut stream, request).await;
+            let reply = empty_reply(&mut stream).await;
+            assert!(reply.starts_with("http/1.1 404 "), "{at}: {reply}");
+            let closes = reply.contains("\r\nconnection: close\r\n");
+            assert_eq!(closes, at == MAX_REQUESTS, "{at}");
+        }
+        assert!(until_closed(&mut stream, Duration::ZERO).await.is_empty());
+        assert_eq!(start.elapsed(), Duration::ZERO, "not the idle limit");
+    });
+}
+
+// A kept connection waits one deadline for its next request, counted from
+// the reply before it.
+#[test]
+fn an_idle_kept_connection_is_closed() {
+    let tls = tls_pair();
+    let request = b"POST /v1/none HTTP/1.1\r\nHost: hub.example.com\r\nContent-Length: 0\r\n\r\n";
+    paused(async {
+        let mut stream = tls.connect(serve_pipe(&tls)).await;
+        for _ in 0..3 {
+            sleep(DEADLINE * 3 / 4).await;
+            write_all(&mut stream, request).await;
+            empty_reply(&mut stream).await;
+        }
+        let start = Instant::now();
+        assert!(until_closed(&mut stream, Duration::ZERO).await.is_empty());
+        assert_eq!(start.elapsed(), DEADLINE);
     });
 }
 
