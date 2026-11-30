@@ -6,6 +6,7 @@ pub use add::{Add, signed_successor};
 
 use crate::{
     crypto::sha256,
+    ecdsa::{P256Port, in_profile},
     wire::{
         Codec, Form, MAX_DEVICES, MAX_SUCCESSORS, Name, P256PointCheck, P256PrehashVerify,
         V1Bounds, Value, View,
@@ -51,29 +52,23 @@ pub struct P256 {
     pub prehash: P256PrehashVerify,
 }
 
+impl P256 {
+    /// The operations of a port. One the port could not run reads as invalid,
+    /// so a refusal is never evidence of a forgery.
+    pub const fn of<P: P256Port>() -> Self {
+        Self {
+            point: |encoded| P::point(encoded) == Ok(true),
+            prehash: |public, digest, signature| P::verify(public, digest, signature) == Ok(true),
+        }
+    }
+}
+
 #[cfg(all(feature = "host-verify", not(target_os = "none")))]
 impl P256 {
     pub const HOST: Self = Self {
         point: crate::verify::p256_point,
         prehash: crate::verify::p256_prehash,
     };
-}
-
-// The P-256 group order n and floor(n / 2). Checking 1 <= r < n and
-// 1 <= s <= n / 2 here keeps every platform port inside the signature profile.
-const ORDER: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
-];
-const HALF_ORDER: [u8; 32] = [
-    0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
-];
-
-fn in_profile(signature: &[u8; 64]) -> bool {
-    let (r, s) = signature.split_at(32);
-    let zero = [0; 32];
-    r != zero && r < &ORDER[..] && s != zero && s <= &HALF_ORDER[..]
 }
 
 /// A roster recipient. Recovery has role 3.

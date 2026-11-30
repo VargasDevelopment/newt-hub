@@ -29,7 +29,7 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn mac(key: &[u8], bytes: &[u8]) -> Hmac<Sha256> {
+pub(crate) fn mac(key: &[u8], bytes: &[u8]) -> Hmac<Sha256> {
     let mut state =
         <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key).expect("HMAC accepts all key lengths");
     state.update(bytes);

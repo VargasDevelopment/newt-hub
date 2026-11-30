@@ -11,8 +11,9 @@ cryptographic primitives. It uses caller-owned buffers and builds without
   up to 2^32 fresh seals per content key with 512-byte plaintext,
   including failed and staged seals.
 - `host-verify` enables host P-256 point and prehash signature verification
-  (`roster::P256::HOST`) and the host roster store. A firmware caller
-  supplies its SDK point check and prehash verifier as `roster::P256`.
+  (`roster::P256::HOST`, `verify::HostPort`) and the host roster store. A
+  firmware caller implements `ecdsa::P256Port` over its SDK and passes
+  `roster::P256::of` it.
 - Supply limits for each variable field through `wire::Bounds`. Field
   numbers count from zero after the purpose tag. Byte and text limits
   measure payload bytes. List limits count rows. The schemas bound nesting

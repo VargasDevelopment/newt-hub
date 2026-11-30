@@ -12,6 +12,8 @@ pub mod backup;
 pub mod crypto;
 #[cfg(feature = "client-crypto")]
 pub mod device;
+#[cfg(feature = "client-crypto")]
+pub mod ecdsa;
 #[cfg(all(feature = "host-verify", not(target_os = "none")))]
 pub mod verify;
 
