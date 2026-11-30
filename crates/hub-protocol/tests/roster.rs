@@ -394,7 +394,13 @@ fn a_body_rebuilds_only_the_state_whose_head_it_is() {
         state.advance_in_place(link).unwrap();
         let body = signed_body(link);
         let at = state.checkpoint();
-        let load = |at: &Checkpoint, body: &[u8]| VerifiedRoster::from_body(P256::HOST, at, body);
+        // The slot starts with a good state, which no error may leave behind.
+        let load = |at: &Checkpoint, body: &[u8]| {
+            let mut slot = Some(state.clone());
+            let built = VerifiedRoster::from_body_into(&mut slot, P256::HOST, at, body);
+            assert_eq!(slot.is_some(), built.is_ok());
+            built.map(|()| slot.unwrap())
+        };
         let rebuilt = load(&at, &body).unwrap();
         assert_eq!(rebuilt.checkpoint(), at);
         assert_eq!(rebuilt.core_hash(), state.core_hash());
@@ -431,8 +437,13 @@ fn a_body_rebuilds_only_the_state_whose_head_it_is() {
         assert!(load(&at, &[&body[..], &[0]].concat()).is_err());
         assert!(load(&at, link).is_err(), "a successor is not a body");
     }
-    let genesis = verify(&chain[0], []).checkpoint();
-    assert!(VerifiedRoster::from_body(P256::HOST, &genesis, &chain[0]).is_err());
+    let mut slot = Some(verify(&chain[0], []));
+    let genesis = slot.as_ref().unwrap().checkpoint();
+    assert!(VerifiedRoster::from_body_into(&mut slot, P256::HOST, &genesis, &chain[0]).is_err());
+    slot = Some(state);
+    let wrong = VerifiedRoster::genesis_into(&mut slot, P256::HOST, &[0; 32], &chain[0]);
+    assert_eq!(wrong, Err(Error::Anchor));
+    assert!(slot.is_none());
 }
 
 fn accept_any(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {

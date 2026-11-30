@@ -192,12 +192,27 @@ pub struct VerifiedRoster {
 
 impl VerifiedRoster {
     pub fn genesis(p256: P256, expected_collection: &Hash, bytes: &[u8]) -> Result<Self> {
+        let mut slot = None;
+        Self::genesis_into(&mut slot, p256, expected_collection, bytes)?;
+        slot.ok_or(Error::Anchor)
+    }
+
+    /// `genesis` built in the caller's storage, so no roster is on the stack.
+    /// The slot is empty after an error.
+    pub fn genesis_into(
+        slot: &mut Option<Self>,
+        p256: P256,
+        expected_collection: &Hash,
+        bytes: &[u8],
+    ) -> Result<()> {
+        *slot = None;
         let genesis = codec(p256).decode(Form::Genesis, bytes)?;
         let collection = sha256(genesis.encoded());
         if &collection != expected_collection {
             return Err(Error::Anchor);
         }
-        let mut state = Self::empty(
+        let initial = Member::decode(genesis.named(Name::Initial)?.view(Form::Device))?;
+        let state = slot.insert(Self::empty(
             p256,
             Checkpoint {
                 collection,
@@ -205,17 +220,24 @@ impl VerifiedRoster {
                 version: 0,
                 epoch: 0,
             },
-        );
-        state.devices[0] = Member::decode(genesis.named(Name::Initial)?.view(Form::Device))?;
+        ));
+        state.devices[0] = initial;
         state.device_count = 1;
-        Ok(state)
+        Ok(())
     }
 
     /// The state at `checkpoint`, from the signed body this reader verified
-    /// and adopted there. Its hash is the checkpoint's head, so the bytes may
-    /// come from anywhere; the checkpoint must be this reader's own. Genesis
-    /// has no body.
-    pub fn from_body(p256: P256, checkpoint: &Checkpoint, body: &[u8]) -> Result<Self> {
+    /// and adopted there, built in the caller's storage. Its hash is the
+    /// checkpoint's head, so the bytes may come from anywhere; the checkpoint
+    /// must be this reader's own. Genesis has no body. The slot is empty after
+    /// an error.
+    pub fn from_body_into(
+        slot: &mut Option<Self>,
+        p256: P256,
+        checkpoint: &Checkpoint,
+        body: &[u8],
+    ) -> Result<()> {
+        *slot = None;
         let body = codec(p256).decode(Form::SignedBody, body)?;
         let next = Successor::new(body)?;
         if sha256(body.encoded()) != checkpoint.head
@@ -225,9 +247,9 @@ impl VerifiedRoster {
         {
             return Err(Error::Anchor);
         }
-        let mut state = Self::empty(p256, *checkpoint);
-        state.adopt(&next)?;
-        Ok(state)
+        slot.insert(Self::empty(p256, *checkpoint))
+            .adopt(&next)
+            .inspect_err(|_| *slot = None)
     }
 
     fn empty(p256: P256, checkpoint: Checkpoint) -> Self {
