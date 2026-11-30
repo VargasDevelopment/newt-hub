@@ -316,7 +316,9 @@ impl<'a> Codec<'a> {
     }
 }
 
-/// What a form's fields require of each other.
+/// What a form's fields require of each other. Out of line: `form` recurses,
+/// and every level would carry this frame.
+#[inline(never)]
 fn relations(form: Form, view: View<'_>) -> Result<(), Error> {
     match form {
         Form::Device | Form::Recovery => same_member(&member(view)?),
