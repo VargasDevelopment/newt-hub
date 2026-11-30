@@ -1,9 +1,12 @@
 #![cfg(all(feature = "client-crypto", feature = "host-verify"))]
 
+use std::cell::Cell;
+
 use newt_hub_protocol::{
     crypto::sha256,
-    roster::{Checkpoint, Error, P256, VerifiedRoster},
-    verify::p256_point,
+    ecdsa::{self, Nonces, P256Port, Unavailable},
+    roster::{Checkpoint, Error, P256, VerifiedRoster, signed_successor},
+    verify::{HostPort, p256_point},
     wire::{Codec, Form, V1Bounds},
 };
 
@@ -206,10 +209,144 @@ fn the_chain_accepts_its_sixty_fourth_successor_and_refuses_the_next() {
     assert_eq!(last.advance(&limit[64]).err(), Some(Error::Counter));
 }
 
+thread_local! {
+    static POINTS: Cell<usize> = const { Cell::new(0) };
+    static VERIFIES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The host's port, counting what the roster asks of it.
+struct Counted;
+
+impl P256Port for Counted {
+    fn point(encoded: &[u8; 65]) -> Result<bool, Unavailable> {
+        POINTS.set(POINTS.get() + 1);
+        HostPort::point(encoded)
+    }
+
+    fn verify(
+        public: &[u8; 65],
+        digest: &[u8; 32],
+        signature: &[u8; 64],
+    ) -> Result<bool, Unavailable> {
+        VERIFIES.set(VERIFIES.get() + 1);
+        HostPort::verify(public, digest, signature)
+    }
+
+    fn sign(
+        secret: &[u8; 32],
+        digest: &[u8; 32],
+        nonces: &mut Nonces,
+        signature: &mut [u8; 64],
+    ) -> Result<(), Unavailable> {
+        HostPort::sign(secret, digest, nonces, signature)
+    }
+
+    fn scrub() {}
+}
+
+/// (point checks, signature checks) that `work` asks for.
+fn counts(work: impl FnOnce()) -> (usize, usize) {
+    let before = (POINTS.get(), VERIFIES.get());
+    work();
+    (POINTS.get() - before.0, VERIFIES.get() - before.1)
+}
+
 fn signed_body(signed: &[u8]) -> Vec<u8> {
     let codec = Codec::new(&V1Bounds, p256_point);
     let signed = codec.decode(Form::SignedSuccessor, signed).unwrap();
     signed.field(0).unwrap().encoded().to_vec()
+}
+
+/// A successor over `body` by a fixture key, whose scalar is a small integer.
+fn resign(body: &[u8], scalar: u8) -> Vec<u8> {
+    let mut secret = [0; 32];
+    secret[31] = scalar;
+    let signature = ecdsa::sign::<HostPort>(&secret, &sha256(body)).unwrap();
+    let mut out = vec![0; body.len() + 68];
+    signed_successor(body, &signature, &mut out)
+        .unwrap()
+        .to_vec()
+}
+
+// The device verifies a whole chain in one roster. A forged link is refused
+// where it stands, and changes nothing: the true link still follows.
+#[test]
+fn a_whole_chain_verifies_in_place_and_a_forged_link_at_any_position_does_not() {
+    const SIGNERS: [u8; 2] = [1, 3];
+    let genesis = fixture("genesis");
+    let chain: Vec<_> = include_str!("fixtures/roster-limit.txt")
+        .lines()
+        .map(hex)
+        .take(64)
+        .collect();
+    let p256 = P256::of::<Counted>();
+    let start = || VerifiedRoster::genesis(p256, &sha256(&genesis), &genesis).unwrap();
+
+    let mut state = None;
+    let of_genesis = counts(|| state = Some(start()));
+    assert_eq!(of_genesis, (2, 0));
+    let mut state = state.unwrap();
+    for (index, link) in chain.iter().enumerate() {
+        // Two devices, with two P-256 keys each, and one signature.
+        let cost = counts(|| state.advance_in_place(link).unwrap());
+        assert_eq!(cost, (4, 1), "{index}");
+    }
+    let head = state.checkpoint();
+    assert_eq!(head.version, 64);
+
+    let mut state = start();
+    for (index, link) in chain.iter().enumerate() {
+        let body = signed_body(link);
+        // The first two links are the first authority's, then the two take turns.
+        let signer = usize::from(index >= 2 && index % 2 == 0);
+        assert_eq!(resign(&body, SIGNERS[signer]), *link, "{index}");
+
+        let mut signature = link.clone();
+        *signature.last_mut().unwrap() ^= 1;
+        let other = resign(&body, SIGNERS[1 - signer]);
+        let mut altered = link.clone();
+        // The last commitment's digest ends the body, before its null manifest.
+        let digest = link.len() - 66 - 2;
+        altered[digest] ^= 1;
+        for (forged, label) in [
+            (signature, "signature"),
+            (other, "signer"),
+            (altered, "body"),
+        ] {
+            let before = state.checkpoint();
+            assert_eq!(
+                state.advance_in_place(&forged),
+                Err(Error::Signature),
+                "{label} at {index}"
+            );
+            assert_eq!(state.checkpoint(), before);
+        }
+        // Skipping, repeating or reordering a link finds another parent.
+        for (at, other) in chain.iter().enumerate() {
+            if at != index {
+                let refused = state.advance_in_place(other);
+                assert_eq!(refused, Err(Error::Parent), "{at} at {index}");
+            }
+        }
+        state.advance_in_place(link).unwrap();
+    }
+    assert_eq!(state.checkpoint(), head);
+}
+
+#[test]
+fn a_successor_of_a_full_roster_costs_eighteen_point_checks_and_one_signature() {
+    let genesis = fixture("genesis");
+    let chain: Vec<_> = include_str!("fixtures/roster-maximal.txt")
+        .lines()
+        .map(hex)
+        .collect();
+    let p256 = P256::of::<Counted>();
+    let mut state = VerifiedRoster::genesis(p256, &sha256(&genesis), &genesis).unwrap();
+    let mut cost = (0, 0);
+    for link in &chain {
+        cost = counts(|| state.advance_in_place(link).unwrap());
+    }
+    assert_eq!(cost, (18, 1));
 }
 
 #[test]
