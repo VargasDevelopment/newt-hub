@@ -99,13 +99,11 @@ impl<R: TryCryptoRng> NetworkEntropy<R> {
         result
     }
 
-    /// What a signature blinds its arithmetic with.
-    pub(crate) fn blinding(&mut self) -> Blinding<'_> {
-        Blinding {
-            source: self,
-            drawn: false,
-            failed: false,
-        }
+    /// Draw everything one signature blinds with. Drawn before the key is
+    /// used, so no draw runs on the signing stack, and in place, so no moved
+    /// copy outlives it.
+    pub(crate) fn blind(&mut self, blinding: &mut Blinding) -> Result<(), Error> {
+        self.fill(&mut *blinding.pool)
     }
 
     pub fn key(&mut self) -> Result<Zeroizing<[u8; 32]>, Error> {
@@ -115,40 +113,39 @@ impl<R: TryCryptoRng> NetworkEntropy<R> {
     }
 }
 
-trait Fill {
-    fn fill(&mut self, output: &mut [u8]) -> Result<(), Error>;
-}
-
-impl<R: TryCryptoRng> Fill for NetworkEntropy<R> {
-    fn fill(&mut self, output: &mut [u8]) -> Result<(), Error> {
-        self.fill(output)
-    }
-}
-
 /// Live entropy for one signature. Only `NetworkEntropy` makes one.
-pub struct Blinding<'a> {
-    source: &'a mut dyn Fill,
-    drawn: bool,
+pub struct Blinding {
+    pool: Zeroizing<[u8; BLINDING]>,
+    used: usize,
     failed: bool,
 }
 
-impl Blinding<'_> {
-    /// Fill `output`, or clear it and close the source.
-    pub fn fill(&mut self, output: &mut [u8]) -> Result<(), Error> {
-        let result = self.source.fill(output);
-        match result {
-            Ok(()) => self.drawn = true,
-            Err(_) => self.failed = true,
+impl Blinding {
+    pub(crate) fn new() -> Self {
+        Self {
+            pool: Zeroizing::new([0; BLINDING]),
+            used: 0,
+            failed: false,
         }
-        result
     }
 
-    pub(crate) fn drawn(&self) -> bool {
-        self.drawn
+    /// Take the next bytes. The pool is finite: a request it cannot meet ends
+    /// the signature rather than blind with a repeat.
+    pub fn fill(&mut self, output: &mut [u8]) -> Result<(), Error> {
+        let left = self.pool.get(self.used..).unwrap_or_default();
+        let Some(bytes) = left.get(..output.len()) else {
+            self.failed = true;
+            output.zeroize();
+            return Err(Error::Entropy);
+        };
+        output.copy_from_slice(bytes);
+        self.used += output.len();
+        Ok(())
     }
 
-    pub(crate) fn failed(&self) -> bool {
-        self.failed
+    /// Whether the signature used it, and never asked for more than it held.
+    pub(crate) fn used(&self) -> bool {
+        self.used != 0 && !self.failed
     }
 }
 
@@ -181,6 +178,8 @@ pub struct RecordSeal {
     pub tag: [u8; 16],
 }
 
+// A signature's blinding is a few 32-byte scalars, one nonce retry included.
+const BLINDING: usize = 8 * 32;
 const MAX_RECORD_AAD: usize = 1024;
 
 /// Use this for fresh seals. A retry sends the saved nonce, ciphertext and

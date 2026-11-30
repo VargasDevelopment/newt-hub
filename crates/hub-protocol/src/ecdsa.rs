@@ -78,7 +78,7 @@ pub trait P256Port {
         secret: &[u8; 32],
         digest: &[u8; 32],
         nonces: &mut Nonces,
-        blinding: &mut Blinding<'_>,
+        blinding: &mut Blinding,
         signature: &mut [u8; 64],
     ) -> Result<(), Unavailable>;
 
@@ -103,7 +103,10 @@ pub fn sign<P: P256Port>(
     digest: &[u8; 32],
     entropy: &mut NetworkEntropy<impl TryCryptoRng>,
 ) -> Result<[u8; 64], SignError> {
-    let mut blinding = entropy.blinding();
+    let mut blinding = Blinding::new();
+    entropy
+        .blind(&mut blinding)
+        .map_err(|_| SignError::Entropy)?;
     let _scrub = Scrub::<P>(PhantomData);
     sign_below::<P>(secret, digest, &mut blinding)
 }
@@ -121,7 +124,7 @@ impl<P: P256Port> Drop for Scrub<P> {
 fn sign_below<P: P256Port>(
     secret: &[u8; 32],
     digest: &[u8; 32],
-    blinding: &mut Blinding<'_>,
+    blinding: &mut Blinding,
 ) -> Result<[u8; 64], SignError> {
     if !is_scalar(secret) {
         return Err(SignError::Key);
@@ -129,11 +132,8 @@ fn sign_below<P: P256Port>(
     let mut signature = [0; 64];
     let mut nonces = Nonces::new(secret, digest);
     let signed = P::sign(secret, digest, &mut nonces, blinding, &mut signature);
-    if blinding.failed() {
-        return Err(SignError::Entropy);
-    }
     signed.map_err(|Unavailable| SignError::Unavailable)?;
-    if !blinding.drawn() {
+    if !blinding.used() {
         return Err(SignError::Entropy);
     }
     let (_, s) = signature

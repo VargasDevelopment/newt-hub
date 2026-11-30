@@ -57,7 +57,7 @@ impl P256Port for HostPort {
         secret: &[u8; 32],
         digest: &[u8; 32],
         nonces: &mut Nonces,
-        blinding: &mut Blinding<'_>,
+        blinding: &mut Blinding,
         signature: &mut [u8; 64],
     ) -> Result<(), Unavailable> {
         let secret = NonZeroScalar::try_from(&secret[..]).map_err(|_| Unavailable)?;

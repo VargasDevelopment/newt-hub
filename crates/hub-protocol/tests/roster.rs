@@ -241,7 +241,7 @@ impl P256Port for Counted {
         secret: &[u8; 32],
         digest: &[u8; 32],
         nonces: &mut Nonces,
-        blinding: &mut Blinding<'_>,
+        blinding: &mut Blinding,
         signature: &mut [u8; 64],
     ) -> Result<(), Unavailable> {
         HostPort::sign(secret, digest, nonces, blinding, signature)
@@ -473,7 +473,7 @@ impl<const POINT: u8, const VERIFY: u8> P256Port for Says<POINT, VERIFY> {
         _: &[u8; 32],
         _: &[u8; 32],
         _: &mut Nonces,
-        _: &mut Blinding<'_>,
+        _: &mut Blinding,
         _: &mut [u8; 64],
     ) -> Result<(), Unavailable> {
         Err(Unavailable)

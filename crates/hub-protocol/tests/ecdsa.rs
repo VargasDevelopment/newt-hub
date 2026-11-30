@@ -74,7 +74,7 @@ impl P256Port for Scripted {
         _: &[u8; 32],
         _: &[u8; 32],
         nonces: &mut Nonces,
-        blinding: &mut Blinding<'_>,
+        blinding: &mut Blinding,
         signature: &mut [u8; 64],
     ) -> Result<(), Unavailable> {
         CALLS.set(CALLS.get() + 1);
@@ -272,22 +272,24 @@ fn a_signature_without_live_entropy_fails_closed() {
     let (one, digest) = (plus([0; 32], 1), [7; 32]);
     let good = sign::<HostPort>(&one, &digest, &mut fresh(1)).unwrap();
     RETURNS.set(Ok(good));
-    BLINDS.set(2);
     let mut suspended = fresh(1);
     suspended.suspend_for_entropy_failure();
     let refused = Err(SignError::Entropy);
     assert_eq!(sign::<HostPort>(&one, &digest, &mut suspended), refused);
-    let mut dead = NetworkEntropy::from_ready_source(Ends(0));
-    assert_eq!(sign::<HostPort>(&one, &digest, &mut dead), refused);
-    // The port ignored the failure of either draw; the profile did not, and
+    // Drawn before the port runs, so a dead source never reaches the key, and
     // the source stays closed.
-    for draws in 0..2 {
-        let mut ends = NetworkEntropy::from_ready_source(Ends(draws));
-        assert_eq!(sign::<Scripted>(&one, &digest, &mut ends), refused);
-        assert_eq!(ends.key().map(drop), Err(Error::Entropy));
+    CALLS.set(0);
+    let mut dead = NetworkEntropy::from_ready_source(Ends(0));
+    assert_eq!(sign::<Scripted>(&one, &digest, &mut dead), refused);
+    assert_eq!(CALLS.get(), 0);
+    assert_eq!(dead.key().map(drop), Err(Error::Entropy));
+    // One draw serves the whole signature: more than it holds is refused,
+    // though the port ignored that.
+    for (blinds, signed) in [(1, Ok(good)), (8, Ok(good)), (9, refused)] {
+        BLINDS.set(blinds);
+        let mut live = NetworkEntropy::from_ready_source(Ends(1));
+        assert_eq!(sign::<Scripted>(&one, &digest, &mut live), signed);
     }
-    let mut live = NetworkEntropy::from_ready_source(Ends(2));
-    assert_eq!(sign::<Scripted>(&one, &digest, &mut live), Ok(good));
     // A port that did not blind.
     BLINDS.set(0);
     assert_eq!(sign::<Scripted>(&one, &digest, &mut fresh(1)), refused);

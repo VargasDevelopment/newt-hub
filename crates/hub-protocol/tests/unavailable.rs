@@ -53,7 +53,7 @@ impl P256Port for Failing {
         secret: &[u8; 32],
         digest: &[u8; 32],
         nonces: &mut Nonces,
-        blinding: &mut Blinding<'_>,
+        blinding: &mut Blinding,
         signature: &mut [u8; 64],
     ) -> Result<(), Unavailable> {
         ask()?;
