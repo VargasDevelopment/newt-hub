@@ -125,6 +125,55 @@ impl Commitment {
     };
 }
 
+/// A validated signed body, read one row at a time, so that judging a
+/// successor holds no second roster.
+struct Successor<'a> {
+    body: View<'a>,
+    core: View<'a>,
+}
+
+impl<'a> Successor<'a> {
+    fn new(body: View<'a>) -> Result<Self> {
+        let core = body.field(0)?.view(Form::Core);
+        Ok(Self { body, core })
+    }
+
+    fn devices(&self) -> Result<impl Iterator<Item = Result<Member>> + use<'a>> {
+        let rows = self.core.named(Name::Devices)?.items()?;
+        Ok(rows.map(|row| Member::decode(row?.view(Form::Device))))
+    }
+
+    fn recovery(&self) -> Result<Option<Member>> {
+        let recovery = self.core.named(Name::Recovery)?;
+        if recovery.is_null() {
+            return Ok(None);
+        }
+        Member::decode(recovery.view(Form::Recovery)).map(Some)
+    }
+
+    fn commitments(&self) -> Result<impl Iterator<Item = Result<Commitment>> + use<'a>> {
+        let rows = self.body.named(Name::Commitments)?.items()?;
+        Ok(rows.map(|row| {
+            let row = row?.view(Form::Commitment);
+            Ok(Commitment {
+                id: fixed(&row.named(Name::Id)?)?,
+                version: row.field(1)?.uint()?,
+                digest: fixed(&row.field(2)?)?,
+            })
+        }))
+    }
+
+    fn commitment(&self, recipient: &Id) -> Result<Option<Commitment>> {
+        for row in self.commitments()? {
+            let row = row?;
+            if row.id == *recipient {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Public roster state verified from an authenticated genesis. It owns a
 /// fixed-capacity copy of the verified roster, so the caller can reuse one
 /// input buffer for each successor. The caller owns durable checkpoints and
@@ -148,23 +197,50 @@ impl VerifiedRoster {
         if &collection != expected_collection {
             return Err(Error::Anchor);
         }
-        let mut devices = [Member::EMPTY; MAX_DEVICES];
-        devices[0] = Member::decode(genesis.named(Name::Initial)?.view(Form::Device))?;
-        Ok(Self {
+        let mut state = Self::empty(
             p256,
-            checkpoint: Checkpoint {
+            Checkpoint {
                 collection,
                 head: collection,
                 version: 0,
                 epoch: 0,
             },
+        );
+        state.devices[0] = Member::decode(genesis.named(Name::Initial)?.view(Form::Device))?;
+        state.device_count = 1;
+        Ok(state)
+    }
+
+    /// The state at `checkpoint`, from the signed body this reader verified
+    /// and adopted there. Its hash is the checkpoint's head, so the bytes may
+    /// come from anywhere; the checkpoint must be this reader's own. Genesis
+    /// has no body.
+    pub fn from_body(p256: P256, checkpoint: &Checkpoint, body: &[u8]) -> Result<Self> {
+        let body = codec(p256).decode(Form::SignedBody, body)?;
+        let next = Successor::new(body)?;
+        if sha256(body.encoded()) != checkpoint.head
+            || next.core.field(2)?.bytes()? != checkpoint.collection
+            || next.core.field(5)?.uint()? != checkpoint.version
+            || next.core.field(6)?.uint()? != checkpoint.epoch
+        {
+            return Err(Error::Anchor);
+        }
+        let mut state = Self::empty(p256, *checkpoint);
+        state.adopt(&next)?;
+        Ok(state)
+    }
+
+    fn empty(p256: P256, checkpoint: Checkpoint) -> Self {
+        Self {
+            p256,
+            checkpoint,
             core_hash: None,
-            devices,
-            device_count: 1,
+            devices: [Member::EMPTY; MAX_DEVICES],
+            device_count: 0,
             recovery: None,
             commitments: [Commitment::EMPTY; MAX_DEVICES + 1],
             commitment_count: 0,
-        })
+        }
     }
 
     pub fn checkpoint(&self) -> Checkpoint {
@@ -179,11 +255,20 @@ impl VerifiedRoster {
     /// Verify a signed successor of this state. The result does not borrow
     /// `bytes`.
     pub fn advance(&self, bytes: &[u8]) -> Result<Self> {
+        let mut next = self.clone();
+        next.advance_in_place(bytes)?;
+        Ok(next)
+    }
+
+    /// Verify a signed successor and become its state. Nothing changes unless
+    /// every check passes, and no second roster is held.
+    pub fn advance_in_place(&mut self, bytes: &[u8]) -> Result<()> {
         let successor = codec(self.p256).decode(Form::SignedSuccessor, bytes)?;
         let body = successor.field(0)?.view(Form::SignedBody);
-        let core = body.field(0)?.view(Form::Core);
+        let next = Successor::new(body)?;
+        let core = next.core;
         let parent = self.checkpoint;
-        if fixed(&core.field(2)?)? != parent.collection || fixed(&core.field(3)?)? != parent.head {
+        if core.field(2)?.bytes()? != parent.collection || core.field(3)?.bytes()? != parent.head {
             return Err(Error::Parent);
         }
         let kind = core.field(4)?.uint()?;
@@ -206,50 +291,44 @@ impl VerifiedRoster {
         if !in_profile(&signature) || !(self.p256.prehash)(&signer.signing, &head, &signature) {
             return Err(Error::Signature);
         }
-        let mut next = Self {
-            p256: self.p256,
-            checkpoint: Checkpoint {
-                collection: parent.collection,
-                head,
-                version,
-                epoch,
-            },
-            core_hash: Some(sha256(core.encoded())),
-            devices: [Member::EMPTY; MAX_DEVICES],
-            device_count: 0,
-            recovery: None,
-            commitments: [Commitment::EMPTY; MAX_DEVICES + 1],
-            commitment_count: 0,
-        };
-        // The codec has already bounded both lists to these capacities.
-        for (slot, row) in next
-            .devices
-            .iter_mut()
-            .zip(core.named(Name::Devices)?.items()?)
-        {
-            *slot = Member::decode(row?.view(Form::Device))?;
-            next.device_count += 1;
-        }
-        let recovery = core.named(Name::Recovery)?;
-        if !recovery.is_null() {
-            next.recovery = Some(Member::decode(recovery.view(Form::Recovery))?);
-        }
-        let rows = body.named(Name::Commitments)?.items()?;
-        for (slot, row) in next.commitments.iter_mut().zip(rows) {
-            let row = row?.view(Form::Commitment);
-            *slot = Commitment {
-                id: fixed(&row.named(Name::Id)?)?,
-                version: row.field(1)?.uint()?,
-                digest: fixed(&row.field(2)?)?,
-            };
-            next.commitment_count += 1;
-        }
         self.check_transition(&next, kind)?;
         if rotates == body.field(2)?.is_null() {
             return Err(Error::Manifest);
         }
-        self.check_commitments(&next, rotates)?;
-        Ok(next)
+        self.check_commitments(&next, version, rotates)?;
+        self.adopt(&next)?;
+        self.checkpoint = Checkpoint {
+            collection: parent.collection,
+            head,
+            version,
+            epoch,
+        };
+        Ok(())
+    }
+
+    /// Copy the rows of a checked body. They all read, since the codec has
+    /// read them; one that did not would leave no devices, and nothing can
+    /// follow or use such a state.
+    fn adopt(&mut self, next: &Successor<'_>) -> Result<()> {
+        self.device_count = 0;
+        self.recovery = None;
+        self.commitment_count = 0;
+        // The codec has already bounded both lists to these capacities.
+        let mut devices = 0;
+        for (slot, member) in self.devices.iter_mut().zip(next.devices()?) {
+            *slot = member?;
+            devices += 1;
+        }
+        let mut commitments = 0;
+        for (slot, row) in self.commitments.iter_mut().zip(next.commitments()?) {
+            *slot = row?;
+            commitments += 1;
+        }
+        self.recovery = next.recovery()?;
+        self.core_hash = Some(sha256(next.core.encoded()));
+        self.device_count = devices;
+        self.commitment_count = commitments;
+        Ok(())
     }
 
     #[cfg(all(
@@ -319,23 +398,32 @@ impl VerifiedRoster {
         })
     }
 
-    fn check_transition(&self, next: &Self, kind: u64) -> Result<()> {
+    fn check_transition(&self, next: &Successor<'_>, kind: u64) -> Result<()> {
         let old_count = self.device_count;
-        let new_count = next.device_count;
         let old_authority = self.authority()?;
-        let new_authority = next.authority()?;
-        let same_authority = old_authority.id == new_authority.id;
-        let same_recovery = self.recovery == next.recovery;
+        let recovery = next.recovery()?;
+        let same_recovery = self.recovery == recovery;
+        let mut new_authority = None;
+        let mut new_count = 0;
         let mut unchanged = 0;
         let mut same_keys = 0;
-        for device in next.devices() {
+        let mut keeps_authority = recovery.is_some_and(|member| member.id == old_authority.id);
+        for device in next.devices()? {
+            let device = device?;
+            new_count += 1;
+            keeps_authority |= device.id == old_authority.id;
             if let Some(old) = self.devices().iter().find(|old| old.id == device.id)
                 && old.keys() == device.keys()
             {
                 same_keys += 1;
-                unchanged += usize::from(old == device);
+                unchanged += usize::from(*old == device);
+            }
+            if device.role == 1 {
+                new_authority.get_or_insert(device);
             }
         }
+        let new_authority = new_authority.ok_or(Error::Transition)?;
+        let same_authority = old_authority.id == new_authority.id;
         let same_devices = unchanged == old_count && unchanged == new_count;
         let valid = match kind {
             1 => same_recovery && unchanged == old_count && new_count == old_count + 1,
@@ -343,18 +431,18 @@ impl VerifiedRoster {
             3 => {
                 same_recovery && !same_authority && same_keys == old_count && same_keys == new_count
             }
-            4 => same_devices && self.recovery.is_none() && next.recovery.is_some(),
+            4 => same_devices && self.recovery.is_none() && recovery.is_some(),
             5 => {
                 same_devices
                     && self.recovery.is_some()
-                    && next.recovery.is_some_and(|member| self.is_fresh(&member))
+                    && recovery.is_some_and(|member| self.is_fresh(&member))
             }
-            6 => same_devices && self.recovery.is_some() && next.recovery.is_none(),
+            6 => same_devices && self.recovery.is_some() && recovery.is_none(),
             7 => {
                 same_recovery
                     && unchanged + 1 == new_count
-                    && next.recipient(&old_authority.id).is_none()
-                    && self.is_fresh(new_authority)
+                    && !keeps_authority
+                    && self.is_fresh(&new_authority)
             }
             _ => false,
         };
@@ -364,21 +452,22 @@ impl VerifiedRoster {
         Ok(())
     }
 
-    fn check_commitments(&self, next: &Self, rotates: bool) -> Result<()> {
+    fn check_commitments(&self, next: &Successor<'_>, version: u64, rotates: bool) -> Result<()> {
         let mut checked = 0;
-        for member in next.recipients() {
-            let new = next.commitment(&member.id);
-            let fresh = rotates || self.recipient(&member.id) != Some(member);
+        for member in next.devices()?.chain(next.recovery().transpose()) {
+            let member = member?;
+            let new = next.commitment(&member.id)?;
+            let fresh = rotates || self.recipient(&member.id) != Some(&member);
             if fresh {
-                if new.ok_or(Error::Commitment)?.version != next.checkpoint.version {
+                if new.as_ref().ok_or(Error::Commitment)?.version != version {
                     return Err(Error::Commitment);
                 }
-            } else if new != self.commitment(&member.id) {
+            } else if new.as_ref() != self.commitment(&member.id) {
                 return Err(Error::Commitment);
             }
             checked += usize::from(new.is_some());
         }
-        if next.commitment_count != checked {
+        if next.commitments()?.count() != checked {
             return Err(Error::Commitment);
         }
         Ok(())

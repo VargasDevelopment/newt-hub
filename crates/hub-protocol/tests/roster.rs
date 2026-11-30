@@ -2,8 +2,9 @@
 
 use newt_hub_protocol::{
     crypto::sha256,
-    roster::{Error, P256, VerifiedRoster},
+    roster::{Checkpoint, Error, P256, VerifiedRoster},
     verify::p256_point,
+    wire::{Codec, Form, V1Bounds},
 };
 
 fn hex(line: &str) -> Vec<u8> {
@@ -203,6 +204,98 @@ fn the_chain_accepts_its_sixty_fourth_successor_and_refuses_the_next() {
     let last = verify(&genesis, &limit[..64]);
     assert_eq!(last.checkpoint().version, 64);
     assert_eq!(last.advance(&limit[64]).err(), Some(Error::Counter));
+}
+
+fn signed_body(signed: &[u8]) -> Vec<u8> {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let signed = codec.decode(Form::SignedSuccessor, signed).unwrap();
+    signed.field(0).unwrap().encoded().to_vec()
+}
+
+#[test]
+fn a_refused_successor_changes_nothing() {
+    let chain = main_chain();
+    let objects: Vec<_> = include_str!("fixtures/roster.txt")
+        .lines()
+        .map(|line| hex(line.split_once(' ').unwrap().1))
+        .collect();
+    let mut state = verify(&chain[0], []);
+    let mut refused = 0;
+    for link in &chain[1..] {
+        for object in &objects {
+            if state.advance(object).is_err() {
+                let before = (state.checkpoint(), state.core_hash());
+                assert!(state.advance_in_place(object).is_err());
+                assert_eq!((state.checkpoint(), state.core_hash()), before);
+                refused += 1;
+            }
+        }
+        let next = state.advance(link).unwrap();
+        state.advance_in_place(link).unwrap();
+        assert_eq!(state.checkpoint(), next.checkpoint());
+        assert_eq!(state.core_hash(), next.core_hash());
+    }
+    assert!(refused > 300, "{refused}");
+}
+
+// A stored body is the roster of its checkpoint, and of no other. The rebuilt
+// state judges every successor as the verified one does.
+#[test]
+fn a_body_rebuilds_only_the_state_whose_head_it_is() {
+    let chain = main_chain();
+    let objects: Vec<_> = include_str!("fixtures/roster.txt")
+        .lines()
+        .map(|line| hex(line.split_once(' ').unwrap().1))
+        .collect();
+    let result = |state: &VerifiedRoster, object: &[u8]| {
+        state
+            .advance(object)
+            .map(|next| (next.checkpoint(), next.core_hash()))
+    };
+    let mut state = verify(&chain[0], []);
+    for link in &chain[1..] {
+        state.advance_in_place(link).unwrap();
+        let body = signed_body(link);
+        let at = state.checkpoint();
+        let load = |at: &Checkpoint, body: &[u8]| VerifiedRoster::from_body(P256::HOST, at, body);
+        let rebuilt = load(&at, &body).unwrap();
+        assert_eq!(rebuilt.checkpoint(), at);
+        assert_eq!(rebuilt.core_hash(), state.core_hash());
+        for object in &objects {
+            assert_eq!(result(&rebuilt, object), result(&state, object));
+        }
+
+        for wrong in [
+            Checkpoint {
+                head: [0; 32],
+                ..at
+            },
+            Checkpoint {
+                collection: [0; 32],
+                ..at
+            },
+            Checkpoint {
+                version: at.version + 1,
+                ..at
+            },
+            Checkpoint {
+                epoch: at.epoch + 1,
+                ..at
+            },
+        ] {
+            assert_eq!(load(&wrong, &body).err(), Some(Error::Anchor));
+        }
+        for index in 0..body.len() {
+            let mut altered = body.clone();
+            altered[index] ^= 1;
+            assert!(load(&at, &altered).is_err(), "{index}");
+            assert!(load(&at, &body[..index]).is_err(), "{index}");
+        }
+        assert!(load(&at, &[&body[..], &[0]].concat()).is_err());
+        assert!(load(&at, link).is_err(), "a successor is not a body");
+    }
+    let genesis = verify(&chain[0], []).checkpoint();
+    assert!(VerifiedRoster::from_body(P256::HOST, &genesis, &chain[0]).is_err());
 }
 
 fn accept_any(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {
