@@ -5,7 +5,8 @@ cryptographic primitives. It uses caller-owned buffers and builds without
 `std` or an allocator. The default build has no external dependencies.
 
 - `client-crypto` enables AES-256-GCM-SIV, X25519, HPKE Base, SHA-256,
-  HMAC, HKDF and the roster chain verifier. Callers open an entropy
+  HMAC, HKDF, the roster chain verifier and `client`, the device side of the
+  service routes. Callers open an entropy
   session only after establishing fresh entropy in the current network
   boot. Retry by sending the saved sealed bytes. The record profile allows
   up to 2^32 fresh seals per content key with 512-byte plaintext,

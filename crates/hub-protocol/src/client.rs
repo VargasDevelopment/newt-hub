@@ -1,0 +1,733 @@
+//! The device side of the service routes without allocation: the caller owns
+//! every buffer. Each wire format of a request, a reply and an ordinary
+//! record is written once, here; `hub::client` adds the host's retries,
+//! durable roster and owned buffers.
+
+use zeroize::Zeroize;
+
+use crate::{
+    Decoder, Encoder,
+    crypto::{NetworkEntropy, TryCryptoRng, open_record, seal_record, sha256},
+    ecdsa::SignError,
+    roster::Checkpoint,
+    wire::{self, Codec, Form, MAX_SUCCESSORS, Name, RECORD_BUCKET, V1Bounds, Value, View},
+};
+
+pub type Id = [u8; 16];
+pub type Hash = [u8; 32];
+pub type Result<T> = core::result::Result<T, Error>;
+
+/// The largest service proof preimage, with the longest origin.
+const MAX_PROOF: usize = 395;
+// The CBOR head of a bucket.
+const BUCKET_HEAD: [u8; 3] = [0x59, (RECORD_BUCKET >> 8) as u8, RECORD_BUCKET as u8];
+// [grant, challenge, around the request array, and the signature after it.
+const BODY_HEAD: usize = 1 + 17 + 34;
+const BODY_TAIL: usize = 66;
+
+/// The largest ordinary envelope.
+pub const MAX_ENVELOPE: usize = 694;
+/// The largest body of a record request.
+pub const RECORD_BODY: usize = BODY_HEAD + 6 + MAX_ENVELOPE + BODY_TAIL;
+/// A challenge reply: [nonce].
+pub const CHALLENGE_REPLY: usize = 35;
+/// The largest receipt.
+pub const MAX_RECEIPT: usize = 395;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Not the canonical form, or the caller's buffer is too small (`Space`).
+    Wire(crate::Error),
+    /// A well-formed receipt that does not answer this request.
+    Invalid,
+    /// Another collection, book or epoch, or the Hub's refusal.
+    Refused,
+    /// The record cites roster state this reader has not adopted.
+    Ahead,
+    Crypto,
+    Sign(SignError),
+}
+
+impl From<crate::Error> for Error {
+    fn from(error: crate::Error) -> Self {
+        Self::Wire(error)
+    }
+}
+
+#[repr(u64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Challenge = 1,
+    Relay = 3,
+    RosterRead = 4,
+    RosterCommit = 5,
+    WrapRead = 6,
+    RecordRead = 7,
+    RecordCas = 8,
+    MutationStatus = 12,
+    RosterList = 17,
+}
+
+const ROUTES: [(Operation, &str); 9] = [
+    (Operation::Challenge, "challenge"),
+    (Operation::Relay, "pairing/relay"),
+    (Operation::RosterRead, "roster/read"),
+    (Operation::RosterCommit, "roster/commit"),
+    (Operation::WrapRead, "wrap/read"),
+    (Operation::RecordRead, "record/read"),
+    (Operation::RecordCas, "record/cas"),
+    (Operation::MutationStatus, "mutation/status"),
+    (Operation::RosterList, "roster/list"),
+];
+
+impl Operation {
+    /// The route under `/v1/`.
+    pub fn suffix(self) -> &'static str {
+        ROUTES
+            .iter()
+            .find_map(|&(operation, suffix)| (operation == self).then_some(suffix))
+            .unwrap_or_default()
+    }
+
+    pub fn from_suffix(suffix: &str) -> Option<Self> {
+        ROUTES
+            .iter()
+            .find_map(|&(operation, route)| (route == suffix).then_some(operation))
+    }
+}
+
+/// Canonical service-proof preimage. The request digest covers the exact
+/// inner request array.
+pub fn service_proof<'o>(
+    service: &Service<'_>,
+    operation: Operation,
+    challenge: &Hash,
+    request_digest: &Hash,
+    out: &'o mut [u8],
+) -> Result<&'o [u8]> {
+    Ok(wire::encode(&codec(), Form::ServiceProof, out, |out| {
+        out.array(9)?;
+        out.uint(31)?;
+        out.uint(1)?;
+        out.uint(1)?;
+        out.text(service.origin)?;
+        out.bytes(service.grant)?;
+        out.bytes(service.collection)?;
+        out.uint(operation as u64)?;
+        out.bytes(challenge)?;
+        out.bytes(request_digest)
+    })?)
+}
+
+/// One device's grant at one Hub. The origin is the one its trust descriptor
+/// names.
+#[derive(Clone, Copy)]
+pub struct Service<'a> {
+    pub origin: &'a str,
+    pub grant: &'a Id,
+    pub collection: &'a Hash,
+}
+
+impl Service<'_> {
+    /// The challenge request: [grant].
+    pub fn ask(&self) -> [u8; 18] {
+        let mut ask = [0; 18];
+        ask[..2].copy_from_slice(&[0x81, 0x50]);
+        ask[2..].copy_from_slice(self.grant);
+        ask
+    }
+
+    /// What a receipt says of the request with this digest. A receipt of any
+    /// other request is invalid.
+    pub fn outcome(&self, reply: &[u8], operation: Operation, request: &Hash) -> Result<Outcome> {
+        let receipt = codec().decode(Form::Receipt, reply)?;
+        let field = |index| receipt.field(index);
+        let scoped = field(2)?.text()? == self.origin
+            && field(3)?.bytes()? == self.grant
+            && field(4)?.bytes()? == self.collection
+            && field(5)?.uint()? == operation as u64
+            && field(6)?.bytes()? == request;
+        if !scoped {
+            return Err(Error::Invalid);
+        }
+        let identity = field(8)?;
+        match (field(7)?.uint()?, identity.is_null()) {
+            (1, false) => Ok(Outcome::Committed(fixed(identity)?)),
+            (2, true) => Ok(Outcome::Conflict),
+            (3, true) => Ok(Outcome::Pending),
+            (4, true) => Err(Error::Refused),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Committed(Hash),
+    Conflict,
+    Pending,
+}
+
+/// A fresh challenge. Signing consumes it, so no two bodies answer one.
+pub struct Challenge(Hash);
+
+impl Challenge {
+    pub fn decode(reply: &[u8]) -> Result<Self> {
+        let mut input = Decoder::new(reply);
+        array(&mut input, 1)?;
+        let challenge = *input.fixed()?;
+        end(&input)?;
+        Ok(Self(challenge))
+    }
+}
+
+/// The request array of a route a one-book sync uses.
+#[derive(Clone, Copy)]
+pub enum Request<'a> {
+    /// The chain after a known head, or all of it.
+    RosterRead {
+        after: Option<&'a Hash>,
+    },
+    RecordRead {
+        book: &'a Id,
+    },
+    /// Replace the record at revision `base`, or create it.
+    RecordCas {
+        base: Option<u32>,
+        envelope: &'a [u8],
+    },
+}
+
+impl Request<'_> {
+    pub fn operation(&self) -> Operation {
+        match self {
+            Self::RosterRead { .. } => Operation::RosterRead,
+            Self::RecordRead { .. } => Operation::RecordRead,
+            Self::RecordCas { .. } => Operation::RecordCas,
+        }
+    }
+
+    pub(crate) fn write(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
+        match *self {
+            Self::RosterRead { after } => {
+                out.array(1)?;
+                match after {
+                    Some(head) => out.bytes(head),
+                    None => out.null(),
+                }
+            }
+            Self::RecordRead { book } => {
+                out.array(1)?;
+                out.bytes(book)
+            }
+            Self::RecordCas { base, envelope } => {
+                out.array(2)?;
+                match base {
+                    Some(revision) => out.uint(revision.into())?,
+                    None => out.null()?,
+                }
+                out.raw(envelope)
+            }
+        }
+    }
+}
+
+/// A request in the caller's buffer, ready to sign for one challenge at a
+/// time. Each attempt sends the identical request bytes.
+pub struct Body<'b> {
+    buffer: &'b mut [u8],
+    operation: Operation,
+    end: usize,
+    digest: Hash,
+}
+
+impl<'b> Body<'b> {
+    /// The bytes a body needs around its request array.
+    pub const OVERHEAD: usize = BODY_HEAD + BODY_TAIL;
+
+    pub fn new(request: &Request<'_>, buffer: &'b mut [u8]) -> Result<Self> {
+        Self::write(request.operation(), buffer, |out| request.write(out))
+    }
+
+    pub(crate) fn write(
+        operation: Operation,
+        buffer: &'b mut [u8],
+        write: impl FnOnce(&mut Encoder<'_>) -> core::result::Result<(), crate::Error>,
+    ) -> Result<Self> {
+        let space = buffer.len().saturating_sub(BODY_TAIL);
+        let space = buffer
+            .get_mut(BODY_HEAD..space)
+            .ok_or(Error::Wire(crate::Error::Space))?;
+        let mut out = Encoder::new(space);
+        write(&mut out)?;
+        let request = out.finish();
+        let (end, digest) = (BODY_HEAD + request.len(), sha256(request));
+        Ok(Self {
+            buffer,
+            operation,
+            end,
+            digest,
+        })
+    }
+
+    pub fn operation(&self) -> Operation {
+        self.operation
+    }
+
+    /// SHA-256 of the request array, which its receipt names.
+    pub fn digest(&self) -> &Hash {
+        &self.digest
+    }
+
+    /// The complete body: [grant, challenge, request, signature]. `sign` is
+    /// `ecdsa::sign` with the device's service key.
+    pub fn sign(
+        &mut self,
+        service: &Service<'_>,
+        challenge: Challenge,
+        sign: impl FnOnce(&Hash) -> core::result::Result<[u8; 64], SignError>,
+    ) -> Result<&[u8]> {
+        let signature = sign(&self.proof(service, &challenge)?).map_err(Error::Sign)?;
+        let mut out = Encoder::new(&mut self.buffer[..BODY_HEAD]);
+        out.array(4)?;
+        out.bytes(service.grant)?;
+        out.bytes(&challenge.0)?;
+        let mut out = Encoder::new(&mut self.buffer[self.end..]);
+        out.bytes(&signature)?;
+        Ok(&self.buffer[..self.end + BODY_TAIL])
+    }
+
+    // Out of line: the signature runs without the preimage on the stack.
+    #[inline(never)]
+    fn proof(&self, service: &Service<'_>, challenge: &Challenge) -> Result<Hash> {
+        let mut proof = [0; MAX_PROOF];
+        service_proof(
+            service,
+            self.operation,
+            &challenge.0,
+            &self.digest,
+            &mut proof,
+        )
+        .map(sha256)
+    }
+}
+
+/// A roster/read reply: genesis (null for a suffix) and the signed
+/// successors in order. Each object still needs verification against the
+/// durable head.
+pub struct Chain<'a, 'c> {
+    pub genesis: Option<&'a [u8]>,
+    codec: &'c Codec<'c>,
+    input: Decoder<'a>,
+    left: usize,
+}
+
+pub fn chain<'a, 'c>(codec: &'c Codec<'c>, reply: &'a [u8]) -> Result<Chain<'a, 'c>> {
+    let mut input = Decoder::new(reply);
+    array(&mut input, 2)?;
+    let genesis = if input.next()? == 0xf6 {
+        input.null()?;
+        None
+    } else {
+        Some(codec.take(Form::Genesis, &mut input)?.encoded())
+    };
+    let left = input.array(MAX_SUCCESSORS as usize)?;
+    if left == 0 {
+        end(&input)?;
+    }
+    Ok(Chain {
+        genesis,
+        codec,
+        input,
+        left,
+    })
+}
+
+impl<'a> Iterator for Chain<'a, '_> {
+    type Item = Result<&'a [u8]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.left = self.left.checked_sub(1)?;
+        let next = self
+            .codec
+            .take(Form::SignedSuccessor, &mut self.input)
+            .map_err(Error::Wire)
+            .and_then(|signed| {
+                if self.left == 0 {
+                    end(&self.input)?;
+                }
+                Ok(signed.encoded())
+            });
+        if next.is_err() {
+            self.left = 0;
+        }
+        Some(next)
+    }
+}
+
+/// The head of the state a signed successor adopts: the hash of its signed
+/// body.
+pub fn successor_head(codec: &Codec<'_>, signed: &[u8]) -> Result<Hash> {
+    let successor = codec.decode(Form::SignedSuccessor, signed)?;
+    Ok(sha256(successor.field(0)?.encoded()))
+}
+
+/// A record/read drop proof: the signed rotation whose manifest drops the
+/// book, the hash of its signed body (the state it adopts) and the book ID.
+/// None of it counts until the rotation is found in the durable chain.
+pub struct DropProof<'a> {
+    pub successor: &'a [u8],
+    pub head: Hash,
+    pub book: Id,
+}
+
+pub fn drop_proof<'a>(codec: &Codec<'_>, reply: &'a [u8]) -> Result<DropProof<'a>> {
+    let mut input = Decoder::new(reply);
+    array(&mut input, 2)?;
+    let successor = codec.take(Form::SignedSuccessor, &mut input)?.encoded();
+    let book = *input.fixed()?;
+    end(&input)?;
+    Ok(DropProof {
+        successor,
+        head: successor_head(codec, successor)?,
+        book,
+    })
+}
+
+/// A record/read reply for one collection and book.
+pub enum Read<'a> {
+    Absent,
+    Record(Envelope<'a>),
+    Dropped(DropProof<'a>),
+}
+
+impl<'a> Read<'a> {
+    /// The one gate every record/read reply passes before anything else
+    /// reads it: a record or drop proof for another collection or book is
+    /// refused outright, never re-read as if it only cited newer roster
+    /// state. An envelope names both in its header; a drop proof names its
+    /// book and its rotation's core names the collection. An absent reply
+    /// names nothing. Only a drop proof holds P-256 points.
+    pub fn decode(
+        codec: &Codec<'_>,
+        reply: &'a [u8],
+        collection: &Hash,
+        book: &Id,
+    ) -> Result<Self> {
+        match reply.first() {
+            Some(0xf6) if reply.len() == 1 => Ok(Self::Absent),
+            Some(0x82) => {
+                let proof = drop_proof(codec, reply)?;
+                let core = codec
+                    .decode(Form::SignedSuccessor, proof.successor)?
+                    .field(0)?
+                    .view(Form::SignedBody)
+                    .field(0)?
+                    .view(Form::Core);
+                if core.field(2)?.bytes()? != collection || proof.book != *book {
+                    return Err(Error::Refused);
+                }
+                Ok(Self::Dropped(proof))
+            }
+            _ => Envelope::decode(codec, reply, collection, book).map(Self::Record),
+        }
+    }
+}
+
+/// A record in the wanted scope. Its writer and contents are not checked yet.
+pub struct Envelope<'a> {
+    view: View<'a>,
+    header: View<'a>,
+}
+
+impl<'a> Envelope<'a> {
+    fn decode(codec: &Codec<'_>, bytes: &'a [u8], collection: &Hash, book: &Id) -> Result<Self> {
+        let view = codec.decode(Form::Envelope, bytes)?;
+        let header = view.field(0)?.view(Form::RecordHeader);
+        if header.field(2)?.bytes()? != collection || header.field(3)?.bytes()? != book {
+            return Err(Error::Refused);
+        }
+        Ok(Self { view, header })
+    }
+
+    pub fn revision(&self) -> Result<u32> {
+        u32::try_from(self.header.field(4)?.uint()?).map_err(|_| Error::Invalid)
+    }
+
+    pub fn epoch(&self) -> Result<u64> {
+        Ok(self.header.field(5)?.uint()?)
+    }
+
+    pub fn predecessor(&self) -> Result<Option<Hash>> {
+        let predecessor = self.header.field(6)?;
+        if predecessor.is_null() {
+            return Ok(None);
+        }
+        fixed(predecessor).map(Some)
+    }
+
+    /// SHA-256 of the complete envelope.
+    pub fn digest(&self) -> Hash {
+        sha256(self.view.encoded())
+    }
+
+    /// Who wrote it: a verified writer state, or a rotation's migration.
+    pub fn cites(&self) -> Result<Cites<'a>> {
+        let binding = self.header.named(Name::Binding)?;
+        if Some(binding.tag()?) != Form::OrdinaryBinding.tag() {
+            return Ok(Cites::Migration(binding.view(Form::MigrationBinding)));
+        }
+        let binding = binding.view(Form::OrdinaryBinding);
+        Ok(Cites::Writer(Writer {
+            version: binding.field(0)?.uint()?,
+            head: fixed(binding.field(1)?)?,
+        }))
+    }
+
+    /// Admit a live record written in `head`'s epoch by the adopted state it
+    /// cites. `adopted` finds that state, or says `Ahead` or `Refused`. A
+    /// migrated record needs its rotation's manifest, so it is refused here.
+    pub fn admit(
+        self,
+        head: &Checkpoint,
+        adopted: impl FnOnce(&Writer) -> Result<Checkpoint>,
+    ) -> Result<Admitted<'a>> {
+        let epoch = self.current(head)?;
+        let Cites::Writer(writer) = self.cites()? else {
+            return Err(Error::Refused);
+        };
+        let state = adopted(&writer)?;
+        if state.collection != head.collection
+            || state.epoch != epoch
+            || state.version != writer.version
+            || state.head != writer.head
+        {
+            return Err(Error::Refused);
+        }
+        Ok(Admitted {
+            envelope: self,
+            writer: state,
+        })
+    }
+
+    /// The epoch, if it is the head's.
+    pub(crate) fn current(&self, head: &Checkpoint) -> Result<u64> {
+        match self.epoch()? {
+            epoch if epoch > head.epoch => Err(Error::Ahead),
+            epoch if epoch < head.epoch => Err(Error::Refused),
+            epoch => Ok(epoch),
+        }
+    }
+
+    pub(crate) fn open<'b>(
+        &self,
+        content_key: &[u8; 32],
+        bucket: &'b mut [u8; RECORD_BUCKET],
+    ) -> Result<&'b [u8]> {
+        let nonce = fixed(self.view.field(1)?)?;
+        let tag = fixed(self.view.field(3)?)?;
+        // The codec has checked the bucket's size.
+        bucket.copy_from_slice(self.view.field(2)?.bytes()?);
+        open_record(
+            content_key,
+            &nonce,
+            self.header.encoded(),
+            &tag,
+            &mut bucket[..],
+        )
+        .map_err(|_| Error::Crypto)?;
+        let length = match codec().unpad_locator(&bucket[..]) {
+            Ok(locator) => locator.len(),
+            Err(error) => {
+                bucket.zeroize();
+                return Err(error.into());
+            }
+        };
+        Ok(&bucket[2..][..length])
+    }
+}
+
+/// The roster state an ordinary record cites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Writer {
+    pub version: u64,
+    pub head: Hash,
+}
+
+pub enum Cites<'a> {
+    Writer(Writer),
+    Migration(View<'a>),
+}
+
+/// A live ordinary record by an adopted writer.
+pub struct Admitted<'a> {
+    envelope: Envelope<'a>,
+    writer: Checkpoint,
+}
+
+impl<'a> Admitted<'a> {
+    pub fn envelope(&self) -> &Envelope<'a> {
+        &self.envelope
+    }
+
+    pub fn writer(&self) -> Checkpoint {
+        self.writer
+    }
+
+    /// Open the locator into the caller's bucket, which is cleared if the
+    /// record does not open. The caller clears it after use.
+    pub fn open<'b>(
+        &self,
+        content_key: &[u8; 32],
+        bucket: &'b mut [u8; RECORD_BUCKET],
+    ) -> Result<&'b [u8]> {
+        self.envelope.open(content_key, bucket)
+    }
+}
+
+/// The roster state a record is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// An ordinary write by the verified writer state.
+    Writer(Checkpoint),
+    /// A rotation's replacement of the predecessor: `target` is the adopting
+    /// state, `parent` its parent and `core` the hash of its core.
+    Migration {
+        parent: Checkpoint,
+        target: Checkpoint,
+        core: Hash,
+    },
+}
+
+impl Binding {
+    /// The state the record was written in: the writer, or the adopting
+    /// rotation.
+    pub fn state(&self) -> Checkpoint {
+        match *self {
+            Self::Writer(writer) => writer,
+            Self::Migration { target, .. } => target,
+        }
+    }
+}
+
+/// A reading position for one book under `binding`.
+pub struct Position<'a> {
+    pub book: Id,
+    pub revision: u32,
+    pub predecessor: Option<Hash>,
+    pub binding: Binding,
+    pub locator: &'a [u8],
+}
+
+impl Position<'_> {
+    fn write_header(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
+        let state = self.binding.state();
+        out.array(9)?;
+        out.uint(20)?;
+        out.uint(1)?;
+        out.uint(1)?;
+        out.bytes(&state.collection)?;
+        out.bytes(&self.book)?;
+        out.uint(self.revision.into())?;
+        out.uint(state.epoch)?;
+        match &self.predecessor {
+            Some(digest) => out.bytes(digest)?,
+            None => out.null()?,
+        }
+        match (self.binding, &self.predecessor) {
+            (Binding::Writer(writer), _) => {
+                out.array(3)?;
+                out.uint(21)?;
+                out.uint(writer.version)?;
+                out.bytes(&writer.head)
+            }
+            (
+                Binding::Migration {
+                    parent,
+                    target,
+                    core,
+                },
+                Some(source),
+            ) => {
+                out.array(6)?;
+                out.uint(22)?;
+                out.uint(parent.version)?;
+                out.bytes(&parent.head)?;
+                out.uint(target.version)?;
+                out.bytes(&core)?;
+                out.bytes(source)
+            }
+            (Binding::Migration { .. }, None) => Err(crate::Error::Schema),
+        }
+    }
+}
+
+/// Seal a fresh envelope in `out`, which is cleared on any failure. A retry
+/// sends the saved bytes, never a new seal. A migration seals the original
+/// locator over its source, the predecessor.
+pub fn seal_position<'o>(
+    entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+    content_key: &[u8; 32],
+    position: &Position<'_>,
+    out: &'o mut [u8],
+) -> Result<&'o [u8]> {
+    match seal(entropy, content_key, position, out) {
+        Ok(length) => Ok(&out[..length]),
+        Err(error) => {
+            out.zeroize();
+            Err(error)
+        }
+    }
+}
+
+fn seal(
+    entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+    content_key: &[u8; 32],
+    position: &Position<'_>,
+    out: &mut [u8],
+) -> Result<usize> {
+    const SPACE: Error = Error::Wire(crate::Error::Space);
+    let (head, rest) = out.split_first_mut().ok_or(SPACE)?;
+    *head = 0x84;
+    let length = wire::encode(&codec(), Form::RecordHeader, rest, |out| {
+        position.write_header(out)
+    })?
+    .len();
+    let (header, rest) = rest.split_at_mut(length);
+    // [.., nonce, bucket, tag] with the locator sealed where it is sent.
+    let (nonce, rest) = rest.split_at_mut_checked(13).ok_or(SPACE)?;
+    let (bucket, rest) = rest.split_at_mut_checked(3 + RECORD_BUCKET).ok_or(SPACE)?;
+    let (bucket_head, bucket) = bucket.split_at_mut(3);
+    let tag = rest.get_mut(..17).ok_or(SPACE)?;
+    codec().pad_locator(position.locator, bucket)?;
+    let sealed = seal_record(entropy, content_key, header, bucket).map_err(|_| Error::Crypto)?;
+    Encoder::new(nonce).bytes(&sealed.nonce)?;
+    bucket_head.copy_from_slice(&BUCKET_HEAD);
+    Encoder::new(tag).bytes(&sealed.tag)?;
+    let length = 1 + length + 13 + 3 + RECORD_BUCKET + 17;
+    codec().validate(Form::Envelope, &out[..length])?;
+    Ok(length)
+}
+
+/// The forms here that hold no P-256 point need no port.
+fn codec() -> Codec<'static> {
+    Codec::new(&V1Bounds, |_| false)
+}
+
+fn fixed<const N: usize>(value: Value<'_>) -> Result<[u8; N]> {
+    value.bytes()?.try_into().map_err(|_| Error::Invalid)
+}
+
+fn array(input: &mut Decoder<'_>, count: usize) -> Result<()> {
+    if input.array(count)? != count {
+        return Err(Error::Wire(crate::Error::Schema));
+    }
+    Ok(())
+}
+
+fn end(input: &Decoder<'_>) -> Result<()> {
+    if !input.remaining().is_empty() {
+        return Err(Error::Wire(crate::Error::NonCanonical));
+    }
+    Ok(())
+}

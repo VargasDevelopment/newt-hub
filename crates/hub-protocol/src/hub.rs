@@ -18,13 +18,12 @@ use crate::{
     wire::{Codec, Form, Name, V1Bounds, next_revision, origin_host},
 };
 
+pub use crate::client::{Hash, Id, Operation};
 use request::{Request, Signed};
 use storage::{
     Challenge, Collection, Grant, Receipt, ReceiptKey, Record, Relay, Scope, Storage, Transaction,
 };
 
-pub type Id = [u8; 16];
-pub type Hash = [u8; 32];
 pub type Result<T> = core::result::Result<T, Error>;
 
 pub const MAX_BODY: usize = 64 * 1024;
@@ -55,48 +54,6 @@ impl From<crate::Error> for Error {
 pub trait Entropy {
     /// Fill the whole buffer from a cryptographic RNG or fail.
     fn fill(&mut self, output: &mut [u8]) -> Result<()>;
-}
-
-#[repr(u64)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Operation {
-    Challenge = 1,
-    Relay = 3,
-    RosterRead = 4,
-    RosterCommit = 5,
-    WrapRead = 6,
-    RecordRead = 7,
-    RecordCas = 8,
-    MutationStatus = 12,
-    RosterList = 17,
-}
-
-const ROUTES: [(Operation, &str); 9] = [
-    (Operation::Challenge, "challenge"),
-    (Operation::Relay, "pairing/relay"),
-    (Operation::RosterRead, "roster/read"),
-    (Operation::RosterCommit, "roster/commit"),
-    (Operation::WrapRead, "wrap/read"),
-    (Operation::RecordRead, "record/read"),
-    (Operation::RecordCas, "record/cas"),
-    (Operation::MutationStatus, "mutation/status"),
-    (Operation::RosterList, "roster/list"),
-];
-
-impl Operation {
-    /// The route under `/v1/`.
-    pub fn suffix(self) -> &'static str {
-        ROUTES
-            .iter()
-            .find_map(|&(operation, suffix)| (operation == self).then_some(suffix))
-            .unwrap_or_default()
-    }
-
-    pub fn from_suffix(suffix: &str) -> Option<Self> {
-        ROUTES
-            .iter()
-            .find_map(|&(operation, route)| (route == suffix).then_some(operation))
-    }
 }
 
 /// Whether a Hub can serve `origin`: a canonical `https://host[:port]`.
@@ -724,18 +681,16 @@ pub fn service_proof(
     challenge: &Hash,
     request_digest: &Hash,
 ) -> Result<Vec<u8>> {
-    encode_form(Form::ServiceProof, 512, |out| {
-        out.array(9)?;
-        out.uint(31)?;
-        out.uint(1)?;
-        out.uint(1)?;
-        out.text(origin)?;
-        out.bytes(grant)?;
-        out.bytes(collection)?;
-        out.uint(operation as u64)?;
-        out.bytes(challenge)?;
-        out.bytes(request_digest)
-    })
+    let service = crate::client::Service {
+        origin,
+        grant,
+        collection,
+    };
+    let mut out = vec![0; 512];
+    let proof =
+        crate::client::service_proof(&service, operation, challenge, request_digest, &mut out)
+            .map_err(|_| Error::Invalid)?;
+    Ok(proof.into())
 }
 
 /// States after genesis and after each stored successor, in order.

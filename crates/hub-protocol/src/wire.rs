@@ -28,6 +28,8 @@ pub struct V1Bounds;
 
 pub const MAX_SUCCESSORS: u64 = 64;
 pub const MAX_DEVICES: usize = 8;
+/// The plaintext size of every record.
+pub const RECORD_BUCKET: usize = 512;
 
 impl Bounds for V1Bounds {
     fn maximum(&self, form: Form, field: usize) -> Option<usize> {
@@ -50,7 +52,7 @@ impl Bounds for V1Bounds {
     }
 
     fn record_bucket(&self) -> usize {
-        512
+        RECORD_BUCKET
     }
 }
 
@@ -111,11 +113,7 @@ impl<'a> Codec<'a> {
         self.validate(Form::Drop, encoder.finish()).map(Some)
     }
 
-    #[cfg(all(
-        feature = "client-crypto",
-        feature = "host-verify",
-        not(target_os = "none")
-    ))]
+    #[cfg(feature = "client-crypto")]
     pub(crate) fn take<'b>(&self, form: Form, input: &mut Decoder<'b>) -> Result<View<'b>, Error> {
         let original = input.remaining();
         self.form(form, input)?;

@@ -9,6 +9,8 @@ pub use cbor::{Decoder, Encoder, Error, canonical_x25519};
 #[cfg(feature = "client-crypto")]
 pub mod backup;
 #[cfg(feature = "client-crypto")]
+pub mod client;
+#[cfg(feature = "client-crypto")]
 pub mod crypto;
 #[cfg(feature = "client-crypto")]
 pub mod device;
