@@ -1,4 +1,5 @@
 mod hpke_base;
+mod radio;
 
 use aes_gcm_siv::{
     Aes256GcmSiv, Nonce, Tag,
@@ -14,6 +15,7 @@ use crate::canonical_x25519;
 
 pub use hpke::rand_core::{TryCryptoRng, TryRng};
 pub use hpke_base::{WrapSeal, open_wrap, seal_wrap};
+pub use radio::{RadioEntropy, RadioPort};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -59,6 +61,7 @@ pub fn hkdf_sha256(
 
 /// Owns entropy availability for one network boot. The firmware must open it
 /// only after validating live RF entropy or a freshly seeded CSPRNG.
+/// On the reader that is `RadioEntropy::open`.
 /// A source with secret state must provide its own cleanup on drop.
 pub struct NetworkEntropy<R> {
     source: R,
