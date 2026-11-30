@@ -1,13 +1,17 @@
 #![cfg(all(feature = "client-crypto", feature = "host-verify"))]
 
+#[allow(dead_code)]
+mod support;
+
 use std::cell::{Cell, RefCell};
 
 use newt_hub_protocol::{
-    crypto::{hmac_sha256, sha256},
-    ecdsa::{Nonces, P256Port, SignError, Unavailable, sign, verify},
+    crypto::{Error, NetworkEntropy, TryCryptoRng, TryRng, hmac_sha256, sha256},
+    ecdsa::{Blinding, Nonces, P256Port, SignError, Unavailable, sign, verify},
     verify::{HostPort, p256_prehash},
 };
 use p256::ecdsa::{Signature, SigningKey, signature::hazmat::PrehashSigner};
+use support::hub::{Counter, fresh};
 
 const ORDER: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
 const HALF_ORDER: &str = "7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8";
@@ -45,10 +49,14 @@ thread_local! {
     static DRAWN: RefCell<Vec<[u8; 32]>> = const { RefCell::new(Vec::new()) };
     static RETURNS: Cell<Result<[u8; 64], Unavailable>> = const { Cell::new(Err(Unavailable)) };
     static CALLS: Cell<usize> = const { Cell::new(0) };
+    static BLINDS: Cell<usize> = const { Cell::new(1) };
+    /// The calls made when the last scrub ran.
+    static SIGNED: Cell<usize> = const { Cell::new(0) };
     static SCRUBS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// A port that draws three candidates and returns what the test asked for.
+/// A port that draws three candidates, ignores whether its blinding failed and
+/// returns what the test asked for.
 struct Scripted;
 
 impl P256Port for Scripted {
@@ -66,6 +74,7 @@ impl P256Port for Scripted {
         _: &[u8; 32],
         _: &[u8; 32],
         nonces: &mut Nonces,
+        blinding: &mut Blinding<'_>,
         signature: &mut [u8; 64],
     ) -> Result<(), Unavailable> {
         CALLS.set(CALLS.get() + 1);
@@ -75,12 +84,14 @@ impl P256Port for Scripted {
                 .iter_mut()
                 .for_each(|candidate| nonces.draw(candidate));
         });
+        (0..BLINDS.get()).for_each(|_| _ = blinding.fill(&mut [0; 32]));
         *signature = RETURNS.get()?;
         Ok(())
     }
 
     fn scrub() {
         SCRUBS.set(SCRUBS.get() + 1);
+        SIGNED.set(CALLS.get());
     }
 }
 
@@ -106,9 +117,15 @@ fn rfc6979_p256_sha256_known_answers() {
         let (secret, digest) = (array(SECRET), sha256(message.as_bytes()));
         let published = Signature::from_scalars(array::<32>(r), array::<32>(s)).unwrap();
         let expected: [u8; 64] = published.normalize_s().to_bytes().into();
-        assert_eq!(sign::<HostPort>(&secret, &digest), Ok(expected));
+        assert_eq!(
+            sign::<HostPort>(&secret, &digest, &mut fresh(1)),
+            Ok(expected)
+        );
         RETURNS.set(Ok(expected));
-        assert_eq!(sign::<Scripted>(&secret, &digest), Ok(expected));
+        assert_eq!(
+            sign::<Scripted>(&secret, &digest, &mut fresh(1)),
+            Ok(expected)
+        );
         DRAWN.with_borrow(|drawn| assert_eq!(drawn[0], array(nonce)));
     }
 }
@@ -130,7 +147,7 @@ fn rejected_candidates_continue_the_rfc6979_chain() {
             candidate
         })
         .collect();
-    let _ = sign::<Scripted>(&secret, &digest);
+    let _ = sign::<Scripted>(&secret, &digest, &mut fresh(1));
     DRAWN.with_borrow(|drawn| assert_eq!(*drawn, expected));
 }
 
@@ -148,7 +165,7 @@ fn host_port_matches_the_p256_crate_signer() {
     for (secret, digest) in cases {
         let key = SigningKey::from_slice(&secret).unwrap();
         let raw: Signature = key.sign_prehash(&digest).unwrap();
-        let signature = sign::<HostPort>(&secret, &digest).unwrap();
+        let signature = sign::<HostPort>(&secret, &digest, &mut fresh(1)).unwrap();
         assert_eq!(signature, <[u8; 64]>::from(raw.normalize_s().to_bytes()));
         assert_eq!(
             verify::<HostPort>(&public(&secret), &digest, &signature),
@@ -164,7 +181,10 @@ fn keys_outside_the_group_never_reach_the_port() {
     let order = array(ORDER);
     CALLS.set(0);
     for secret in [[0; 32], order, plus(order, 1), [0xff; 32]] {
-        assert_eq!(sign::<Scripted>(&secret, &[7; 32]), Err(SignError::Key));
+        assert_eq!(
+            sign::<Scripted>(&secret, &[7; 32], &mut fresh(1)),
+            Err(SignError::Key)
+        );
     }
     assert_eq!(CALLS.get(), 0);
 }
@@ -175,7 +195,7 @@ fn a_port_signature_is_brought_into_the_profile_or_refused() {
     let one = plus([0; 32], 1);
     let signed = |r: [u8; 32], s: [u8; 32]| {
         RETURNS.set(Ok([r, s].concat().try_into().unwrap()));
-        sign::<Scripted>(&one, &[7; 32])
+        sign::<Scripted>(&one, &[7; 32], &mut fresh(1))
     };
     for (s, low) in [
         (one, one),
@@ -197,7 +217,7 @@ fn a_port_signature_is_brought_into_the_profile_or_refused() {
     }
     RETURNS.set(Err(Unavailable));
     assert_eq!(
-        sign::<Scripted>(&one, &[7; 32]),
+        sign::<Scripted>(&one, &[7; 32], &mut fresh(1)),
         Err(SignError::Unavailable)
     );
 }
@@ -205,7 +225,7 @@ fn a_port_signature_is_brought_into_the_profile_or_refused() {
 #[test]
 fn every_way_out_of_sign_ends_with_one_scrub() {
     let one = plus([0; 32], 1);
-    let good = sign::<HostPort>(&one, &[7; 32]).unwrap();
+    let good = sign::<HostPort>(&one, &[7; 32], &mut fresh(1)).unwrap();
     for (secret, returns) in [
         ([0; 32], Ok(good)),
         (one, Ok(good)),
@@ -213,17 +233,79 @@ fn every_way_out_of_sign_ends_with_one_scrub() {
         (one, Err(Unavailable)),
     ] {
         SCRUBS.set(0);
+        CALLS.set(0);
         RETURNS.set(returns);
-        let _ = sign::<Scripted>(&secret, &[7; 32]);
+        let _ = sign::<Scripted>(&secret, &[7; 32], &mut fresh(1));
         assert_eq!(SCRUBS.get(), 1);
+        assert_eq!(SIGNED.get(), CALLS.get(), "scrubbed before the port ran");
     }
+}
+
+/// Fails every draw from the `0`th on.
+struct Ends(usize);
+
+impl TryRng for Ends {
+    type Error = std::io::Error;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        unreachable!("wrappers use byte draws")
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        unreachable!("wrappers use byte draws")
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        dst.fill(1);
+        self.0 = self
+            .0
+            .checked_sub(1)
+            .ok_or(std::io::Error::other("the radio stopped"))?;
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for Ends {}
+
+#[test]
+fn a_signature_without_live_entropy_fails_closed() {
+    let (one, digest) = (plus([0; 32], 1), [7; 32]);
+    let good = sign::<HostPort>(&one, &digest, &mut fresh(1)).unwrap();
+    RETURNS.set(Ok(good));
+    BLINDS.set(2);
+    let mut suspended = fresh(1);
+    suspended.suspend_for_entropy_failure();
+    let refused = Err(SignError::Entropy);
+    assert_eq!(sign::<HostPort>(&one, &digest, &mut suspended), refused);
+    let mut dead = NetworkEntropy::from_ready_source(Ends(0));
+    assert_eq!(sign::<HostPort>(&one, &digest, &mut dead), refused);
+    // The port ignored the failure of either draw; the profile did not, and
+    // the source stays closed.
+    for draws in 0..2 {
+        let mut ends = NetworkEntropy::from_ready_source(Ends(draws));
+        assert_eq!(sign::<Scripted>(&one, &digest, &mut ends), refused);
+        assert_eq!(ends.key().map(drop), Err(Error::Entropy));
+    }
+    let mut live = NetworkEntropy::from_ready_source(Ends(2));
+    assert_eq!(sign::<Scripted>(&one, &digest, &mut live), Ok(good));
+    // A port that did not blind.
+    BLINDS.set(0);
+    assert_eq!(sign::<Scripted>(&one, &digest, &mut fresh(1)), refused);
+}
+
+#[test]
+fn the_blinding_never_shows_in_the_signature() {
+    let mut entropy: NetworkEntropy<Counter> = fresh(9);
+    let first = sign::<HostPort>(&array(SECRET), &[7; 32], &mut entropy);
+    let second = sign::<HostPort>(&array(SECRET), &[7; 32], &mut entropy);
+    assert_eq!(first, second);
 }
 
 #[test]
 fn verify_refuses_outside_the_profile_before_the_port() {
     let secret = array(SECRET);
     let (key, digest) = (public(&secret), sha256(b"sample"));
-    let signature = sign::<HostPort>(&secret, &digest).unwrap();
+    let signature = sign::<HostPort>(&secret, &digest, &mut fresh(1)).unwrap();
     let (r, s) = signature.split_at(32);
     let high = Signature::from_slice(&signature).unwrap();
     let high = Signature::from_scalars(high.r().to_bytes(), (-*high.s()).to_bytes()).unwrap();
@@ -276,7 +358,7 @@ fn point_accepts_only_uncompressed_points_on_the_curve() {
 fn a_port_that_could_not_run_is_unavailable_and_never_valid() {
     let secret = array(SECRET);
     let (key, digest) = (public(&secret), [7; 32]);
-    let signature = sign::<HostPort>(&secret, &digest).unwrap();
+    let signature = sign::<HostPort>(&secret, &digest, &mut fresh(1)).unwrap();
     RETURNS.set(Err(Unavailable));
     assert_eq!(
         verify::<Scripted>(&key, &digest, &signature),

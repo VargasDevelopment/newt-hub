@@ -99,10 +99,56 @@ impl<R: TryCryptoRng> NetworkEntropy<R> {
         result
     }
 
+    /// What a signature blinds its arithmetic with.
+    pub(crate) fn blinding(&mut self) -> Blinding<'_> {
+        Blinding {
+            source: self,
+            drawn: false,
+            failed: false,
+        }
+    }
+
     pub fn key(&mut self) -> Result<Zeroizing<[u8; 32]>, Error> {
         let mut key = Zeroizing::new([0; 32]);
         self.fill(&mut *key)?;
         Ok(key)
+    }
+}
+
+trait Fill {
+    fn fill(&mut self, output: &mut [u8]) -> Result<(), Error>;
+}
+
+impl<R: TryCryptoRng> Fill for NetworkEntropy<R> {
+    fn fill(&mut self, output: &mut [u8]) -> Result<(), Error> {
+        self.fill(output)
+    }
+}
+
+/// Live entropy for one signature. Only `NetworkEntropy` makes one.
+pub struct Blinding<'a> {
+    source: &'a mut dyn Fill,
+    drawn: bool,
+    failed: bool,
+}
+
+impl Blinding<'_> {
+    /// Fill `output`, or clear it and close the source.
+    pub fn fill(&mut self, output: &mut [u8]) -> Result<(), Error> {
+        let result = self.source.fill(output);
+        match result {
+            Ok(()) => self.drawn = true,
+            Err(_) => self.failed = true,
+        }
+        result
+    }
+
+    pub(crate) fn drawn(&self) -> bool {
+        self.drawn
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
     }
 }
 

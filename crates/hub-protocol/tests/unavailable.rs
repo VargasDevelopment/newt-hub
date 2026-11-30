@@ -11,7 +11,7 @@ use std::{cell::Cell, fmt::Debug};
 use newt_hub_protocol::{
     client::{self, Read},
     crypto::sha256,
-    ecdsa::{self, Nonces, P256Port, Unavailable},
+    ecdsa::{self, Blinding, Nonces, P256Port, Unavailable},
     roster::{Error, P256, SignedSuccessor, VerifiedRoster},
     verify::HostPort,
     wire::{Codec, Fault, Form, Name, V1Bounds},
@@ -53,10 +53,11 @@ impl P256Port for Failing {
         secret: &[u8; 32],
         digest: &[u8; 32],
         nonces: &mut Nonces,
+        blinding: &mut Blinding<'_>,
         signature: &mut [u8; 64],
     ) -> Result<(), Unavailable> {
         ask()?;
-        HostPort::sign(secret, digest, nonces, signature)
+        HostPort::sign(secret, digest, nonces, blinding, signature)
     }
 
     fn scrub() {}
@@ -187,9 +188,7 @@ fn every_check_of_an_addition_is_unavailable() {
     let genesis = fixture("genesis");
     let state = VerifiedRoster::genesis(PORT, &sha256(&genesis), &genesis).unwrap();
     let body = signed_body(&fixture("first-add"));
-    let body = codec()
-        .decode(Form::SignedBody, &body)
-        .unwrap();
+    let body = codec().decode(Form::SignedBody, &body).unwrap();
     let core = codec()
         .decode(Form::Core, body.field(0).unwrap().encoded())
         .unwrap();
@@ -269,7 +268,7 @@ fn a_signature_check_is_unavailable_and_never_valid() {
     let mut secret = [0; 32];
     secret[31] = 4;
     let digest = [7; 32];
-    let signature = ecdsa::sign::<HostPort>(&secret, &digest).unwrap();
+    let signature = ecdsa::sign::<HostPort>(&secret, &digest, &mut fresh(1)).unwrap();
     let genesis = fixture("genesis");
     let genesis = codec().decode(Form::Genesis, &genesis).unwrap();
     let device = genesis.named(Name::Initial).unwrap().encoded();
@@ -279,6 +278,21 @@ fn a_signature_check_is_unavailable_and_never_valid() {
         ecdsa::verify::<Failing>(key.try_into().unwrap(), &digest, &signature)
     });
     each("sign", 1, ecdsa::SignError::Unavailable, || {
-        ecdsa::sign::<Failing>(&secret, &digest)
+        ecdsa::sign::<Failing>(&secret, &digest, &mut fresh(1))
+    });
+    let service = client::Service {
+        origin: ORIGIN,
+        grant: &[9; 16],
+        collection: &[8; 32],
+    };
+    let challenge = [&[0x81, 0x58, 0x20][..], &[7; 32]].concat();
+    each("body", 1, client::Error::Unavailable, || {
+        let mut buffer = [0; client::Body::OVERHEAD + 18];
+        let read = client::Request::RecordRead { book: &[5; 16] };
+        let challenge = client::Challenge::decode(&challenge)?;
+        let sign = |digest: &_| ecdsa::sign::<Failing>(&secret, digest, &mut fresh(1));
+        client::Body::new(&read, &mut buffer)?
+            .sign(&service, challenge, sign)
+            .map(drop)
     });
 }

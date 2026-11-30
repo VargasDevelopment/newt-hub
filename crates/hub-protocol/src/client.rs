@@ -10,29 +10,45 @@ use crate::{
     crypto::{NetworkEntropy, TryCryptoRng, open_record, seal_record, sha256},
     ecdsa::SignError,
     roster::{Checkpoint, P256, SignedSuccessor},
-    wire::{self, Codec, Fault, Form, MAX_SUCCESSORS, Name, RECORD_BUCKET, V1Bounds, Value, View},
+    wire::{
+        self, Codec, Fault, Form, MAX_ORIGIN, MAX_SUCCESSORS, Name, RECORD_BUCKET, V1Bounds, Value,
+        View,
+    },
 };
 
 pub type Id = [u8; 16];
 pub type Hash = [u8; 32];
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// The largest service proof preimage, with the longest origin.
-const MAX_PROOF: usize = 395;
+// CBOR heads: an ID is 16 B after 1 B, a hash is 32 B after 2 B.
+const ID: usize = 1 + 16;
+const HASH: usize = 2 + 32;
+// [purpose, version, suite, origin, grant, collection, operation, digest of
+// the request], which a proof and a receipt both hold.
+const SCOPE: usize = 1 + 2 + 1 + 1 + 3 + MAX_ORIGIN + ID + HASH + 1 + HASH;
+/// The largest service proof preimage: its scope and the challenge.
+const MAX_PROOF: usize = SCOPE + HASH;
 // The CBOR head of a bucket.
 const BUCKET_HEAD: [u8; 3] = [0x59, (RECORD_BUCKET >> 8) as u8, RECORD_BUCKET as u8];
 // [grant, challenge, around the request array, and the signature after it.
-const BODY_HEAD: usize = 1 + 17 + 34;
-const BODY_TAIL: usize = 66;
+const BODY_HEAD: usize = 1 + ID + HASH;
+const BODY_TAIL: usize = 2 + 64;
+// [purpose, version, suite, collection, book, revision, epoch, predecessor,
+// [purpose, writer version, writer head]].
+const ORDINARY_HEADER: usize = 1 + 1 + 1 + 1 + HASH + ID + 5 + 9 + HASH + 1 + 1 + 9 + HASH;
 
-/// The largest ordinary envelope.
-pub const MAX_ENVELOPE: usize = 694;
+/// The largest envelope a device seals: an ordinary one. A record/read reply
+/// can be larger, a migrated record or a drop proof, so this is no size for
+/// its buffer.
+pub const MAX_ORDINARY_ENVELOPE: usize =
+    // [header, nonce, sealed bucket, tag].
+    1 + ORDINARY_HEADER + (1 + 12) + (BUCKET_HEAD.len() + RECORD_BUCKET) + (1 + 16);
 /// The largest body of a record request.
-pub const RECORD_BODY: usize = BODY_HEAD + 6 + MAX_ENVELOPE + BODY_TAIL;
+pub const RECORD_BODY: usize = BODY_HEAD + 1 + 5 + MAX_ORDINARY_ENVELOPE + BODY_TAIL;
 /// A challenge reply: [nonce].
-pub const CHALLENGE_REPLY: usize = 35;
-/// The largest receipt.
-pub const MAX_RECEIPT: usize = 395;
+pub const CHALLENGE_REPLY: usize = 1 + HASH;
+/// The largest receipt: its scope, the outcome and the identity.
+pub const MAX_RECEIPT: usize = SCOPE + 1 + HASH;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -47,6 +63,7 @@ pub enum Error {
     Crypto,
     /// A platform operation could not run. Nothing was judged; try again.
     Unavailable,
+    /// The key or the entropy.
     Sign(SignError),
 }
 
@@ -55,6 +72,15 @@ impl From<Fault> for Error {
         match fault {
             Fault::Form(error) => Self::Wire(error),
             Fault::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl From<SignError> for Error {
+    fn from(error: SignError) -> Self {
+        match error {
+            SignError::Unavailable => Self::Unavailable,
+            error => Self::Sign(error),
         }
     }
 }
@@ -218,6 +244,18 @@ impl Request<'_> {
         }
     }
 
+    /// What the Hub would refuse of the bytes the caller saved.
+    fn check(&self) -> Result<()> {
+        let Self::RecordCas { base, envelope } = *self else {
+            return Ok(());
+        };
+        if base == Some(0) {
+            return Err(Error::Wire(crate::Error::Schema));
+        }
+        codec().validate(Form::Envelope, envelope)?;
+        Ok(())
+    }
+
     pub(crate) fn write(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
         match *self {
             Self::RosterRead { after } => {
@@ -257,6 +295,7 @@ impl<'b> Body<'b> {
     pub const OVERHEAD: usize = BODY_HEAD + BODY_TAIL;
 
     pub fn new(request: &Request<'_>, buffer: &'b mut [u8]) -> Result<Self> {
+        request.check()?;
         Self::write(request.operation(), buffer, |out| request.write(out))
     }
 
@@ -298,7 +337,7 @@ impl<'b> Body<'b> {
         challenge: Challenge,
         sign: impl FnOnce(&Hash) -> core::result::Result<[u8; 64], SignError>,
     ) -> Result<&[u8]> {
-        let signature = sign(&self.proof(service, &challenge)?).map_err(Error::Sign)?;
+        let signature = sign(&self.proof(service, &challenge)?)?;
         let mut out = Encoder::new(&mut self.buffer[..BODY_HEAD]);
         out.array(4)?;
         out.bytes(service.grant)?;
@@ -396,7 +435,9 @@ pub fn drop_proof(p256: P256, reply: &[u8]) -> Result<DropProof<'_>> {
     })
 }
 
-/// A record/read reply for one collection and book.
+/// A record/read reply for one collection and book. A migrated record decodes
+/// like any other, but `Envelope::admit` refuses it: a device has no manifest
+/// to check it against, so it never opens one.
 pub enum Read<'a> {
     Absent,
     Record(Envelope<'a>),
@@ -612,6 +653,9 @@ pub struct Position<'a> {
 
 impl Position<'_> {
     fn write_header(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
+        if (self.revision == 1) != self.predecessor.is_none() {
+            return Err(crate::Error::Schema);
+        }
         let state = self.binding.state();
         out.array(9)?;
         out.uint(20)?;

@@ -1,13 +1,23 @@
 //! The P-256 ECDSA profile (SPEC-CRYPTO-1) over a platform port: deterministic
 //! nonces (RFC 6979 with HMAC-SHA-256), low-s signatures, `r ‖ s`. The profile
 //! lives here once, so a port supplies only the curve arithmetic.
+//!
+//! What signing leaves behind: the key and the nonces are wiped where this
+//! crate and the port hold them, and the stack below `sign` is scrubbed.
+//! Outside that promise are the registers, the copies a task switch or an
+//! interrupt saves, the big numbers the SDK keeps on its heap until it frees
+//! and wipes them, and its arithmetic peripheral. So is an injected fault: no
+//! signature is verified after it is made, and its challenge is fresh.
 
-use hmac::Mac;
+use core::marker::PhantomData;
+
+use sha2::{Digest, Sha256};
+use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroizing;
 
-pub use crate::wire::Unavailable;
+pub use crate::{crypto::Blinding, wire::Unavailable};
 
-use crate::crypto::mac;
+use crate::crypto::{NetworkEntropy, TryCryptoRng};
 
 // The P-256 group order n and floor(n / 2). Checking 1 <= r < n and
 // 1 <= s <= n / 2 here keeps every platform port inside the signature profile.
@@ -43,6 +53,8 @@ fn minus(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 pub enum SignError {
     /// The secret is not a P-256 scalar.
     Key,
+    /// No live entropy to blind with. The source is closed.
+    Entropy,
     Unavailable,
 }
 
@@ -59,12 +71,14 @@ pub trait P256Port {
         signature: &[u8; 64],
     ) -> Result<bool, Unavailable>;
 
-    /// Sign with the first usable nonce of `nonces`. `secret` is a scalar in
-    /// `1..n`. The port keeps no copy of either on any path.
+    /// Sign with the first usable nonce of `nonces`, its arithmetic blinded
+    /// by `blinding`, which every signature draws from. `secret` is a scalar
+    /// in `1..n`. The port keeps no copy of any of them on any path.
     fn sign(
         secret: &[u8; 32],
         digest: &[u8; 32],
         nonces: &mut Nonces,
+        blinding: &mut Blinding<'_>,
         signature: &mut [u8; 64],
     ) -> Result<(), Unavailable>;
 
@@ -82,23 +96,46 @@ pub fn verify<P: P256Port>(
     Ok(in_profile(signature) && P::verify(public, digest, signature)?)
 }
 
-/// Sign `digest` inside the profile. Every path ends with the port's scrub.
-pub fn sign<P: P256Port>(secret: &[u8; 32], digest: &[u8; 32]) -> Result<[u8; 64], SignError> {
-    let result = sign_below::<P>(secret, digest);
-    P::scrub();
-    result
+/// Sign `digest` inside the profile, blinded by live entropy or not at all.
+/// Every path ends with the port's scrub.
+pub fn sign<P: P256Port>(
+    secret: &[u8; 32],
+    digest: &[u8; 32],
+    entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+) -> Result<[u8; 64], SignError> {
+    let mut blinding = entropy.blinding();
+    let _scrub = Scrub::<P>(PhantomData);
+    sign_below::<P>(secret, digest, &mut blinding)
+}
+
+struct Scrub<P: P256Port>(PhantomData<P>);
+
+impl<P: P256Port> Drop for Scrub<P> {
+    fn drop(&mut self) {
+        P::scrub();
+    }
 }
 
 /// Kept out of line: its frame and everything under it is what `scrub` covers.
 #[inline(never)]
-fn sign_below<P: P256Port>(secret: &[u8; 32], digest: &[u8; 32]) -> Result<[u8; 64], SignError> {
-    if secret == &[0; 32] || secret >= &ORDER {
+fn sign_below<P: P256Port>(
+    secret: &[u8; 32],
+    digest: &[u8; 32],
+    blinding: &mut Blinding<'_>,
+) -> Result<[u8; 64], SignError> {
+    if !is_scalar(secret) {
         return Err(SignError::Key);
     }
     let mut signature = [0; 64];
     let mut nonces = Nonces::new(secret, digest);
-    P::sign(secret, digest, &mut nonces, &mut signature)
-        .map_err(|Unavailable| SignError::Unavailable)?;
+    let signed = P::sign(secret, digest, &mut nonces, blinding, &mut signature);
+    if blinding.failed() {
+        return Err(SignError::Entropy);
+    }
+    signed.map_err(|Unavailable| SignError::Unavailable)?;
+    if !blinding.drawn() {
+        return Err(SignError::Entropy);
+    }
     let (_, s) = signature
         .split_last_chunk_mut()
         .ok_or(SignError::Unavailable)?;
@@ -110,6 +147,20 @@ fn sign_below<P: P256Port>(secret: &[u8; 32], digest: &[u8; 32]) -> Result<[u8; 
     } else {
         Err(SignError::Unavailable)
     }
+}
+
+/// Whether the secret is in `1..n`, in the same time for any secret.
+fn is_scalar(secret: &[u8; 32]) -> bool {
+    let mut borrow = 0;
+    for at in (0..32).rev() {
+        // The top byte of the difference is all ones after a borrow.
+        borrow = (u16::from(secret[at])
+            .wrapping_sub(u16::from(ORDER[at]))
+            .wrapping_sub(borrow)
+            >> 8)
+            & 1;
+    }
+    bool::from(Choice::from(borrow as u8) & !secret.ct_eq(&[0; 32]))
 }
 
 /// The candidates of RFC 6979 section 3.2 step h for one secret and digest.
@@ -150,14 +201,33 @@ impl Nonces {
     }
 
     fn rekey(&mut self, data: &[&[u8]]) {
-        let mut state = mac(&*self.key, &*self.value);
-        data.iter().for_each(|part| state.update(part));
-        self.key.copy_from_slice(&state.finalize().into_bytes());
+        let mut key = Zeroizing::new([0; 32]);
+        mac(&self.key, &self.value, data, &mut key);
+        self.key = key;
         self.step();
     }
 
     fn step(&mut self) {
-        let next = mac(&*self.key, &*self.value).finalize();
-        self.value.copy_from_slice(&next.into_bytes());
+        let mut value = Zeroizing::new([0; 32]);
+        mac(&self.key, &self.value, &[], &mut value);
+        self.value = value;
     }
+}
+
+/// HMAC-SHA-256 of `value ‖ data`. The `hmac` crate leaves its padded key on
+/// the stack; this one's are wiped, and its frame ends before the next MAC.
+#[inline(never)]
+fn mac(key: &[u8; 32], value: &[u8; 32], data: &[&[u8]], out: &mut [u8; 32]) {
+    let mut pad = Zeroizing::new([0x36; 64]);
+    pad.iter_mut().zip(key).for_each(|(pad, key)| *pad ^= key);
+    let mut hash = Sha256::new();
+    hash.update(&*pad);
+    hash.update(value);
+    data.iter().for_each(|part| hash.update(part));
+    hash.finalize_into_reset(out.into());
+    // 0x36 becomes 0x5c.
+    pad.iter_mut().for_each(|pad| *pad ^= 0x6a);
+    hash.update(&*pad);
+    hash.update(&*out);
+    hash.finalize_into_reset(out.into());
 }

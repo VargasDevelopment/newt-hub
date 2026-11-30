@@ -13,7 +13,7 @@ use crate::{
     wire::{Form, Name},
 };
 
-pub const MAX_ORIGIN: usize = 267;
+pub use crate::wire::MAX_ORIGIN;
 
 /// Endpoint trust, fixed at enrollment. A pin binds the credential origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

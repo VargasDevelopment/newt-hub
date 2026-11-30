@@ -5,7 +5,7 @@ use p256::{
 };
 #[cfg(feature = "client-crypto")]
 use {
-    crate::ecdsa::{Nonces, P256Port},
+    crate::ecdsa::{Blinding, Nonces, P256Port},
     p256::{
         FieldBytes, NonZeroScalar, ProjectivePoint, Scalar,
         elliptic_curve::{
@@ -57,9 +57,13 @@ impl P256Port for HostPort {
         secret: &[u8; 32],
         digest: &[u8; 32],
         nonces: &mut Nonces,
+        blinding: &mut Blinding<'_>,
         signature: &mut [u8; 64],
     ) -> Result<(), Unavailable> {
         let secret = NonZeroScalar::try_from(&secret[..]).map_err(|_| Unavailable)?;
+        let mut blind = Zeroizing::new([0; 32]);
+        blinding.fill(&mut *blind).map_err(|_| Unavailable)?;
+        let blind = NonZeroScalar::try_from(&blind[..]).map_err(|_| Unavailable)?;
         loop {
             let mut candidate = Zeroizing::new([0; 32]);
             nonces.draw(&mut candidate);
@@ -69,7 +73,8 @@ impl P256Port for HostPort {
             let point = ProjectivePoint::mul_by_generator(&nonce).to_affine();
             let r = Scalar::reduce(&point.x());
             let z = Scalar::reduce(&FieldBytes::from(*digest));
-            let s = *nonce.invert() * (z + r * secret.as_ref());
+            // The blind cancels; only blinded values are inverted or summed.
+            let s = *(nonce * blind).invert() * (*blind * z + *blind * r * secret.as_ref());
             if let Ok(raw) = Signature::from_scalars(r, s) {
                 signature.copy_from_slice(&raw.to_bytes());
                 return Ok(());

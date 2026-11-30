@@ -1,14 +1,19 @@
 #![cfg(all(feature = "client-crypto", feature = "host-verify"))]
 
+#[allow(dead_code)]
+mod support;
+
 use std::cell::Cell;
 
 use newt_hub_protocol::{
     crypto::sha256,
-    ecdsa::{self, Nonces, P256Port, Unavailable},
+    ecdsa::{self, Blinding, Nonces, P256Port, Unavailable},
     roster::{Checkpoint, Error, P256, VerifiedRoster, signed_successor},
     verify::{HostPort, p256_point},
     wire::{Codec, Form, V1Bounds},
 };
+
+use support::hub::fresh;
 
 fn hex(line: &str) -> Vec<u8> {
     line.as_bytes()
@@ -236,9 +241,10 @@ impl P256Port for Counted {
         secret: &[u8; 32],
         digest: &[u8; 32],
         nonces: &mut Nonces,
+        blinding: &mut Blinding<'_>,
         signature: &mut [u8; 64],
     ) -> Result<(), Unavailable> {
-        HostPort::sign(secret, digest, nonces, signature)
+        HostPort::sign(secret, digest, nonces, blinding, signature)
     }
 
     fn scrub() {}
@@ -261,7 +267,7 @@ fn signed_body(signed: &[u8]) -> Vec<u8> {
 fn resign(body: &[u8], scalar: u8) -> Vec<u8> {
     let mut secret = [0; 32];
     secret[31] = scalar;
-    let signature = ecdsa::sign::<HostPort>(&secret, &sha256(body)).unwrap();
+    let signature = ecdsa::sign::<HostPort>(&secret, &sha256(body), &mut fresh(1)).unwrap();
     let mut out = vec![0; body.len() + 68];
     signed_successor(body, &signature, &mut out)
         .unwrap()
@@ -467,6 +473,7 @@ impl<const POINT: u8, const VERIFY: u8> P256Port for Says<POINT, VERIFY> {
         _: &[u8; 32],
         _: &[u8; 32],
         _: &mut Nonces,
+        _: &mut Blinding<'_>,
         _: &mut [u8; 64],
     ) -> Result<(), Unavailable> {
         Err(Unavailable)

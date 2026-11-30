@@ -15,7 +15,7 @@ use crate::{
     crypto::sha256,
     roster::{P256, VerifiedRoster},
     verify::{p256_point, p256_prehash},
-    wire::{Codec, Fault, Form, Name, V1Bounds, next_revision, origin_host},
+    wire::{Codec, Fault, Form, MAX_ORIGIN, Name, V1Bounds, next_revision, origin_host},
 };
 
 pub use crate::client::{Hash, Id, Operation};
@@ -33,7 +33,6 @@ const RECEIPT_TTL: u64 = 24 * 60 * 60;
 const MAX_RECORDS: usize = 200;
 const RELAY_STEPS: u64 = 11;
 pub const MAX_RELAY_MESSAGE: usize = 2048;
-const MAX_ORIGIN: usize = 267;
 
 /// Refused covers unknown, forbidden, expired and replayed requests alike, so
 /// a caller learns nothing about scopes it does not hold.

@@ -27,6 +27,8 @@ pub trait Bounds {
 pub struct V1Bounds;
 
 pub const MAX_SUCCESSORS: u64 = 64;
+/// The longest origin: `https://`, a 253-byte host and a port.
+pub const MAX_ORIGIN: usize = 267;
 pub const MAX_DEVICES: usize = 8;
 /// The plaintext size of every record.
 pub const RECORD_BUCKET: usize = 512;
@@ -44,7 +46,7 @@ impl Bounds for V1Bounds {
             Locator => (Name::Quote, 82),
             CaTrust => (Name::Host, 253),
             PairStart | BackupAnchor | DeviceCredentials | PinTrust | ServiceProof | Receipt => {
-                (Name::Origin, 267)
+                (Name::Origin, MAX_ORIGIN)
             }
             _ => return None,
         };

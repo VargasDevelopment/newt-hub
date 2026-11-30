@@ -6,8 +6,8 @@ mod support;
 
 use newt_hub_protocol::{
     client::{
-        self, Binding, Body, CHALLENGE_REPLY, Challenge, Cites, Error, MAX_ENVELOPE, MAX_RECEIPT,
-        Operation, Outcome, Position, RECORD_BODY, Read, Request, Service, Writer,
+        self, Binding, Body, CHALLENGE_REPLY, Challenge, Cites, Error, MAX_ORDINARY_ENVELOPE,
+        MAX_RECEIPT, Operation, Outcome, Position, RECORD_BODY, Read, Request, Service, Writer,
     },
     crypto::{TryCryptoRng, TryRng, sha256},
     ecdsa::{self, SignError},
@@ -18,7 +18,7 @@ use newt_hub_protocol::{
     },
     roster::{Checkpoint, P256},
     verify::HostPort,
-    wire::RECORD_BUCKET,
+    wire::{MAX_ORIGIN, RECORD_BUCKET},
 };
 use support::hub::*;
 
@@ -126,7 +126,7 @@ const SERVICE: [u8; 32] = {
 };
 
 fn sign(digest: &[u8; 32]) -> Result<[u8; 64], SignError> {
-    ecdsa::sign::<HostPort>(&SERVICE, digest)
+    ecdsa::sign::<HostPort>(&SERVICE, digest, &mut fresh(1))
 }
 
 fn ordinary() -> Position<'static> {
@@ -142,7 +142,7 @@ fn ordinary() -> Position<'static> {
 }
 
 fn seal(position: &Position<'_>) -> Vec<u8> {
-    let mut out = [0; MAX_ENVELOPE];
+    let mut out = [0; MAX_ORDINARY_ENVELOPE];
     client::seal_position(&mut fresh(1), &CONTENT, position, &mut out)
         .unwrap()
         .to_vec()
@@ -165,11 +165,11 @@ fn both_clients_write_the_bytes_the_host_client_always_wrote() {
     positions(|seed, position| {
         let envelope = host::seal_position(&mut fresh(seed), &CONTENT, position).unwrap();
         sealed.add(&envelope);
-        let mut out = [0xee; MAX_ENVELOPE + 128];
+        let mut out = [0xee; MAX_ORDINARY_ENVELOPE + 128];
         let ours = client::seal_position(&mut fresh(seed), &CONTENT, position, &mut out);
         assert_eq!(ours.unwrap(), envelope);
         if matches!(position.binding, Binding::Writer(_)) {
-            assert!(envelope.len() <= MAX_ENVELOPE);
+            assert!(envelope.len() <= MAX_ORDINARY_ENVELOPE);
         }
     });
     let envelope = vector("Envelope", 0);
@@ -293,11 +293,11 @@ fn a_body_is_served_once_and_its_receipt_answers_only_it() {
         binding: Binding::Writer(head),
         locator: &locator,
     };
-    let mut first = [0; MAX_ENVELOPE];
+    let mut first = [0; MAX_ORDINARY_ENVELOPE];
     let first =
         client::seal_position(&mut fresh(1), &CONTENT, &position(1, None), &mut first).unwrap();
     let next = position(2, Some(sha256(first)));
-    let mut second = [0; MAX_ENVELOPE];
+    let mut second = [0; MAX_ORDINARY_ENVELOPE];
     let second = client::seal_position(&mut fresh(2), &CONTENT, &next, &mut second).unwrap();
 
     let send = |net: &mut Net, body: &mut Body<'_>, service: &Service<'_>| {
@@ -474,6 +474,149 @@ fn a_short_buffer_refuses_and_keeps_no_plaintext() {
     }
 }
 
+// The longest origin a descriptor can name, over a real commit: a device's
+// fixed buffers hold the largest reply and body.
+#[test]
+fn the_largest_forms_fit_their_constants_exactly() {
+    let host = [
+        "a".repeat(61),
+        "a".repeat(63),
+        "a".repeat(63),
+        "a".repeat(51),
+    ]
+    .join(".");
+    let origin = format!("https://{host}.example.com:65535");
+    assert_eq!(origin.len(), MAX_ORIGIN);
+    let genesis = fixture("genesis");
+    let mut net = Net::new(&origin);
+    let collection = net.preload(&genesis, named(&["first-add"]), false);
+    let grant = net.hub.issue_grant(collection, B).unwrap();
+    let service = Service {
+        origin: &origin,
+        grant: &grant,
+        collection: &collection,
+    };
+    let envelope = seal(&Position {
+        revision: 1,
+        predecessor: None,
+        binding: Binding::Writer(state(&genesis, &["first-add"])),
+        ..ordinary()
+    });
+    let create = Request::RecordCas {
+        base: None,
+        envelope: &envelope,
+    };
+    let mut buffer = [0; RECORD_BODY];
+    let mut body = Body::new(&create, &mut buffer).unwrap();
+    let digest = *body.digest();
+    let ask = net
+        .hub
+        .handle(Operation::Challenge, &service.ask(), net.now)
+        .unwrap();
+    assert_eq!(ask.len(), CHALLENGE_REPLY);
+    let challenge = Challenge::decode(&ask).unwrap();
+    let body = body.sign(&service, challenge, sign).unwrap();
+    let receipt = net.hub.handle(Operation::RecordCas, body, net.now).unwrap();
+    assert_eq!(receipt.len(), MAX_RECEIPT);
+    assert_eq!(
+        service.outcome(&receipt, Operation::RecordCas, &digest),
+        Ok(Outcome::Committed(sha256(&envelope)))
+    );
+
+    // No Hub holds a roster this old; the codec bounds it all the same.
+    let envelope = seal(&Position {
+        revision: u32::MAX,
+        binding: Binding::Writer(checkpoint(u64::MAX, u64::MAX)),
+        ..ordinary()
+    });
+    assert_eq!(envelope.len(), MAX_ORDINARY_ENVELOPE);
+    let replace = Request::RecordCas {
+        base: Some(u32::MAX),
+        envelope: &envelope,
+    };
+    let mut body = Body::new(&replace, &mut buffer).unwrap();
+    let challenge = Challenge::decode(&ask).unwrap();
+    let body = body.sign(&service, challenge, sign).unwrap();
+    assert_eq!(body.len(), RECORD_BODY);
+}
+
+#[test]
+fn a_receipt_names_an_identity_only_when_it_committed() {
+    let service = Service {
+        origin: ORIGIN,
+        grant: &[9; 16],
+        collection: &[8; 32],
+    };
+    let read = |outcome: u64, identity: Option<[u8; 32]>| {
+        let mut out = [0; MAX_RECEIPT];
+        let mut out = newt_hub_protocol::Encoder::new(&mut out);
+        out.array(10).unwrap();
+        [32, 1, 1]
+            .iter()
+            .for_each(|&value| out.uint(value).unwrap());
+        out.text(service.origin).unwrap();
+        out.bytes(service.grant).unwrap();
+        out.bytes(service.collection).unwrap();
+        out.uint(Operation::RecordCas as u64).unwrap();
+        out.bytes(&[7; 32]).unwrap();
+        out.uint(outcome).unwrap();
+        match identity {
+            Some(digest) => out.bytes(&digest).unwrap(),
+            None => out.null().unwrap(),
+        }
+        service.outcome(out.finish(), Operation::RecordCas, &[7; 32])
+    };
+    let digest = [6; 32];
+    assert_eq!(read(1, Some(digest)), Ok(Outcome::Committed(digest)));
+    assert_eq!(read(2, None), Ok(Outcome::Conflict));
+    assert_eq!(read(3, None), Ok(Outcome::Pending));
+    assert_eq!(read(4, None), Err(Error::Refused));
+    assert_eq!(read(1, None), Err(Error::Invalid));
+    for outcome in 2..=4 {
+        assert_eq!(read(outcome, Some(digest)), Err(Error::Invalid));
+    }
+}
+
+#[test]
+fn an_absent_reply_is_one_byte() {
+    let read = |reply: &'static [u8]| {
+        Read::decode(P256::HOST, reply, &[8; 32], &BOOK).map(|read| matches!(read, Read::Absent))
+    };
+    assert_eq!(read(&[0xf6]), Ok(true));
+    assert!(read(&[0xf6, 0]).is_err());
+    assert!(read(&[]).is_err());
+}
+
+#[test]
+fn a_request_the_hub_would_refuse_is_not_written() {
+    const SCHEMA: Error = Error::Wire(newt_hub_protocol::Error::Schema);
+    let envelope = seal(&ordinary());
+    let write = |base, envelope: &[u8]| {
+        Body::new(
+            &Request::RecordCas { base, envelope },
+            &mut [0; RECORD_BODY],
+        )
+        .map(drop)
+    };
+    assert_eq!(write(Some(1), &envelope), Ok(()));
+    assert_eq!(write(Some(0), &envelope), Err(SCHEMA));
+    for other in [&[][..], &[0xf6], &vector("Locator", 0), &envelope[1..]] {
+        assert!(write(Some(1), other).is_err());
+    }
+    assert!(write(Some(1), &[&envelope[..], &[0]].concat()).is_err());
+    for (revision, predecessor) in [(1, Some([6; 32])), (2, None), (0, None), (0, Some([6; 32]))] {
+        let position = Position {
+            revision,
+            predecessor,
+            ..ordinary()
+        };
+        let mut out = [0xee; MAX_ORDINARY_ENVELOPE];
+        let sealed = client::seal_position(&mut fresh(1), &CONTENT, &position, &mut out);
+        assert!(sealed.is_err(), "{revision}");
+        assert_eq!(out, [0; MAX_ORDINARY_ENVELOPE]);
+    }
+}
+
 struct NoEntropy;
 
 impl TryRng for NoEntropy {
@@ -497,11 +640,11 @@ impl TryCryptoRng for NoEntropy {}
 // The locator is padded in the caller's buffer before it is sealed there.
 #[test]
 fn a_failed_seal_leaves_no_locator_behind() {
-    let mut out = [0xee; MAX_ENVELOPE];
+    let mut out = [0xee; MAX_ORDINARY_ENVELOPE];
     let mut entropy = newt_hub_protocol::crypto::NetworkEntropy::from_ready_source(NoEntropy);
     let sealed = client::seal_position(&mut entropy, &CONTENT, &ordinary(), &mut out);
     assert_eq!(sealed, Err(Error::Crypto));
-    assert_eq!(out, [0; MAX_ENVELOPE]);
+    assert_eq!(out, [0; MAX_ORDINARY_ENVELOPE]);
 }
 
 #[test]
@@ -578,7 +721,7 @@ fn a_record_opens_only_whole_in_scope_by_an_adopted_writer_and_with_its_key() {
         });
         assert_eq!(open(&newer, &CONTENT, &mut bucket), Err(Error::Ahead));
     }
-    let mut out = [0; MAX_ENVELOPE + 128];
+    let mut out = [0; MAX_ORDINARY_ENVELOPE + 128];
     let migrated = Position {
         binding: Binding::Migration {
             parent: checkpoint(2, 0),

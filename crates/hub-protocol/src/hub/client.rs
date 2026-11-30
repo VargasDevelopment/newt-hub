@@ -9,7 +9,7 @@ use super::{Hash, Id, Operation, codec, encode, fixed};
 pub use crate::client::{Binding, DropProof, Outcome, Position};
 use crate::{
     Decoder,
-    client::{self, Body, Challenge, Cites, MAX_ENVELOPE, Read, Request, Service, Writer},
+    client::{self, Body, Challenge, Cites, MAX_ORDINARY_ENVELOPE, Read, Request, Service, Writer},
     crypto::{NetworkEntropy, TryCryptoRng, sha256},
     roster::{Checkpoint, P256, SignedSuccessor, VerifiedRoster, durable::DurableRoster},
     wire::{Fault, Form, Name, RECORD_BUCKET},
@@ -324,7 +324,7 @@ pub fn seal_position(
     position: &Position<'_>,
 ) -> Result<Vec<u8>> {
     // A migration binding is longer than an ordinary one.
-    let mut out = vec![0; MAX_ENVELOPE + 128];
+    let mut out = vec![0; MAX_ORDINARY_ENVELOPE + 128];
     Ok(client::seal_position(entropy, content_key, position, &mut out)?.into())
 }
 
