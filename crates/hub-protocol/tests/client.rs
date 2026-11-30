@@ -363,7 +363,7 @@ fn a_body_is_served_once_and_its_receipt_answers_only_it() {
     for (other, label) in [
         (
             Service {
-                origin: "https://example.org",
+                origin: "https://other.example.com",
                 ..service
             },
             "origin",
@@ -401,7 +401,7 @@ fn a_body_is_served_once_and_its_receipt_answers_only_it() {
     // A proof for another origin or collection does not open the route.
     for wrong in [
         Service {
-            origin: "https://example.org",
+            origin: "https://other.example.com",
             ..service
         },
         Service {
