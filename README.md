@@ -97,14 +97,19 @@ origin. Later starts refuse a database for another origin and any file that
 is not a Hub database, without changing it.
 
 For a device test against a running Hub, seed a new database before the
-first start. The development-only `dev-seed` example installs the generated
-genesis fixture and one device grant, and prints the origin, collection,
-grant, device ID and the fixture device key. It refuses a database that
-already exists and is not part of the `newt-hub` binary.
+first start. The development-only `dev-seed` example installs a synthetic
+collection and prints the origin, the roster head, the collection keys and
+each reader's device ID, grant and keys. `--readers 2` adds a second reader
+with a signed roster commit and prints its fields with the suffix `2`; each
+reader has its own grant, because a grant holds one live challenge. Every key
+is a public test value and the output repeats, so never use it for a real
+collection. It refuses a database that already exists and is not part of the
+`newt-hub` binary.
 
 ```sh
 cargo run --locked -p newt-hub-server --example dev-seed -- \
-  --origin https://hub.example.com:8443 --db .dev-hub/hub.sqlite > .dev-hub/device.txt
+  --origin https://hub.example.com:8443 --db .dev-hub/hub.sqlite \
+  --readers 2 > .dev-hub/device.txt
 ```
 
 The server tests run `tools/dev-tls.sh` and so need the `openssl` CLI.
