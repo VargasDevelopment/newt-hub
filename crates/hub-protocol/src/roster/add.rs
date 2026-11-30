@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 use super::{Commitment, Error, Member, Result, Row, VerifiedRoster};
 use crate::{
     Encoder,
-    crypto::{NetworkEntropy, TryCryptoRng, seal_wrap, sha256},
+    crypto::{self, NetworkEntropy, TryCryptoRng, seal_wrap, sha256},
     wire::{Form, MAX_SUCCESSORS},
 };
 
@@ -185,7 +185,10 @@ impl VerifiedRoster {
             header,
             &mut payload[..PAYLOAD_LEN],
         )
-        .map_err(|_| Error::Wrap)?;
+        .map_err(|error| match error {
+            crypto::Error::Entropy => Error::Entropy,
+            _ => Error::Wrap,
+        })?;
         payload[PAYLOAD_LEN..].copy_from_slice(&sealed.tag);
 
         let mut out = Encoder::new(&mut rest[header_len..]);

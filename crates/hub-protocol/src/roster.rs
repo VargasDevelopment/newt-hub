@@ -29,6 +29,8 @@ pub enum Error {
     Commitment,
     Manifest,
     Wrap,
+    /// The entropy source failed. Nothing was sealed.
+    Entropy,
     /// A platform operation could not run. Nothing was judged and nothing
     /// changed; try again.
     Unavailable,

@@ -94,6 +94,7 @@ impl From<crate::roster::Error> for Error {
     fn from(error: crate::roster::Error) -> Self {
         match error {
             crate::roster::Error::Unavailable => Self::Unavailable,
+            crate::roster::Error::Entropy => Self::Crypto,
             _ => Self::Invalid,
         }
     }
