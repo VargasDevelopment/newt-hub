@@ -352,6 +352,89 @@ fn a_kept_connection_ends_at_its_request_limit() {
     });
 }
 
+/// Serve one in-memory connection that counts its `GET /small` requests.
+fn serve_small(tls: &Tls) -> (End, Arc<AtomicUsize>) {
+    let (client, server) = pipe();
+    let deadlines = every(DEADLINE);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let app = big_app(deadlines).route(
+        "/small",
+        get(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            async { "small" }
+        }),
+    );
+    tokio::spawn(connection(server, tls.acceptor.clone(), app, deadlines));
+    (client, hits)
+}
+
+const GET_SMALL: &[u8] = b"GET /small HTTP/1.1\r\nHost: hub.example.com\r\n\r\n";
+
+// The last reply arrives whole, and a request already sent after it is not
+// served.
+#[test]
+fn nothing_is_served_after_the_last_reply() {
+    let tls = tls_pair();
+    let request = b"POST /v1/none HTTP/1.1\r\nHost: hub.example.com\r\nContent-Length: 0\r\n\r\n";
+    paused(async {
+        let (socket, hits) = serve_small(&tls);
+        let mut stream = tls.connect(socket).await;
+        for _ in 1..MAX_REQUESTS {
+            write_all(&mut stream, request).await;
+            empty_reply(&mut stream).await;
+        }
+        write_all(&mut stream, &[GET_SMALL, GET_SMALL].concat()).await;
+        let seen = until_closed(&mut stream, Duration::ZERO).await;
+        assert_eq!(body(&seen), b"small");
+        let seen = String::from_utf8(seen).unwrap().to_ascii_lowercase();
+        assert!(seen.contains("\r\nconnection: close\r\n"), "{seen}");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    });
+}
+
+// A request refused before its body was read: the body is never taken for a
+// request. A body that came whole is skipped and the connection kept;
+// otherwise it is closed at once.
+#[test]
+fn a_refused_requests_body_is_never_a_request() {
+    let tls = tls_pair();
+    paused(async {
+        for (path, kind, read, status) in [
+            ("none", "application/cbor", 0, "404"),
+            ("challenge", "text/plain", 0, "415"),
+            ("challenge", "application/cbor", MAX_BODY + 1, "413"),
+        ] {
+            let length = read + GET_SMALL.len();
+            let head = format!(
+                "POST /v1/{path} HTTP/1.1\r\nHost: {HOST}\r\n\
+                 Content-Type: {kind}\r\nContent-Length: {length}\r\n\r\n"
+            );
+            for whole in [true, false] {
+                let (socket, hits) = serve_small(&tls);
+                let mut stream = tls.connect(socket).await;
+                let mut sent = head.clone().into_bytes();
+                sent.resize(sent.len() + read, 0);
+                if whole {
+                    // The body, then a request.
+                    sent.extend_from_slice(&[GET_SMALL, GET_SMALL].concat());
+                }
+                let start = Instant::now();
+                write_all(&mut stream, &sent).await;
+                let seen = until_closed(&mut stream, Duration::ZERO).await;
+                let seen = String::from_utf8(seen).unwrap();
+                assert!(seen.starts_with(&format!("HTTP/1.1 {status} ")), "{seen}");
+                let served = usize::from(whole);
+                assert_eq!(seen.matches("HTTP/1.1 ").count(), 1 + served, "{seen}");
+                assert_eq!(hits.load(Ordering::Relaxed), served, "{status}");
+                if !whole {
+                    assert_eq!(start.elapsed(), Duration::ZERO, "{status}");
+                }
+            }
+        }
+    });
+}
+
 // A kept connection waits one deadline for its next request, counted from
 // the reply before it.
 #[test]

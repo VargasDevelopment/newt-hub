@@ -255,6 +255,56 @@ fn https_trust_and_refusals_fail_closed() {
     assert_eq!(net.pauses, [1, 2, 4]);
 }
 
+// A connection carries no identity: two grants of two collections take turns
+// on one, with their challenges open at once, and each request is answered
+// for its own grant only.
+#[test]
+fn a_kept_connection_authorizes_each_request() {
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HUB_A.1]);
+    let (origin, host) = HUB_A;
+    let served = start(&dir.0, HUB_A);
+    let trust = ca_trust(host);
+    let client = |grant, collection, scalar| {
+        Client::new(origin, &trust, grant, collection, Key::new(scalar)).unwrap()
+    };
+    let a = client(served.a, served.collection, 2);
+    let o = client(served.o, served.other, 72);
+    let mut net = Https::new(served.instance.address(), host, &dir.0.join("ca.pem"));
+    net.keep = true;
+    let sealed = seal(state(&fixture("genesis"), &[]), [5; 16], 0x5a);
+    let request = client::record_cas(None, &sealed).unwrap();
+    assert_eq!(
+        a.mutate(&mut net, Operation::RecordCas, &request),
+        Ok(Outcome::Committed(sha256(&sealed)))
+    );
+    let read = client::record_read(&[5; 16]);
+    let [for_a, for_o] = [&a, &o].map(|client| {
+        let mut unsent = Unsent(&mut net, None);
+        assert!(
+            client
+                .call(&mut unsent, Operation::RecordRead, &read)
+                .is_err()
+        );
+        unsent.1.unwrap()
+    });
+    let mut send = |body: &[u8]| {
+        net.send("record/read", &["application/cbor"], body.to_vec())
+            .unwrap()
+    };
+    let refused = (StatusCode::FORBIDDEN, Vec::new());
+    assert_eq!(send(&for_o), (StatusCode::OK, vec![0xf6]));
+    assert_eq!(send(&for_a), (StatusCode::OK, sealed));
+    assert_eq!(send(&for_a), refused, "a replay after its own reply");
+    // A's grant with another device's key, right after A was answered.
+    let forged = client(served.a, served.collection, 72);
+    assert_eq!(
+        forged.call(&mut net, Operation::RecordRead, &read),
+        Err(client::Error::Refused)
+    );
+    assert_eq!(net.opened, 1);
+}
+
 // Two connections send the same signed request at once: the challenge is
 // consumed by exactly one. Two grants race first writes of one book from
 // their own connections: exactly one commits and the other conflicts.
