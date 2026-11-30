@@ -50,13 +50,14 @@ thread_local! {
     static RETURNS: Cell<Result<[u8; 64], Unavailable>> = const { Cell::new(Err(Unavailable)) };
     static CALLS: Cell<usize> = const { Cell::new(0) };
     static BLINDS: Cell<usize> = const { Cell::new(1) };
+    /// Whether a blinding that failed ends the signature, as a port should.
+    static STOPS: Cell<bool> = const { Cell::new(false) };
     /// The calls made when the last scrub ran.
     static SIGNED: Cell<usize> = const { Cell::new(0) };
     static SCRUBS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// A port that draws three candidates, ignores whether its blinding failed and
-/// returns what the test asked for.
+/// A port that draws three candidates and returns what the test asked for.
 struct Scripted;
 
 impl P256Port for Scripted {
@@ -84,7 +85,10 @@ impl P256Port for Scripted {
                 .iter_mut()
                 .for_each(|candidate| nonces.draw(candidate));
         });
-        (0..BLINDS.get()).for_each(|_| _ = blinding.fill(&mut [0; 32]));
+        let failed = (0..BLINDS.get()).any(|_| blinding.fill(&mut [0; 32]).is_err());
+        if failed && STOPS.get() {
+            return Err(Unavailable);
+        }
         *signature = RETURNS.get()?;
         Ok(())
     }
@@ -284,15 +288,25 @@ fn a_signature_without_live_entropy_fails_closed() {
     assert_eq!(CALLS.get(), 0);
     assert_eq!(dead.key().map(drop), Err(Error::Entropy));
     // One draw serves the whole signature: more than it holds is refused,
-    // though the port ignored that.
-    for (blinds, signed) in [(1, Ok(good)), (8, Ok(good)), (9, refused)] {
-        BLINDS.set(blinds);
-        let mut live = NetworkEntropy::from_ready_source(Ends(1));
-        assert_eq!(sign::<Scripted>(&one, &digest, &mut live), signed);
+    // whether the port stops there or ignores it.
+    for stops in [true, false] {
+        STOPS.set(stops);
+        for (blinds, signed) in [(1, Ok(good)), (8, Ok(good)), (9, refused)] {
+            BLINDS.set(blinds);
+            let mut live = NetworkEntropy::from_ready_source(Ends(1));
+            assert_eq!(sign::<Scripted>(&one, &digest, &mut live), signed);
+        }
     }
     // A port that did not blind.
     BLINDS.set(0);
     assert_eq!(sign::<Scripted>(&one, &digest, &mut fresh(1)), refused);
+    // One that could not run says so, whether or not it got to its blinding.
+    RETURNS.set(Err(Unavailable));
+    for blinds in [0, 1] {
+        BLINDS.set(blinds);
+        let signed = sign::<Scripted>(&one, &digest, &mut fresh(1));
+        assert_eq!(signed, Err(SignError::Unavailable));
+    }
 }
 
 #[test]

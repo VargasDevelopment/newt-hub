@@ -132,6 +132,10 @@ fn sign_below<P: P256Port>(
     let mut signature = [0; 64];
     let mut nonces = Nonces::new(secret, digest);
     let signed = P::sign(secret, digest, &mut nonces, blinding, &mut signature);
+    // First, as a port that stops when its blinding ends is also unavailable.
+    if blinding.failed() {
+        return Err(SignError::Entropy);
+    }
     signed.map_err(|Unavailable| SignError::Unavailable)?;
     if !blinding.used() {
         return Err(SignError::Entropy);

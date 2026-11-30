@@ -143,9 +143,13 @@ impl Blinding {
         Ok(())
     }
 
-    /// Whether the signature used it, and never asked for more than it held.
+    /// Whether a request ever asked for more than it held.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
     pub(crate) fn used(&self) -> bool {
-        self.used != 0 && !self.failed
+        self.used != 0
     }
 }
 
