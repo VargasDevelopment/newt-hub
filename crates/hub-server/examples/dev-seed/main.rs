@@ -43,6 +43,9 @@ fn print(origin: &str, seeded: &Seeded) {
     println!("head={}", hex(&seeded.head.head));
     println!("version={}", seeded.head.version);
     println!("epoch={}", seeded.head.epoch);
+    println!("genesis={}", hex(&seeded.genesis));
+    // At most one, and none with one reader: the roster is still its genesis.
+    println!("successor={}", hex(&seeded.successors.concat()));
     println!("id_key={}", hex(&ID_KEY));
     println!("content_key={}", hex(&CONTENT_KEY));
     for (reader, suffix) in seeded.readers.iter().zip(["", "2"]) {

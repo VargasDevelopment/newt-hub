@@ -137,6 +137,26 @@ fn two_readers_share_one_roster_and_one_content_key() {
 }
 
 #[test]
+fn the_seed_hands_over_the_chain_the_hub_serves() {
+    for readers in [1, 2] {
+        let (mut net, seeded) = seeded(readers);
+        let reply = read_chain(&mut net, &seeded, 0).unwrap();
+        let chain = client::chain(&reply).unwrap();
+        assert_eq!(chain.genesis, Some(&seeded.genesis[..]));
+        assert_eq!(chain.successors, seeded.successors);
+        assert_eq!(seeded.successors.len(), usize::from(readers) - 1);
+        // Verified from the collection ID alone, without the Hub.
+        let start =
+            VerifiedRoster::genesis(P256::HOST, &seeded.head.collection, &seeded.genesis).unwrap();
+        let head = seeded
+            .successors
+            .iter()
+            .fold(start, |roster, signed| roster.advance(signed).unwrap());
+        assert_eq!(head.checkpoint(), seeded.head);
+    }
+}
+
+#[test]
 fn each_reader_has_its_own_identity_keys_and_grant() {
     let (mut net, seeded) = seeded(2);
     let secrets: BTreeSet<_> = seeded

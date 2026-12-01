@@ -66,6 +66,10 @@ impl Reader {
 
 pub struct Seeded {
     pub head: Checkpoint,
+    /// The chain the Hub serves, so a tool can give a device the roster it
+    /// would have adopted: its genesis, then each signed successor.
+    pub genesis: Vec<u8>,
+    pub successors: Vec<Vec<u8>>,
     pub readers: Vec<Reader>,
 }
 
@@ -94,6 +98,7 @@ pub fn seed<S: Storage, E: Entropy>(
     // Reader numbers are small, so this is apart from every other draw.
     let mut entropy = NetworkEntropy::from_ready_source(wrap_source(u8::MAX));
     let mut all = vec![authority];
+    let mut successors = Vec::new();
     for n in 2..=readers {
         let mut joiner = Reader::new(n);
         let (mut body, mut wrap) = (vec![0; MAX_BODY], vec![0; MAX_WRAP]);
@@ -122,11 +127,14 @@ pub fn seed<S: Storage, E: Entropy>(
         if committed != Outcome::Committed(roster.checkpoint().head) {
             return Err(format!("the roster commit gave {committed:?}"));
         }
+        successors.push(signed.to_vec());
         joiner.grant = hub.issue_grant(collection, joiner.device).map_err(text)?;
         all.push(joiner);
     }
     Ok(Seeded {
         head: roster.checkpoint(),
+        genesis,
+        successors,
         readers: all,
     })
 }
