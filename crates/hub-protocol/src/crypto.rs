@@ -8,7 +8,7 @@ use aes_gcm_siv::{
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use x25519_dalek::{PublicKey, StaticSecret};
+use x25519_dalek::{PublicKey, StaticSecret, X25519_BASEPOINT_BYTES};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::canonical_x25519;
@@ -155,7 +155,15 @@ impl Blinding {
 
 /// The public key for a saved X25519 wrapping secret.
 pub fn wrap_public(secret: &[u8; 32]) -> [u8; 32] {
-    PublicKey::from(&StaticSecret::from(*secret)).to_bytes()
+    x25519_public(&StaticSecret::from(*secret))
+}
+
+// Use the same Montgomery multiplication as key agreement. The firmware
+// can then omit the separate Edwards implementation for base multiplication.
+fn x25519_public(secret: &StaticSecret) -> [u8; 32] {
+    secret
+        .diffie_hellman(&PublicKey::from(X25519_BASEPOINT_BYTES))
+        .to_bytes()
 }
 
 pub struct PairingSecret(StaticSecret);
@@ -166,7 +174,7 @@ impl PairingSecret {
     }
 
     pub fn public_key(&self) -> [u8; 32] {
-        PublicKey::from(&self.0).to_bytes()
+        x25519_public(&self.0)
     }
 
     /// Consume the ephemeral secret so one attempt can derive only one DH value.

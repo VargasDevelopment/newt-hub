@@ -283,6 +283,14 @@ fn fetch(
 }
 
 #[test]
+fn saved_wrapping_secret_has_the_rfc7748_public_key() {
+    assert_eq!(
+        newt_hub_protocol::crypto::wrap_public(&secret(C_WRAP)),
+        secret(C_WRAP_PUBLIC)
+    );
+}
+
+#[test]
 fn digits_match_the_independent_sas_vector() {
     let sas = include_str!("fixtures/derivations.txt")
         .lines()
