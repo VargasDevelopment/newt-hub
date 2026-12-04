@@ -27,7 +27,7 @@ use crate::{
     Decoder,
     crypto::{NetworkEntropy, TryCryptoRng, sha256},
     device::pairing::{
-        self as shared, CommittedShare, Comparison, EnrollmentWrap, Peer, Possession,
+        self as shared, CommittedShare, Comparison, EnrollmentWrap, Evidence, Peer, Possession,
         PossessionKey, Role, ShareSecret,
     },
     roster::{
@@ -111,6 +111,15 @@ impl From<client::Error> for Error {
     fn from(error: client::Error) -> Self {
         match error {
             client::Error::Unavailable => Self::Unavailable,
+            _ => Self::Invalid,
+        }
+    }
+}
+
+impl From<crate::device::Error> for Error {
+    fn from(error: crate::device::Error) -> Self {
+        match error {
+            crate::device::Error::Codec(fault) => fault.into(),
             _ => Self::Invalid,
         }
     }
@@ -356,21 +365,17 @@ impl Attempt {
         let a = Possession::decode(step(9)?).map_err(|_| Error::Invalid)?;
         let b = Possession::decode(step(10)?).map_err(|_| Error::Invalid)?;
         let (confirm_a, confirm_b) = (read_b32(step(7)?)?, read_b32(step(8)?)?);
-        encode_form(
-            Form::EnrollmentAttestation,
-            self.transcript.len() + 512,
-            |out| {
-                out.array(8)?;
-                out.uint(Form::EnrollmentAttestation as u64)?;
-                out.raw(&self.transcript)?;
-                out.bytes(&confirm_a)?;
-                out.bytes(&confirm_b)?;
-                for proof in [a.signing, b.signing, a.service, b.service] {
-                    out.bytes(&proof)?;
-                }
-                Ok(())
-            },
-        )
+        let mut bytes = vec![0; self.transcript.len() + 512];
+        let len = shared::write_attestation(
+            &codec(),
+            &self.transcript,
+            [&confirm_a, &confirm_b],
+            [&a, &b],
+            &mut bytes,
+        )?
+        .len();
+        bytes.truncate(len);
+        Ok(bytes)
     }
 }
 
@@ -488,18 +493,17 @@ fn evidence<S: Signer>(
     let mut core = vec![0; MAX_BODY];
     let joiner = attempt.peer(ROLE_B)?.encoded().to_vec();
     let core = head.add_core(&joiner, &mut core)?;
-    let approval = encode_form(Form::EnrollApproval, attestation.len() + 64, |out| {
-        out.array(3)?;
-        out.uint(Form::EnrollApproval as u64)?;
-        out.raw(&attestation)?;
-        out.bytes(&sha256(core))
-    })?;
-    let signature = identity.signing.sign_prehash(&sha256(&approval));
-    encode(approval.len() + 80, |out| {
-        out.array(2)?;
-        out.raw(&approval)?;
-        out.bytes(&signature)
-    })
+    let mut bytes = vec![0; attestation.len() + 144];
+    let len = Evidence::write(
+        &codec(),
+        &attestation,
+        &sha256(core),
+        |digest| Ok(identity.signing.sign_prehash(digest)),
+        &mut bytes,
+    )?
+    .len();
+    bytes.truncate(len);
+    Ok(bytes)
 }
 
 /// The joiner. It checks that the start array carries its own values, sends
@@ -608,12 +612,15 @@ impl<'a, S: Signer> Joiner<'a, S> {
                     Ok(Some(possession))
                 }
                 11 => {
-                    let (approval, signature) = read_evidence(message)?;
+                    let Evidence {
+                        approval,
+                        signature,
+                    } = Evidence::decode(&codec(), message)?;
                     if approval.field(0)?.encoded() != attempt.attestation()? {
                         return Err(Error::Mismatch);
                     }
                     let signing = fixed(attempt.peer(ROLE_A)?.named(Name::Signing)?)?;
-                    if !p256_prehash(&signing, &sha256(approval.encoded()), &signature) {
+                    if !p256_prehash(&signing, &sha256(approval.encoded()), signature) {
                         return Err(Error::Possession);
                     }
                     PendingEnrollment {
@@ -859,7 +866,10 @@ pub fn approve<S: Signer>(
     content_key: &[u8; 32],
     signing: &S,
 ) -> Result<()> {
-    let (approval, signature) = read_evidence(evidence)?;
+    let Evidence {
+        approval,
+        signature,
+    } = Evidence::decode(&codec(), evidence)?;
     let attestation = approval.field(0)?.view(Form::EnrollmentAttestation);
     let transcript = attestation.field(0)?.view(Form::Transcript);
     let start = transcript.field(0)?.view(Form::PairStart);
@@ -883,7 +893,7 @@ pub fn approve<S: Signer>(
         return Err(Error::Mismatch);
     }
     let signing_a = fixed(peer_a.named(Name::Signing)?)?;
-    if !p256_prehash(&signing_a, &sha256(approval.encoded()), &signature) {
+    if !p256_prehash(&signing_a, &sha256(approval.encoded()), signature) {
         return Err(Error::Possession);
     }
     let proof = |index| fixed::<64>(attestation.field(index)?);
@@ -1030,14 +1040,6 @@ impl PendingEnrollment {
     }
 }
 
-fn encode_form(
-    form: Form,
-    capacity: usize,
-    write: impl FnOnce(&mut crate::Encoder<'_>) -> core::result::Result<(), crate::Error>,
-) -> Result<Vec<u8>> {
-    Ok(super::encode_form(form, capacity, write)?)
-}
-
 fn encode(
     capacity: usize,
     write: impl FnOnce(&mut crate::Encoder<'_>) -> core::result::Result<(), crate::Error>,
@@ -1056,20 +1058,6 @@ fn read_b32(message: &[u8]) -> Result<Hash> {
         return Err(Error::Invalid);
     }
     Ok(value)
-}
-
-/// Step 11 is [enroll approval, enrolled peer's signature].
-fn read_evidence(evidence: &[u8]) -> Result<(View<'_>, [u8; 64])> {
-    let mut input = Decoder::new(evidence);
-    if input.array(2)? != 2 {
-        return Err(Error::Invalid);
-    }
-    let approval = codec().take(Form::EnrollApproval, &mut input)?;
-    let signature = *input.fixed::<64>()?;
-    if !input.remaining().is_empty() {
-        return Err(Error::Invalid);
-    }
-    Ok((approval, signature))
 }
 
 /// Check [signing proof, service proof] against the peer's descriptor keys.

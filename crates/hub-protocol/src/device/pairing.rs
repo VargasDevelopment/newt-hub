@@ -481,3 +481,83 @@ impl Possession {
         Ok(true)
     }
 }
+
+/// The two confirmations and both possession proofs over the frozen comparison.
+pub fn write_attestation<'a>(
+    codec: &crate::wire::Codec<'_>,
+    transcript: &[u8],
+    confirmations: [&Hash; 2],
+    [inviter, joiner]: [&Possession; 2],
+    output: &'a mut [u8],
+) -> Result<&'a [u8], Error> {
+    Ok(crate::wire::encode(
+        codec,
+        Form::EnrollmentAttestation,
+        output,
+        |out| {
+            out.array(8)?;
+            out.uint(Form::EnrollmentAttestation as u64)?;
+            out.raw(transcript)?;
+            for mac in confirmations {
+                out.bytes(mac)?;
+            }
+            for proof in [
+                &inviter.signing,
+                &joiner.signing,
+                &inviter.service,
+                &joiner.service,
+            ] {
+                out.bytes(proof)?;
+            }
+            Ok(())
+        },
+    )?)
+}
+
+/// Step 11 binds the comparison and the exact proposed core to the inviter's
+/// signing key. The recipient still checks the attestation and that signature.
+pub struct Evidence<'a> {
+    pub approval: crate::wire::View<'a>,
+    pub signature: &'a [u8; 64],
+}
+
+impl<'a> Evidence<'a> {
+    pub fn decode(codec: &crate::wire::Codec<'_>, bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut input = crate::Decoder::new(bytes);
+        if input.array(2)? != 2 {
+            return Err(crate::Error::Schema.into());
+        }
+        let approval = codec.take(Form::EnrollApproval, &mut input)?;
+        let signature = input.fixed()?;
+        if !input.remaining().is_empty() {
+            return Err(crate::Error::Schema.into());
+        }
+        Ok(Self {
+            approval,
+            signature,
+        })
+    }
+
+    pub fn write(
+        codec: &crate::wire::Codec<'_>,
+        attestation: &[u8],
+        core: &Hash,
+        sign: impl FnOnce(&Hash) -> Result<[u8; 64], Error>,
+        output: &'a mut [u8],
+    ) -> Result<&'a [u8], Error> {
+        let (prefix, payload) = output.split_first_chunk_mut::<1>().ok_or(Error::Bounds)?;
+        Encoder::new(prefix).array(2)?;
+        let approval = crate::wire::encode(codec, Form::EnrollApproval, payload, |out| {
+            out.array(3)?;
+            out.uint(Form::EnrollApproval as u64)?;
+            out.raw(attestation)?;
+            out.bytes(core)
+        })?;
+        let len = approval.len();
+        let signature = sign(&sha256(approval))?;
+        let mut out = Encoder::new(&mut payload[len..]);
+        out.bytes(&signature)?;
+        let total = 1 + len + out.finish().len();
+        Ok(&output[..total])
+    }
+}

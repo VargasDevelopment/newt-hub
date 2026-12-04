@@ -3,6 +3,8 @@
 
 use std::{vec, vec::Vec};
 
+use crate::device::pairing::Evidence;
+
 use super::{
     Decoder, Entropy, Error, Form, Grant, Hash, Hub, Id, MAX_RELAY_MESSAGE, Name, P256, RELAY_TTL,
     Relay, Result, Scope, Storage, Transaction, VerifiedRoster, codec, encode, fixed, sha256,
@@ -215,12 +217,16 @@ pub(super) fn promotion(
     }
     let relay = super::live_relay(tx, &at.collection, &join.grant, now)?;
     let evidence = relay.messages.get(10).ok_or(Error::Refused)?;
-    let mut input = Decoder::new(evidence);
-    if evidence.len() > MAX_RELAY_MESSAGE || input.array(2)? != 2 {
+    if evidence.len() > MAX_RELAY_MESSAGE {
         return Err(Error::Refused);
     }
-    let approval = codec().take(Form::EnrollApproval, &mut input)?;
-    let signature = input.fixed::<64>()?;
+    let Evidence {
+        approval,
+        signature,
+    } = Evidence::decode(&codec(), evidence).map_err(|error| match error {
+        crate::device::Error::Codec(fault) => fault.into(),
+        _ => Error::Refused,
+    })?;
     let transcript = approval
         .field(0)?
         .view(Form::EnrollmentAttestation)
@@ -231,8 +237,7 @@ pub(super) fn promotion(
     let main_id = fixed(main.named(Name::Id)?)?;
     let before = previous.checkpoint();
     let core: Hash = fixed(approval.field(1)?)?;
-    if !input.remaining().is_empty()
-        || transcript.field(0)?.encoded() != relay.messages[2]
+    if transcript.field(0)?.encoded() != relay.messages[2]
         || transcript.field(1)?.encoded() != relay.messages[3]
         || transcript.field(2)?.encoded() != relay.messages[4]
         || transcript.field(3)?.encoded() != relay.messages[5]
