@@ -52,6 +52,8 @@ CONTROLS = (
      "credentials.checkpoint != BEFORE_JOIN", JOINING),
     (ACTIVATION, "if credentials.grant != *previous {", "if false {",
      "a_join_replacement_changes_only_the_grant_in_the_joining_domain"),
+    (ACTIVATION, "if &saved == attempt =>", "if &saved == attempt || true =>",
+     "an_expired_pending_enrollment_can_be_restarted_with_a_new_grant"),
 )
 
 

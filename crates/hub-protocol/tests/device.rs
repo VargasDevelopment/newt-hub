@@ -1984,3 +1984,28 @@ fn a_join_replacement_changes_only_the_grant_in_the_joining_domain() {
     assert!(current.keys.is_none());
     assert_eq!(device.open().err(), Some(Refusal::Status));
 }
+
+#[test]
+fn an_expired_pending_enrollment_can_be_restarted_with_a_new_grant() {
+    let disk = Shared::default();
+    let mut joiner = credentials(Trust::Pin([0x62; 32]));
+    joiner.checkpoint = BEFORE_JOIN;
+    let mut random = entropy();
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.begin_joining(&mut radio_off(), &mut random, &joiner), Outcome::Saved);
+    assert_eq!(device.pin_joining(&mut radio_off(), &mut random, &joiner.grant, checkpoint(1), ATTEMPT),
+        Outcome::Saved);
+    assert_eq!(device.restart_pending(&mut radio_off(), &mut random, &[7; 32], &joiner.grant, [8; 16]),
+        Outcome::Refused(Refusal::Attempt));
+    assert_eq!(device.restart_pending(&mut radio_off(), &mut random, &ATTEMPT, &joiner.grant, [8; 16]),
+        Outcome::Saved);
+    drop(device);
+    let mut device = armed(&disk, Fault::None);
+    let resumed = device.open_joining().unwrap();
+    assert_eq!(resumed.checkpoint, BEFORE_JOIN);
+    assert_eq!(resumed.grant, [8; 16]);
+    assert_eq!(resumed.device, joiner.device);
+    assert!(resumed.keys.is_none());
+    assert_eq!(device.pin_joining(&mut radio_off(), &mut random, &joiner.grant, checkpoint(1), ATTEMPT),
+        Outcome::Refused(Refusal::Attempt));
+}

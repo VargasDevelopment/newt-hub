@@ -650,18 +650,50 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
             Ok(_) => return Refusal::Status.into(),
             Err(refusal) => return refusal.into(),
         }
+        self.replace_join_grant(radio, entropy, Status::Joining, previous, replacement)
+    }
+
+    /// Restart a compared enrollment with a new file after signed
+    /// reconciliation refused the old grant. The caller must first rule out
+    /// a committed enrollment and check the new file's exact endpoint.
+    pub fn restart_pending(
+        &mut self,
+        radio: &mut impl Radio,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        attempt: &Hash,
+        previous: &Id,
+        replacement: Id,
+    ) -> Outcome {
+        match self.known() {
+            Ok(status @ Status::Pending { attempt: saved, .. }) if &saved == attempt =>
+                self.replace_join_grant(radio, entropy, status, previous, replacement),
+            Ok(Status::Pending { .. }) => Refusal::Attempt.into(),
+            Ok(_) => Refusal::Status.into(),
+            Err(refusal) => refusal.into(),
+        }
+    }
+
+    fn replace_join_grant(
+        &mut self,
+        radio: &mut impl Radio,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        old: Status,
+        previous: &Id,
+        replacement: Id,
+    ) -> Outcome {
         if let Some(refusal) = self.gate(radio) {
             return refusal.into();
         }
-        if replacement == [0; 16] {
+        if replacement == [0; 16] || &replacement == previous {
             return Refusal::Attempt.into();
         }
         self.seal_and_commit(Status::Joining, |key, sealed, output, plain| {
-            reseal((Status::Joining, Purpose::Joining), key, sealed, entropy, output, plain, |credentials| {
+            reseal((old, Purpose::Joining), key, sealed, entropy, output, plain, |credentials| {
                 if credentials.grant != *previous {
                     return Err(Refusal::Attempt);
                 }
                 credentials.grant = replacement;
+                credentials.checkpoint = BEFORE_JOIN;
                 Ok(())
             })
         })
