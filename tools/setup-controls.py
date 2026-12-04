@@ -10,12 +10,15 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SETUP = "crates/hub-protocol/src/hub/setup.rs"
 SERVICE = "crates/hub-protocol/src/hub.rs"
+PAIRING = "crates/hub-protocol/src/hub/pairing.rs"
 COMPARISON = "crates/hub-protocol/src/device/pairing.rs"
 ACTIVATION = "crates/hub-protocol/src/device/activation.rs"
 BOOTSTRAP = "a_bootstrap_stays_pending_across_cuts_and_cannot_be_enabled_by_a_flag"
 UNCERTAIN = "unconfirmed_bootstrap_writes_require_a_fresh_restore"
+JOINING = "joining_keeps_the_grant_across_cuts_and_cannot_become_pending_without_resealing"
 ENROLLS = "readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpoint"
 NO_ENROLLMENT = "expired_files_and_cancelled_attempts_leave_no_enrollment"
+ONE_CONFIRMATION = "one_newt_choosing_same_does_not_release_the_other_confirmation"
 
 CONTROLS = (
     (SETUP, "|| invite.collection != tx.setup_collection()?", "",
@@ -31,11 +34,22 @@ CONTROLS = (
     (COMPARISON, "if sha256(transcript) != self.transcript {",
      "if false && sha256(transcript) != self.transcript {",
      "a_comparison_cannot_confirm_a_changed_transcript_or_the_opposite_role"),
+    (PAIRING, "if !attempt.confirmed {", "if false && !attempt.confirmed {", ONE_CONFIRMATION),
+    (PAIRING, "if attempt.steps[6].is_none() {",
+     "if false && attempt.steps[6].is_none() {", ONE_CONFIRMATION),
     (ACTIVATION, " && purpose == status.purpose()", "", BOOTSTRAP),
-    (ACTIVATION, "credentials.grant != *grant || ", "", BOOTSTRAP),
+    (ACTIVATION, "credentials.grant != *grant || credentials.checkpoint.collection != *confirmed",
+     "credentials.checkpoint.collection != *confirmed", BOOTSTRAP),
     (ACTIVATION, " || credentials.checkpoint.collection != *confirmed", "", BOOTSTRAP),
-    (ACTIVATION, "Status::Pending { .. } | Status::Bootstrap) && outcome == Outcome::NotSaved",
-     "Status::Pending { .. }) && outcome == Outcome::NotSaved", UNCERTAIN),
+    (ACTIVATION, "Status::Pending { .. } | Status::Bootstrap | Status::Joining) && outcome == Outcome::NotSaved",
+     "Status::Pending { .. } | Status::Joining) && outcome == Outcome::NotSaved", UNCERTAIN),
+    (ACTIVATION, "Status::Pending { .. } | Status::Bootstrap | Status::Joining) && outcome == Outcome::NotSaved",
+     "Status::Pending { .. } | Status::Bootstrap) && outcome == Outcome::NotSaved",
+     "joining_must_confirm_its_local_write_before_redeeming"),
+    (ACTIVATION, "Status::Joining => credentials.keys.is_none() && at == BEFORE_JOIN,",
+     "Status::Joining => credentials.keys.is_none(),", JOINING),
+    (ACTIVATION, "credentials.grant != *grant || credentials.checkpoint != BEFORE_JOIN",
+     "credentials.checkpoint != BEFORE_JOIN", JOINING),
 )
 
 

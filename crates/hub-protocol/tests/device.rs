@@ -9,7 +9,7 @@ use newt_hub_protocol::{
     crypto::{NetworkEntropy, TryCryptoRng, TryRng},
     device::{
         activation::{
-            ACTIVATION_BYTES, Activation, ApprovedTrust, ForgetRole, Journal, JournalLoad, KeyChange, KeyRead, Outcome,
+            ACTIVATION_BYTES, BEFORE_JOIN, Activation, ApprovedTrust, ForgetRole, Journal, JournalLoad, KeyChange, KeyRead, Outcome,
             Radio, Refusal, Restored, Saved, SealingKey, Status, Unopened, boot_status,
             open_journal,
         },
@@ -1845,4 +1845,95 @@ fn unconfirmed_bootstrap_writes_require_a_fresh_restore() {
     assert_eq!(device.open().err(), Some(Refusal::Uncertain));
     drop(device);
     assert_eq!(armed(&disk, Fault::None).status(), Status::Active { enabled: true });
+}
+
+#[test]
+fn joining_keeps_the_grant_across_cuts_and_cannot_become_pending_without_resealing() {
+    let disk = Shared::default();
+    let mut joiner = credentials(Trust::Pin([0x62; 32]));
+    let mut random = entropy();
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(
+        device.begin_joining(&mut radio_off(), &mut random, &joiner),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    joiner.checkpoint = BEFORE_JOIN;
+    assert_eq!(
+        device.begin_joining(&mut Wifi { on: true }, &mut random, &joiner),
+        Outcome::Refused(Refusal::RadioOn),
+    );
+    assert_eq!(device.begin_joining(&mut radio_off(), &mut random, &joiner), Outcome::Saved);
+    drop(device);
+    assert_eq!(boot_status(&mut Card(disk.clone(), Fault::None)), Status::Joining);
+    assert!(!Status::Joining.may_connect());
+    assert_eq!(
+        open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone())).err(),
+        Some(Unopened::Refused(Refusal::Status)),
+    );
+    let sealed = disk.borrow().journal.clone().unwrap();
+    let mut relabelled = vec![1, 1];
+    relabelled.extend_from_slice(&ATTEMPT);
+    relabelled.extend_from_slice(&[0; 33]);
+    relabelled.extend_from_slice(&sealed[2..]);
+    disk.borrow_mut().journal = Some(relabelled);
+    assert_eq!(boot_status(&mut Card(disk.clone(), Fault::None)), Status::Off);
+    disk.borrow_mut().journal = Some(sealed);
+
+    let pinned = checkpoint(1);
+    let mut device = armed(&disk, Fault::CutLost);
+    let restored = device.open_joining().unwrap();
+    assert_eq!(restored.grant, joiner.grant);
+    assert_eq!(*restored.secrets.service, *joiner.secrets.service);
+    assert_eq!(restored.checkpoint, BEFORE_JOIN);
+    assert!(restored.keys.is_none());
+    assert_eq!(
+        device.pin_joining(&mut radio_off(), &mut random, &[7; 16], pinned, ATTEMPT),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    assert_eq!(
+        device.pin_joining(&mut Wifi { on: true }, &mut random, &joiner.grant, pinned, ATTEMPT),
+        Outcome::Refused(Refusal::RadioOn),
+    );
+    assert_eq!(
+        device.pin_joining(&mut radio_off(), &mut random, &joiner.grant, pinned, ATTEMPT),
+        Outcome::Unconfirmed,
+    );
+    assert_eq!(device.open_joining().err(), Some(Refusal::Uncertain));
+    drop(device);
+
+    let mut device = armed(&disk, Fault::CutLanded);
+    assert_eq!(device.status(), Status::Joining);
+    assert_eq!(
+        device.pin_joining(&mut radio_off(), &mut random, &joiner.grant, pinned, ATTEMPT),
+        Outcome::Unconfirmed,
+    );
+    drop(device);
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.status(), Status::Pending { attempt: ATTEMPT, candidate: None });
+    assert_eq!(device.open_joining().err(), Some(Refusal::Status));
+    let restored = device.open().unwrap();
+    assert_eq!(restored.checkpoint, pinned);
+    assert_eq!(restored.grant, joiner.grant);
+    assert!(restored.keys.is_none());
+}
+
+#[test]
+fn joining_must_confirm_its_local_write_before_redeeming() {
+    let mut joiner = credentials(Trust::Pin([0x62; 32]));
+    joiner.checkpoint = BEFORE_JOIN;
+    let mut random = entropy();
+    for (fault, key_unconfirmed) in [(Fault::Refuse, None), (Fault::None, Some(true))] {
+        let disk = Shared::default();
+        disk.borrow_mut().key_unconfirmed = key_unconfirmed;
+        let mut device = armed(&disk, fault);
+        assert_eq!(device.begin_joining(&mut radio_off(), &mut random, &joiner), Outcome::Unconfirmed);
+        assert_eq!(device.open_joining().err(), Some(Refusal::Uncertain));
+        drop(device);
+        let mut device = armed(&disk, Fault::None);
+        assert_eq!(device.status(), Status::Off);
+        assert_eq!(
+            device.begin_joining(&mut radio_off(), &mut random, &joiner),
+            Outcome::Refused(Refusal::WarnSoleAuthority),
+        );
+    }
 }

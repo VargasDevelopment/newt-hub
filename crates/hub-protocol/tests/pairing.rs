@@ -1335,6 +1335,23 @@ fn reordered_premature_reflected_or_changed_steps_close_the_attempt() {
     assert_eq!(a.receive(4, &run.sent[3], START), Err(Error::Closed));
 }
 
+#[test]
+fn one_newt_choosing_same_does_not_release_the_other_confirmation() {
+    let (cast, roster) = Cast::new();
+    let unchanged = |_: usize, message: Vec<u8>| message;
+
+    let (mut a, hello, mut b) = cast.readers(&roster, 1);
+    exchange(&mut a, &mut b, hello, 6, false, unchanged).unwrap();
+    let inviter = a.confirm(START).unwrap();
+    assert_eq!(b.receive(7, &inviter, START), Ok(None));
+    assert_eq!(b.receive(7, &inviter, START), Ok(None));
+
+    let (mut a, hello, mut b) = cast.readers(&roster, 2);
+    exchange(&mut a, &mut b, hello, 6, false, unchanged).unwrap();
+    assert_eq!(b.confirm(START), Ok(None));
+    assert!(!persisted(&cast.b_dir()));
+}
+
 // TEST-S5-01. A reconnect may deliver any step again and gets the saved
 // response. A step after the ten-minute deadline, or a restart with fresh
 // values before confirmation, closes the attempt.

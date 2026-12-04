@@ -18,6 +18,7 @@ pub enum Purpose {
     Credentials = 1,
     CutoverKey = 2,
     Bootstrap = 3,
+    Joining = 4,
 }
 
 /// The v1 bound on local ciphertext, excluding the tag.
@@ -107,6 +108,7 @@ pub(crate) fn describe(record: &[u8]) -> Result<(Hash, Purpose), Error> {
         1 => Purpose::Credentials,
         2 => Purpose::CutoverKey,
         3 => Purpose::Bootstrap,
+        4 => Purpose::Joining,
         _ => return Err(Error::Mismatch),
     };
     Ok((collection, purpose))

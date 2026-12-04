@@ -101,6 +101,9 @@ pub enum Status {
     /// The first Newt saved its identity and initial keys. Only Set up can
     /// resume it, and Sync cannot use these credentials before activation.
     Bootstrap,
+    /// A joiner saved its own identity before redeeming the file. It has
+    /// neither accepted a checkpoint nor obtained any collection keys.
+    Joining,
     Active { enabled: bool },
     /// Known record format with a version or suite this image does not know.
     Newer,
@@ -113,7 +116,11 @@ impl Status {
     }
 
     fn purpose(self) -> Purpose {
-        if self == Self::Bootstrap { Purpose::Bootstrap } else { Purpose::Credentials }
+        match self {
+            Self::Bootstrap => Purpose::Bootstrap,
+            Self::Joining => Purpose::Joining,
+            _ => Purpose::Credentials,
+        }
     }
 
     fn holds_collection_keys(self) -> bool {
@@ -194,6 +201,10 @@ const PENDING: u8 = 1;
 const ACTIVE: u8 = 2;
 const BOOTSTRAP_VERSION: u8 = 2;
 const BOOTSTRAP: u8 = 3;
+const JOINING: u8 = 4;
+pub const BEFORE_JOIN: Checkpoint = Checkpoint {
+    collection: [0; 32], head: [0; 32], version: 0, epoch: 0,
+};
 /// Version, kind, pending fields (65), sealed length (2) and record.
 pub const MAX_JOURNAL: usize = 2 + 65 + 2 + MAX_RECORD;
 
@@ -205,6 +216,7 @@ pub fn decode_status(bytes: &[u8]) -> Option<(Status, &[u8])> {
     };
     let (status, rest) = match (*version, rest) {
         (BOOTSTRAP_VERSION, [BOOTSTRAP, rest @ ..]) => (Status::Bootstrap, rest),
+        (BOOTSTRAP_VERSION, [JOINING, rest @ ..]) => (Status::Joining, rest),
         (VERSION, [OFF]) => return Some((Status::Off, &[])),
         (VERSION, [PENDING, rest @ ..]) if rest.len() >= 65 => {
             let (fixed, rest) = rest.split_at(65);
@@ -250,6 +262,10 @@ fn sealed_offset(status: Status, out: &mut [u8; MAX_JOURNAL]) -> usize {
         }
         Status::Bootstrap => {
             out[..2].copy_from_slice(&[BOOTSTRAP_VERSION, BOOTSTRAP]);
+            4
+        }
+        Status::Joining => {
+            out[..2].copy_from_slice(&[BOOTSTRAP_VERSION, JOINING]);
             4
         }
         Status::Active { enabled } => {
@@ -309,7 +325,7 @@ pub fn open_journal(
     if status == Status::Newer {
         return Err(Unopened::Restored(Restored::Newer));
     }
-    if status == Status::Bootstrap {
+    if matches!(status, Status::Bootstrap | Status::Joining) {
         return Err(Unopened::Refused(Refusal::Status));
     }
     // The sealed record is the journal's tail.
@@ -477,7 +493,7 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
     #[inline(never)]
     pub fn open(&mut self) -> Result<DeviceCredentials, Refusal> {
         let status = self.known()?;
-        if status == Status::Bootstrap {
+        if matches!(status, Status::Bootstrap | Status::Joining) {
             return Err(Refusal::Status);
         }
         self.open_status(status)
@@ -486,6 +502,14 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
     pub fn open_bootstrap(&mut self) -> Result<DeviceCredentials, Refusal> {
         let status = self.known()?;
         if status != Status::Bootstrap {
+            return Err(Refusal::Status);
+        }
+        self.open_status(status)
+    }
+
+    pub fn open_joining(&mut self) -> Result<DeviceCredentials, Refusal> {
+        let status = self.known()?;
+        if status != Status::Joining {
             return Err(Refusal::Status);
         }
         self.open_status(status)
@@ -536,7 +560,8 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
                 };
             }
             Status::Pending { .. } => return Outcome::Refused(Refusal::Attempt),
-            Status::Bootstrap | Status::Active { .. } => return Outcome::Refused(Refusal::Status),
+            Status::Bootstrap | Status::Joining | Status::Active { .. } =>
+                return Outcome::Refused(Refusal::Status),
             Status::Newer => return Outcome::Refused(Refusal::Newer),
         }
         if credentials.keys.is_some() {
@@ -563,13 +588,40 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
         credentials: &DeviceCredentials,
     ) -> Outcome {
+        self.stage_setup(radio, entropy, credentials, Status::Bootstrap)
+    }
+
+    /// Preserve the candidate's service key and grant before using a join
+    /// file. A lost join-redemption reply can then be reconciled.
+    pub fn begin_joining(
+        &mut self,
+        radio: &mut impl Radio,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        credentials: &DeviceCredentials,
+    ) -> Outcome {
+        self.stage_setup(radio, entropy, credentials, Status::Joining)
+    }
+
+    fn stage_setup(
+        &mut self,
+        radio: &mut impl Radio,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        credentials: &DeviceCredentials,
+        status: Status,
+    ) -> Outcome {
         match self.known() {
             Ok(Status::Off) => {}
             Ok(_) => return Refusal::Status.into(),
             Err(refusal) => return refusal.into(),
         }
         let at = credentials.checkpoint;
-        if credentials.keys.is_none() || at.version != 0 || at.epoch != 0 || at.collection != at.head {
+        let valid = match status {
+            Status::Bootstrap =>
+                credentials.keys.is_some() && at.version == 0 && at.epoch == 0 && at.collection == at.head,
+            Status::Joining => credentials.keys.is_none() && at == BEFORE_JOIN,
+            _ => false,
+        };
+        if !valid {
             return Refusal::Attempt.into();
         }
         if let Some(refusal) = self.gate(radio) {
@@ -579,8 +631,41 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
             Ok(permit) => permit,
             Err(refusal) => return refusal.into(),
         };
-        self.seal_and_commit(Status::Bootstrap, |key, _, output, plain| {
-            seal_pending(key, permit, entropy, credentials, Purpose::Bootstrap, output, plain)
+        self.seal_and_commit(status, |key, _, output, plain| {
+            seal_pending(key, permit, entropy, credentials, status.purpose(), output, plain)
+        })
+    }
+
+    /// Called after local Same and the peer's confirmation, before sending
+    /// the proof that permits membership. The caller saves the transcript
+    /// whose hash this records and verifies it against the pinned Hub reply.
+    pub fn pin_joining(
+        &mut self,
+        radio: &mut impl Radio,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        grant: &Id,
+        checkpoint: Checkpoint,
+        attempt: Hash,
+    ) -> Outcome {
+        match self.known() {
+            Ok(Status::Joining) => {}
+            Ok(_) => return Refusal::Status.into(),
+            Err(refusal) => return refusal.into(),
+        }
+        if let Some(refusal) = self.gate(radio) {
+            return refusal.into();
+        }
+        if checkpoint.collection == [0; 32] || checkpoint.head == [0; 32] || attempt == [0; 32] {
+            return Refusal::Attempt.into();
+        }
+        self.seal_and_commit(Status::Pending { attempt, candidate: None }, |key, sealed, output, plain| {
+            reseal(Status::Joining, key, sealed, entropy, output, plain, |credentials| {
+                if credentials.grant != *grant || credentials.checkpoint != BEFORE_JOIN {
+                    return Err(Refusal::Attempt);
+                }
+                credentials.checkpoint = checkpoint;
+                Ok(())
+            })
         })
     }
 
@@ -756,7 +841,7 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
     fn key_change(&mut self, role: ForgetRole) -> Result<KeyChange, Refusal> {
         match (role, self.evidence) {
             (ForgetRole::SoleAuthority { warned_and_offered_transfer: true }, _) => return Ok(KeyChange(())),
-            (ForgetRole::Member, Evidence::Known(Status::Pending { .. } | Status::Active { .. }))
+            (ForgetRole::Member, Evidence::Known(Status::Joining | Status::Pending { .. } | Status::Active { .. }))
                 if self.record_opens() => return Ok(KeyChange(())),
             _ if matches!(self.evidence, Evidence::Known(Status::Newer)) => {}
             (ForgetRole::Member, Evidence::Known(_)) => return KeyChange::for_empty_key(&mut self.key),
@@ -806,9 +891,9 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         };
         let mut outcome = write_status(&mut self.journal, work.journal, at, len,
             status == (Status::Active { enabled: false }));
-        // Sealing a new Pending record already changed the key. A card
-        // refusal after that point cannot mean the whole Setup left no change.
-        if matches!(status, Status::Pending { .. } | Status::Bootstrap) && outcome == Outcome::NotSaved {
+        // Starting setup or enrollment can change the key before the card
+        // write. A card refusal cannot confirm the whole attempt left no change.
+        if matches!(status, Status::Pending { .. } | Status::Bootstrap | Status::Joining) && outcome == Outcome::NotSaved {
             outcome = Outcome::Unconfirmed;
         }
         if outcome == Outcome::Saved {

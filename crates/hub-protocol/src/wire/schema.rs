@@ -130,6 +130,7 @@ const ONE: Field = Uint(1, 1);
 const TWO: Field = Uint(2, 2);
 const COUNT: Field = Uint(0, u64::MAX);
 const ROLE: Field = Uint(1, 2);
+const SEALING_PURPOSE: Field = Uint(1, 4);
 const REVISION: Field = Uint(1, u32::MAX as u64);
 const BEFORE_OVERFLOW: Field = Uint(1, (u32::MAX - 1) as u64);
 const ID: Field = Fixed(16);
@@ -262,8 +263,8 @@ impl Form {
                 Uint(1, 4),
                 MAYBE_HASH,
             ],
-            LocalSealingInfo => &[ONE, ONE, Uint(1, 3)],
-            LocalSealingHeader => &[ONE, ONE, HASH, Uint(1, 3)],
+            LocalSealingInfo => &[ONE, ONE, SEALING_PURPOSE],
+            LocalSealingHeader => &[ONE, ONE, HASH, SEALING_PURPOSE],
             LocalSealedRecord => &[
                 Nested(LocalSealingHeader),
                 NONCE,

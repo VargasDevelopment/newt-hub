@@ -345,6 +345,21 @@ fn independent_record_and_local_sealing_vectors() {
     }
 }
 
+#[test]
+fn joining_is_a_valid_purpose_in_both_sealing_forms() {
+    use newt_hub_protocol::device::seal::Purpose;
+
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let mut info = vector("LocalSealingInfo", 0);
+    let mut header = vector("LocalSealingHeader", 0);
+    for (purpose, accepted) in [(Purpose::Joining as u8, true), (5, false)] {
+        *info.last_mut().unwrap() = purpose;
+        *header.last_mut().unwrap() = purpose;
+        assert_eq!(codec.validate(LocalSealingInfo, &info).is_ok(), accepted);
+        assert_eq!(codec.validate(LocalSealingHeader, &header).is_ok(), accepted);
+    }
+}
+
 fn check_seal(form: Form, index: usize, key: &[u8; 32], plain: &[u8]) {
     let codec = Codec::new(&V1Bounds, p256_point);
     let bytes = vector(&format!("{form:?}"), index);
