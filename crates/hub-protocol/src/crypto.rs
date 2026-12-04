@@ -153,6 +153,11 @@ impl Blinding {
     }
 }
 
+/// The public key for a saved X25519 wrapping secret.
+pub fn wrap_public(secret: &[u8; 32]) -> [u8; 32] {
+    PublicKey::from(&StaticSecret::from(*secret)).to_bytes()
+}
+
 pub struct PairingSecret(StaticSecret);
 
 impl PairingSecret {

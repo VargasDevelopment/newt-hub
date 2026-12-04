@@ -17,6 +17,7 @@ use crate::{
 pub enum Purpose {
     Credentials = 1,
     CutoverKey = 2,
+    Bootstrap = 3,
 }
 
 /// The v1 bound on local ciphertext, excluding the tag.
@@ -90,6 +91,10 @@ fn is_newer_sealed(record: &[u8]) -> bool {
 
 /// The collection a sealed record names, read before any key is loaded.
 pub fn collection(record: &[u8]) -> Result<Hash, Error> {
+    Ok(describe(record)?.0)
+}
+
+pub(crate) fn describe(record: &[u8]) -> Result<(Hash, Purpose), Error> {
     let view = match codec().decode(Form::LocalSealedRecord, record) {
         Ok(view) => view,
         Err(error) => {
@@ -97,7 +102,14 @@ pub fn collection(record: &[u8]) -> Result<Hash, Error> {
         }
     };
     let header = view.field(0)?.view(Form::LocalSealingHeader);
-    Ok(*Decoder::new(header.field(2)?.encoded()).fixed::<32>()?)
+    let collection = *Decoder::new(header.field(2)?.encoded()).fixed::<32>()?;
+    let purpose = match header.field(3)?.uint()? {
+        1 => Purpose::Credentials,
+        2 => Purpose::CutoverKey,
+        3 => Purpose::Bootstrap,
+        _ => return Err(Error::Mismatch),
+    };
+    Ok((collection, purpose))
 }
 
 /// Open a record for `purpose` in place, returning the plaintext within

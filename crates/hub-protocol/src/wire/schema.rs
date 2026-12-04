@@ -262,8 +262,8 @@ impl Form {
                 Uint(1, 4),
                 MAYBE_HASH,
             ],
-            LocalSealingInfo => &[ONE, ONE, ROLE],
-            LocalSealingHeader => &[ONE, ONE, HASH, ROLE],
+            LocalSealingInfo => &[ONE, ONE, Uint(1, 3)],
+            LocalSealingHeader => &[ONE, ONE, HASH, Uint(1, 3)],
             LocalSealedRecord => &[
                 Nested(LocalSealingHeader),
                 NONCE,

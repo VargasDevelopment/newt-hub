@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     crypto::{NetworkEntropy, TryCryptoRng},
-    record::Hash,
+    record::{Hash, Id},
     roster::Checkpoint,
 };
 
@@ -98,6 +98,9 @@ pub enum Status {
     /// `attempt` is SHA-256 of the pairing transcript; `candidate` is the
     /// approved core hash once the authority's approval arrives.
     Pending { attempt: Hash, candidate: Option<Hash> },
+    /// The first Newt saved its identity and initial keys. Only Set up can
+    /// resume it, and Sync cannot use these credentials before activation.
+    Bootstrap,
     Active { enabled: bool },
     /// Known record format with a version or suite this image does not know.
     Newer,
@@ -107,6 +110,14 @@ impl Status {
     /// Whether an explicit Sync or setup may enter network work at all.
     pub fn may_connect(self) -> bool {
         matches!(self, Self::Pending { .. } | Self::Active { enabled: true })
+    }
+
+    fn purpose(self) -> Purpose {
+        if self == Self::Bootstrap { Purpose::Bootstrap } else { Purpose::Credentials }
+    }
+
+    fn holds_collection_keys(self) -> bool {
+        matches!(self, Self::Bootstrap | Self::Active { .. })
     }
 }
 
@@ -181,6 +192,8 @@ const VERSION: u8 = 1;
 const OFF: u8 = 0;
 const PENDING: u8 = 1;
 const ACTIVE: u8 = 2;
+const BOOTSTRAP_VERSION: u8 = 2;
+const BOOTSTRAP: u8 = 3;
 /// Version, kind, pending fields (65), sealed length (2) and record.
 pub const MAX_JOURNAL: usize = 2 + 65 + 2 + MAX_RECORD;
 
@@ -190,15 +203,10 @@ pub fn decode_status(bytes: &[u8]) -> Option<(Status, &[u8])> {
     let [version, rest @ ..] = bytes else {
         return None;
     };
-    if *version != VERSION {
-        return Some((Status::Newer, &[]));
-    }
-    let [kind, rest @ ..] = rest else {
-        return None;
-    };
-    let (status, rest) = match (*kind, rest) {
-        (OFF, []) => return Some((Status::Off, &[])),
-        (PENDING, rest) if rest.len() >= 65 => {
+    let (status, rest) = match (*version, rest) {
+        (BOOTSTRAP_VERSION, [BOOTSTRAP, rest @ ..]) => (Status::Bootstrap, rest),
+        (VERSION, [OFF]) => return Some((Status::Off, &[])),
+        (VERSION, [PENDING, rest @ ..]) if rest.len() >= 65 => {
             let (fixed, rest) = rest.split_at(65);
             let attempt = fixed[..32].try_into().ok()?;
             let candidate: Hash = fixed[33..].try_into().ok()?;
@@ -209,18 +217,19 @@ pub fn decode_status(bytes: &[u8]) -> Option<(Status, &[u8])> {
             };
             (Status::Pending { attempt, candidate }, rest)
         }
-        (ACTIVE, [enabled @ (0 | 1), rest @ ..]) => {
+        (VERSION, [ACTIVE, enabled @ (0 | 1), rest @ ..]) => {
             (Status::Active { enabled: *enabled == 1 }, rest)
         }
-        _ => return None,
+        (VERSION, _) => return None,
+        _ => return Some((Status::Newer, &[])),
     };
     let (length, sealed) = rest.split_first_chunk::<2>()?;
     let length = usize::from(u16::from_be_bytes(*length));
     if length != sealed.len() {
         return None;
     }
-    match seal::collection(sealed) {
-        Ok(_) if length <= MAX_RECORD => Some((status, sealed)),
+    match seal::describe(sealed) {
+        Ok((_, purpose)) if length <= MAX_RECORD && purpose == status.purpose() => Some((status, sealed)),
         Err(super::Error::Newer) => Some((Status::Newer, &[])),
         _ => None,
     }
@@ -238,6 +247,10 @@ fn sealed_offset(status: Status, out: &mut [u8; MAX_JOURNAL]) -> usize {
             out[34] = u8::from(candidate.is_some());
             out[35..67].copy_from_slice(&candidate.unwrap_or_default());
             69
+        }
+        Status::Bootstrap => {
+            out[..2].copy_from_slice(&[BOOTSTRAP_VERSION, BOOTSTRAP]);
+            4
         }
         Status::Active { enabled } => {
             out[1] = ACTIVE;
@@ -296,6 +309,9 @@ pub fn open_journal(
     if status == Status::Newer {
         return Err(Unopened::Restored(Restored::Newer));
     }
+    if status == Status::Bootstrap {
+        return Err(Unopened::Refused(Refusal::Status));
+    }
     // The sealed record is the journal's tail.
     let at = len - sealed.len();
     let (collection, plain) = unseal(status, &mut bytes[at..len], key)?;
@@ -319,7 +335,7 @@ fn unseal<'a>(
     if key.read(&mut nvs_key) != KeyRead::Present {
         return Err(Refusal::Key);
     }
-    let plain = seal::open(&nvs_key, &collection, Purpose::Credentials, sealed)
+    let plain = seal::open(&nvs_key, &collection, status.purpose(), sealed)
         .map_err(|_| Refusal::Sealed)?;
     Ok((collection, plain))
 }
@@ -333,7 +349,7 @@ fn decode<E: From<Refusal>>(
     plain: &[u8],
     on_newer: impl FnOnce(),
 ) -> Result<DeviceCredentials, E> {
-    let active = matches!(status, Status::Active { .. });
+    let active = status.holds_collection_keys();
     DeviceCredentials::decode_checked(plain, active, Some(&collection), |error| {
         if error == super::Error::Newer {
             on_newer();
@@ -461,6 +477,21 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
     #[inline(never)]
     pub fn open(&mut self) -> Result<DeviceCredentials, Refusal> {
         let status = self.known()?;
+        if status == Status::Bootstrap {
+            return Err(Refusal::Status);
+        }
+        self.open_status(status)
+    }
+
+    pub fn open_bootstrap(&mut self) -> Result<DeviceCredentials, Refusal> {
+        let status = self.known()?;
+        if status != Status::Bootstrap {
+            return Err(Refusal::Status);
+        }
+        self.open_status(status)
+    }
+
+    fn open_status(&mut self, status: Status) -> Result<DeviceCredentials, Refusal> {
         let Self { key, evidence, scratch, sealed_len, .. } = self;
         let work = workspace(scratch.borrow_mut());
         open_saved(status, &work.sealed[..*sealed_len], key, work.plain, || {
@@ -505,7 +536,7 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
                 };
             }
             Status::Pending { .. } => return Outcome::Refused(Refusal::Attempt),
-            Status::Active { .. } => return Outcome::Refused(Refusal::Status),
+            Status::Bootstrap | Status::Active { .. } => return Outcome::Refused(Refusal::Status),
             Status::Newer => return Outcome::Refused(Refusal::Newer),
         }
         if credentials.keys.is_some() {
@@ -520,7 +551,64 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         };
         let status = Status::Pending { attempt, candidate: None };
         self.seal_and_commit(status, |key, _, output, plain| {
-            seal_pending(key, permit, entropy, credentials, output, plain)
+            seal_pending(key, permit, entropy, credentials, Purpose::Credentials, output, plain)
+        })
+    }
+
+    /// Save the initial keys in the bootstrap domain before giving the Hub
+    /// a chance to own the collection. Do not replace an existing attempt.
+    pub fn begin_bootstrap(
+        &mut self,
+        radio: &mut impl Radio,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        credentials: &DeviceCredentials,
+    ) -> Outcome {
+        match self.known() {
+            Ok(Status::Off) => {}
+            Ok(_) => return Refusal::Status.into(),
+            Err(refusal) => return refusal.into(),
+        }
+        let at = credentials.checkpoint;
+        if credentials.keys.is_none() || at.version != 0 || at.epoch != 0 || at.collection != at.head {
+            return Refusal::Attempt.into();
+        }
+        if let Some(refusal) = self.gate(radio) {
+            return refusal.into();
+        }
+        let permit = match KeyChange::for_empty_key(&mut self.key) {
+            Ok(permit) => permit,
+            Err(refusal) => return refusal.into(),
+        };
+        self.seal_and_commit(Status::Bootstrap, |key, _, output, plain| {
+            seal_pending(key, permit, entropy, credentials, Purpose::Bootstrap, output, plain)
+        })
+    }
+
+    /// Use the collection from a pinned Hub reply for this saved grant.
+    /// Reseal in the active domain so changing a journal flag cannot activate
+    /// the earlier bootstrap ciphertext.
+    pub fn activate_bootstrap(
+        &mut self,
+        radio: &mut impl Radio,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        grant: &Id,
+        confirmed: &Hash,
+    ) -> Outcome {
+        match self.known() {
+            Ok(Status::Bootstrap) => {}
+            Ok(_) => return Refusal::Status.into(),
+            Err(refusal) => return refusal.into(),
+        }
+        if let Some(refusal) = self.gate(radio) {
+            return refusal.into();
+        }
+        self.seal_and_commit(Status::Active { enabled: true }, |key, sealed, output, plain| {
+            reseal(Status::Bootstrap, key, sealed, entropy, output, plain, |credentials| {
+                if credentials.grant != *grant || credentials.checkpoint.collection != *confirmed {
+                    return Err(Refusal::Attempt);
+                }
+                Ok(())
+            })
         })
     }
 
@@ -720,7 +808,7 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
             status == (Status::Active { enabled: false }));
         // Sealing a new Pending record already changed the key. A card
         // refusal after that point cannot mean the whole Setup left no change.
-        if matches!(status, Status::Pending { .. }) && outcome == Outcome::NotSaved {
+        if matches!(status, Status::Pending { .. } | Status::Bootstrap) && outcome == Outcome::NotSaved {
             outcome = Outcome::Unconfirmed;
         }
         if outcome == Outcome::Saved {
@@ -757,7 +845,7 @@ fn verify_saved(
     let bytes = &mut record.0[..sealed.len()];
     bytes.copy_from_slice(sealed);
     let (collection, plain) = unseal(status, bytes, key)?;
-    let active = matches!(status, Status::Active { .. });
+    let active = status.holds_collection_keys();
     match DeviceCredentials::verify_checked(plain, active, &collection) {
         Ok(()) => Ok(()),
         Err(super::Error::Newer) => {
@@ -801,7 +889,7 @@ fn reseal(
     if sealing_key.read(&mut key) != KeyRead::Present {
         return Err(Outcome::Refused(Refusal::Key));
     }
-    seal_credentials(entropy, &key, credentials, output, scratch)
+    seal_credentials(entropy, &key, credentials, Purpose::Credentials, output, scratch)
 }
 
 #[inline(never)]
@@ -810,13 +898,14 @@ fn seal_pending(
     permit: KeyChange,
     entropy: &mut NetworkEntropy<impl TryCryptoRng>,
     credentials: &DeviceCredentials,
+    purpose: Purpose,
     output: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<usize, Outcome> {
     let Ok(key) = entropy.key() else {
         return Err(Outcome::Refused(Refusal::Key));
     };
-    let len = seal_credentials(entropy, &key, credentials, output, scratch)?;
+    let len = seal_credentials(entropy, &key, credentials, purpose, output, scratch)?;
     match sealing_key.create(permit, &key) {
         Saved::Saved => Ok(len),
         Saved::NotSaved => Err(Outcome::NotSaved),
@@ -830,6 +919,7 @@ fn seal_credentials(
     entropy: &mut NetworkEntropy<impl TryCryptoRng>,
     key: &[u8; 32],
     credentials: &DeviceCredentials,
+    purpose: Purpose,
     output: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<usize, Outcome> {
@@ -837,7 +927,7 @@ fn seal_credentials(
     credentials
         .encode(&mut plain.0[..MAX_PAYLOAD])
         .and_then(|plain| {
-            seal::seal(entropy, key, &credentials.checkpoint.collection, Purpose::Credentials, plain, output)
+            seal::seal(entropy, key, &credentials.checkpoint.collection, purpose, plain, output)
         })
         .map(|sealed| sealed.len())
         .map_err(|_| Outcome::Refused(Refusal::Sealed))

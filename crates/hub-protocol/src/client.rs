@@ -159,6 +159,14 @@ pub fn setup_request<'a>(
     Ok(out.finish())
 }
 
+/// The exact collection named by a setup or reconciliation reply.
+pub fn setup_collection(reply: &[u8]) -> Result<Hash> {
+    let mut input = Decoder::new(reply);
+    let collection = *input.fixed()?;
+    end(&input)?;
+    Ok(collection)
+}
+
 /// Canonical service-proof preimage. The request digest covers the exact
 /// inner request array. Setup reconciliation is the sole signed operation
 /// that uses null for the collection, since the reader may not know it yet.
@@ -252,6 +260,7 @@ impl Challenge {
 /// The request array of a route a one-book sync uses.
 #[derive(Clone, Copy)]
 pub enum Request<'a> {
+    SetupReconcile,
     /// The chain after a known head, or all of it.
     RosterRead {
         after: Option<&'a Hash>,
@@ -269,6 +278,7 @@ pub enum Request<'a> {
 impl Request<'_> {
     pub fn operation(&self) -> Operation {
         match self {
+            Self::SetupReconcile => Operation::SetupReconcile,
             Self::RosterRead { .. } => Operation::RosterRead,
             Self::RecordRead { .. } => Operation::RecordRead,
             Self::RecordCas { .. } => Operation::RecordCas,
@@ -289,6 +299,7 @@ impl Request<'_> {
 
     pub(crate) fn write(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
         match *self {
+            Self::SetupReconcile => out.array(0),
             Self::RosterRead { after } => {
                 out.array(1)?;
                 match after {

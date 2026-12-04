@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SETUP = "crates/hub-protocol/src/hub/setup.rs"
 SERVICE = "crates/hub-protocol/src/hub.rs"
 PAIRING = "crates/hub-protocol/src/hub/pairing.rs"
+ACTIVATION = "crates/hub-protocol/src/device/activation.rs"
+BOOTSTRAP = "a_bootstrap_stays_pending_across_cuts_and_cannot_be_enabled_by_a_flag"
+UNCERTAIN = "unconfirmed_bootstrap_writes_require_a_fresh_restore"
 ENROLLS = "readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpoint"
 NO_ENROLLMENT = "expired_files_and_cancelled_attempts_leave_no_enrollment"
 
@@ -25,6 +28,11 @@ CONTROLS = (
     (PAIRING, "if commitment(&attempt.start, &share)? != attempt.commitment {",
      "if false && commitment(&attempt.start, &share)? != attempt.commitment {",
      "a_relay_that_substitutes_a_message_in_either_direction_is_caught"),
+    (ACTIVATION, " && purpose == status.purpose()", "", BOOTSTRAP),
+    (ACTIVATION, "credentials.grant != *grant || ", "", BOOTSTRAP),
+    (ACTIVATION, " || credentials.checkpoint.collection != *confirmed", "", BOOTSTRAP),
+    (ACTIVATION, "Status::Pending { .. } | Status::Bootstrap) && outcome == Outcome::NotSaved",
+     "Status::Pending { .. }) && outcome == Outcome::NotSaved", UNCERTAIN),
 )
 
 
@@ -37,7 +45,8 @@ def check(work, source_path, guard, replacement, test):
     try:
         command = [
             "cargo", "test", "--offline", "--locked", "-p", "newt-hub-protocol",
-            "--features", "client-crypto,host-verify", "--test", "pairing",
+            "--features", "client-crypto,host-verify", "--test",
+            "device" if source_path == ACTIVATION else "pairing",
             test, "--", "--exact",
         ]
         result = subprocess.run(

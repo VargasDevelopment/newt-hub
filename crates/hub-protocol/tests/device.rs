@@ -1746,3 +1746,103 @@ fn verify_inner_leaves_no_secrets_in_dead_stack() {
         assert_eq!(adev.set_enabled(&mut radio_off(), true), Outcome::Saved);
     });
 }
+
+#[test]
+fn a_bootstrap_stays_pending_across_cuts_and_cannot_be_enabled_by_a_flag() {
+    let disk = Shared::default();
+    let mut first = credentials(Trust::Pin([0x62; 32]));
+    first.checkpoint = Checkpoint { head: COLLECTION, ..checkpoint(0) };
+    first.keys = Some(keys());
+    let mut random = entropy();
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(
+        device.begin_bootstrap(&mut Wifi { on: true }, &mut random, &first),
+        Outcome::Refused(Refusal::RadioOn),
+    );
+    assert_eq!(device.begin_bootstrap(&mut radio_off(), &mut random, &first), Outcome::Saved);
+    drop(device);
+    assert_eq!(boot_status(&mut Card(disk.clone(), Fault::None)), Status::Bootstrap);
+    assert!(!Status::Bootstrap.may_connect());
+    assert_eq!(
+        open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone())).err(),
+        Some(Unopened::Refused(Refusal::Status)),
+    );
+    let bootstrap = disk.borrow().journal.clone().unwrap();
+    let mut flag_changed = vec![1, 2, 1];
+    flag_changed.extend_from_slice(&bootstrap[2..]);
+    disk.borrow_mut().journal = Some(flag_changed);
+    assert_eq!(boot_status(&mut Card(disk.clone(), Fault::None)), Status::Off);
+    assert!(armed(&disk, Fault::None).open().is_err());
+    disk.borrow_mut().journal = Some(bootstrap);
+
+    let mut device = armed(&disk, Fault::CutLost);
+    let restored = device.open_bootstrap().unwrap();
+    assert_eq!(restored.grant, first.grant);
+    assert_eq!(restored.checkpoint, first.checkpoint);
+    assert_eq!(
+        device.activate_bootstrap(&mut radio_off(), &mut random, &[0; 16], &COLLECTION),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    assert_eq!(
+        device.activate_bootstrap(&mut radio_off(), &mut random, &first.grant, &[0; 32]),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    assert_eq!(
+        device.activate_bootstrap(&mut radio_off(), &mut random, &first.grant, &COLLECTION),
+        Outcome::Unconfirmed,
+    );
+    drop(device);
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.status(), Status::Bootstrap);
+    assert_eq!(
+        device.activate_bootstrap(&mut radio_off(), &mut random, &first.grant, &COLLECTION),
+        Outcome::Saved,
+    );
+    drop(device);
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.status(), Status::Active { enabled: true });
+    let restored = device.open().unwrap();
+    assert_eq!(*restored.keys.unwrap().id, *keys().id);
+}
+
+#[test]
+fn unconfirmed_bootstrap_writes_require_a_fresh_restore() {
+    let mut first = credentials(Trust::Pin([0x62; 32]));
+    first.checkpoint = Checkpoint { head: COLLECTION, ..checkpoint(0) };
+    first.keys = Some(keys());
+    let mut random = entropy();
+    for (fault, key_unconfirmed) in [(Fault::Refuse, None), (Fault::None, Some(true))] {
+        let disk = Shared::default();
+        disk.borrow_mut().key_unconfirmed = key_unconfirmed;
+        let mut device = armed(&disk, fault);
+        assert_eq!(
+            device.begin_bootstrap(&mut radio_off(), &mut random, &first),
+            Outcome::Unconfirmed,
+        );
+        assert_eq!(device.open_bootstrap().err(), Some(Refusal::Uncertain));
+        assert_eq!(
+            device.begin_bootstrap(&mut radio_off(), &mut random, &first),
+            Outcome::Refused(Refusal::Uncertain),
+        );
+        drop(device);
+        assert_eq!(boot_status(&mut Card(disk.clone(), Fault::None)), Status::Off);
+        assert_eq!(
+            armed(&disk, Fault::None).begin_bootstrap(&mut radio_off(), &mut random, &first),
+            Outcome::Refused(Refusal::WarnSoleAuthority),
+        );
+    }
+
+    let disk = Shared::default();
+    assert_eq!(
+        armed(&disk, Fault::None).begin_bootstrap(&mut radio_off(), &mut random, &first),
+        Outcome::Saved,
+    );
+    let mut device = armed(&disk, Fault::CutLanded);
+    assert_eq!(
+        device.activate_bootstrap(&mut radio_off(), &mut random, &first.grant, &COLLECTION),
+        Outcome::Unconfirmed,
+    );
+    assert_eq!(device.open().err(), Some(Refusal::Uncertain));
+    drop(device);
+    assert_eq!(armed(&disk, Fault::None).status(), Status::Active { enabled: true });
+}

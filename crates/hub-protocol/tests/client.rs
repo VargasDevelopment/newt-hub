@@ -222,6 +222,7 @@ fn both_clients_write_the_bytes_the_host_client_always_wrote() {
         ] {
             let mut sent = Sent(Vec::new());
             let bytes = match request {
+                Request::SetupReconcile => vec![0x80],
                 Request::RecordRead { book } => host::record_read(book),
                 Request::RosterRead { after } => host::roster_read(after),
                 Request::RecordCas { base, envelope } => host::record_cas(base, envelope).unwrap(),
@@ -794,4 +795,30 @@ fn a_chain_reply_yields_its_objects_and_nothing_after_a_bad_one() {
         collect(&[&[0x82, 0xf6, 0x98, 65][..]].concat()).is_err(),
         "over the bound"
     );
+}
+
+#[test]
+fn setup_reconciliation_signs_the_empty_request_without_a_collection() {
+    let origin = "https://hub.example.com";
+    let grant = [4; 16];
+    let collection = [7; 32];
+    let digest = sha256(&[0x80]);
+    let challenge = [3; 32];
+    let mut scratch = [0; 512];
+    let scope = Service { origin, grant: &grant, collection: &[0; 32] };
+    let mut body = Body::new(&Request::SetupReconcile, &mut scratch).unwrap();
+    assert_eq!(body.digest(), &digest);
+    let reply = [&[0x81, 0x58, 0x20][..], &challenge].concat();
+    let signed = body.sign(&scope, Challenge::decode(&reply).unwrap(), |hash| {
+        Ok(host::Signer::sign_prehash(&Key::new(4), hash))
+    }).unwrap();
+    assert_eq!(signed[52], 0x80);
+    let proof = service_proof(origin, &grant, &collection, Operation::SetupReconcile, &challenge, &digest).unwrap();
+    let at = proof.iter().position(|b| *b == 0xf6).unwrap();
+    assert_eq!(&proof[at..at+2], &[0xf6, Operation::SetupReconcile as u8]);
+
+    let mut result = [&[0x58, 0x20][..], &collection].concat();
+    assert_eq!(client::setup_collection(&result), Ok(collection));
+    result.push(0);
+    assert!(client::setup_collection(&result).is_err());
 }

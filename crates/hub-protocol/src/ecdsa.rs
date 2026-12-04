@@ -111,6 +111,43 @@ pub fn sign<P: P256Port>(
     sign_below::<P>(secret, digest, &mut blinding)
 }
 
+/// A platform that can derive the public point from a private scalar.
+pub trait PublicKeyPort: P256Port {
+    fn public(
+        secret: &[u8; 32],
+        blinding: &mut Blinding,
+        output: &mut [u8; 65],
+    ) -> Result<(), Unavailable>;
+}
+
+/// Derive a public key under the same entropy and stack discipline as signing.
+pub fn public_key<P: PublicKeyPort>(
+    secret: &[u8; 32],
+    entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+) -> Result<[u8; 65], SignError> {
+    if !is_scalar(secret) {
+        return Err(SignError::Key);
+    }
+    let mut blinding = Blinding::new();
+    entropy.blind(&mut blinding).map_err(|_| SignError::Entropy)?;
+    let _scrub = Scrub::<P>(PhantomData);
+    public_below::<P>(secret, &mut blinding)
+}
+
+#[inline(never)]
+fn public_below<P: PublicKeyPort>(
+    secret: &[u8; 32],
+    blinding: &mut Blinding,
+) -> Result<[u8; 65], SignError> {
+    let mut output = [0; 65];
+    let result = P::public(secret, blinding, &mut output);
+    if blinding.failed() || !blinding.used() {
+        return Err(SignError::Entropy);
+    }
+    result.map_err(|Unavailable| SignError::Unavailable)?;
+    Ok(output)
+}
+
 struct Scrub<P: P256Port>(PhantomData<P>);
 
 impl<P: P256Port> Drop for Scrub<P> {
