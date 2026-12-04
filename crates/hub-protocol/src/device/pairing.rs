@@ -335,3 +335,81 @@ impl<'a> EnrollmentWrap<'a> {
         })
     }
 }
+
+/// The two purpose-separated key possession signatures in step 9 or 10.
+pub struct Possession {
+    pub signing: [u8; 64],
+    pub service: [u8; 64],
+}
+
+#[derive(Clone, Copy)]
+pub enum PossessionKey {
+    Signing,
+    Service,
+}
+
+impl PossessionKey {
+    /// Canonical [purpose, pairing role, frozen transcript].
+    pub fn prehash(self, role: Role, transcript: &[u8], scratch: &mut [u8]) -> Result<Hash, Error> {
+        let form = match self {
+            Self::Signing => Form::SigningPossession,
+            Self::Service => Form::ServicePossession,
+        };
+        let mut out = Encoder::new(scratch);
+        out.array(3)?;
+        out.uint(form as u64)?;
+        out.uint(role as u64)?;
+        out.raw(transcript)?;
+        Ok(sha256(out.finish()))
+    }
+}
+
+impl Possession {
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut input = crate::Decoder::new(bytes);
+        if input.array(2)? != 2 {
+            return Err(crate::Error::Schema.into());
+        }
+        let signing = *input.fixed()?;
+        let service = *input.fixed()?;
+        if !input.remaining().is_empty() {
+            return Err(crate::Error::Schema.into());
+        }
+        Ok(Self { signing, service })
+    }
+
+    pub fn encode<'a>(&self, output: &'a mut [u8]) -> Result<&'a [u8], Error> {
+        let mut out = Encoder::new(output);
+        out.array(2)?;
+        out.bytes(&self.signing)?;
+        out.bytes(&self.service)?;
+        Ok(out.finish())
+    }
+
+    pub fn verify<P: crate::ecdsa::P256Port>(
+        &self,
+        descriptor: &crate::wire::View<'_>,
+        role: Role,
+        transcript: &[u8],
+        scratch: &mut [u8],
+    ) -> Result<bool, Error> {
+        use crate::wire::{Fault, Name};
+        for (name, key, signature) in [
+            (Name::Signing, PossessionKey::Signing, &self.signing),
+            (Name::Service, PossessionKey::Service, &self.service),
+        ] {
+            let point = descriptor
+                .named(name)?
+                .bytes()?
+                .try_into()
+                .map_err(|_| Error::Bounds)?;
+            let digest = key.prehash(role, transcript, scratch)?;
+            let authentic = crate::ecdsa::verify::<P>(point, &digest, signature)
+                .map_err(|_| Error::Codec(Fault::Unavailable))?;
+            if !authentic {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}

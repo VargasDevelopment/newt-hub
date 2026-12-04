@@ -26,7 +26,9 @@ use super::{
 use crate::{
     Decoder,
     crypto::{NetworkEntropy, PairingSecret, TryCryptoRng, sha256},
-    device::pairing::{self as shared, Comparison, EnrollmentWrap, Peer, Role},
+    device::pairing::{
+        self as shared, Comparison, EnrollmentWrap, Peer, Possession, PossessionKey, Role,
+    },
     roster::{
         Add, Checkpoint, P256, VerifiedRoster,
         durable::{self, DurableRoster, Observation, Package, StoreError},
@@ -325,38 +327,36 @@ impl Attempt {
     }
 
     fn possession<S: Signer>(&self, identity: &Identity<'_, S>) -> Result<Vec<u8>> {
-        let signing = identity.signing.sign_prehash(&sha256(&purpose(
-            Form::SigningPossession,
-            self.role,
-            &self.transcript,
-        )?));
-        let service = identity.service.sign_prehash(&sha256(&purpose(
-            Form::ServicePossession,
-            self.role,
-            &self.transcript,
-        )?));
-        encode(160, |out| {
-            out.array(2)?;
-            out.bytes(&signing)?;
-            out.bytes(&service)
-        })
+        let mut scratch = vec![0; self.transcript.len() + 16];
+        let prehash = |key: PossessionKey, scratch: &mut [u8]| {
+            key.prehash(self.confirmation_role(), &self.transcript, scratch)
+                .map_err(|_| Error::Invalid)
+        };
+        let proof = Possession {
+            signing: identity
+                .signing
+                .sign_prehash(&prehash(PossessionKey::Signing, &mut scratch)?),
+            service: identity
+                .service
+                .sign_prehash(&prehash(PossessionKey::Service, &mut scratch)?),
+        };
+        Ok(proof
+            .encode(&mut [0; 133])
+            .map_err(|_| Error::Invalid)?
+            .into())
     }
 
     fn check_possession(&self, role: u64, message: &[u8]) -> Result<()> {
-        prove_possession(
-            &self.peer(role)?,
-            role,
-            &self.transcript,
-            &read_possession(message)?,
-        )
+        let proof = Possession::decode(message).map_err(|_| Error::Invalid)?;
+        prove_possession(&self.peer(role)?, role, &self.transcript, &proof)
     }
 
     /// The attestation both readers can build once both possession steps
     /// are in: T, both confirmations, then signing and service proofs.
     fn attestation(&self) -> Result<Vec<u8>> {
         let step = |index: usize| self.steps[index - 1].as_deref().ok_or(Error::Order);
-        let [sign_a, service_a] = read_possession(step(9)?)?;
-        let [sign_b, service_b] = read_possession(step(10)?)?;
+        let a = Possession::decode(step(9)?).map_err(|_| Error::Invalid)?;
+        let b = Possession::decode(step(10)?).map_err(|_| Error::Invalid)?;
         let (confirm_a, confirm_b) = (read_b32(step(7)?)?, read_b32(step(8)?)?);
         encode_form(
             Form::EnrollmentAttestation,
@@ -367,7 +367,7 @@ impl Attempt {
                 out.raw(&self.transcript)?;
                 out.bytes(&confirm_a)?;
                 out.bytes(&confirm_b)?;
-                for proof in [sign_a, sign_b, service_a, service_b] {
+                for proof in [a.signing, b.signing, a.service, b.service] {
                     out.bytes(&proof)?;
                 }
                 Ok(())
@@ -887,8 +887,24 @@ pub fn approve<S: Signer>(
     }
     let proof = |index| fixed::<64>(attestation.field(index)?);
     let transcript = transcript.encoded();
-    prove_possession(&peer_a, ROLE_A, transcript, &[proof(3)?, proof(5)?])?;
-    prove_possession(&peer_b, ROLE_B, transcript, &[proof(4)?, proof(6)?])?;
+    prove_possession(
+        &peer_a,
+        ROLE_A,
+        transcript,
+        &Possession {
+            signing: proof(3)?,
+            service: proof(5)?,
+        },
+    )?;
+    prove_possession(
+        &peer_b,
+        ROLE_B,
+        transcript,
+        &Possession {
+            signing: proof(4)?,
+            service: proof(6)?,
+        },
+    )?;
 
     let (mut body, mut wrap) = (vec![0; MAX_BODY], vec![0; MAX_WRAP]);
     let add = head.add_device(
@@ -1041,18 +1057,6 @@ fn read_b32(message: &[u8]) -> Result<Hash> {
     Ok(value)
 }
 
-fn read_possession(message: &[u8]) -> Result<[[u8; 64]; 2]> {
-    let mut input = Decoder::new(message);
-    if input.array(2)? != 2 {
-        return Err(Error::Invalid);
-    }
-    let proofs = [*input.fixed::<64>()?, *input.fixed::<64>()?];
-    if !input.remaining().is_empty() {
-        return Err(Error::Invalid);
-    }
-    Ok(proofs)
-}
-
 /// Step 11 is [enroll approval, enrolled peer's signature].
 fn read_evidence(evidence: &[u8]) -> Result<(View<'_>, [u8; 64])> {
     let mut input = Decoder::new(evidence);
@@ -1067,16 +1071,6 @@ fn read_evidence(evidence: &[u8]) -> Result<(View<'_>, [u8; 64])> {
     Ok((approval, signature))
 }
 
-/// [purpose, role, T] for the possession proofs.
-fn purpose(form: Form, role: u64, transcript: &[u8]) -> Result<Vec<u8>> {
-    encode_form(form, transcript.len() + 16, |out| {
-        out.array(3)?;
-        out.uint(form as u64)?;
-        out.uint(role)?;
-        out.raw(transcript)
-    })
-}
-
 /// SHA-256 of [commitment purpose, start, B share].
 fn commitment(start: &[u8], share: &Hash) -> Result<Hash> {
     let mut scratch = vec![0; start.len() + 48];
@@ -1088,21 +1082,19 @@ fn prove_possession(
     peer: &View<'_>,
     role: u64,
     transcript: &[u8],
-    proofs: &[[u8; 64]; 2],
+    proof: &Possession,
 ) -> Result<()> {
-    for ((name, form), proof) in [
-        (Name::Signing, Form::SigningPossession),
-        (Name::Service, Form::ServicePossession),
-    ]
-    .into_iter()
-    .zip(proofs)
-    {
-        let key = fixed(peer.named(name)?)?;
-        if !p256_prehash(&key, &sha256(&purpose(form, role, transcript)?), proof) {
-            return Err(Error::Possession);
-        }
+    let mut scratch = vec![0; transcript.len() + 16];
+    let role = if role == ROLE_A {
+        Role::Inviter
+    } else {
+        Role::Joiner
+    };
+    match proof.verify::<crate::verify::HostPort>(peer, role, transcript, &mut scratch) {
+        Ok(true) => Ok(()),
+        Err(crate::device::Error::Codec(Fault::Unavailable)) => Err(Error::Unavailable),
+        _ => Err(Error::Possession),
     }
-    Ok(())
 }
 
 #[cfg(test)]
