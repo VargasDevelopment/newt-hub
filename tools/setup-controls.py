@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SETUP = "crates/hub-protocol/src/hub/setup.rs"
 SERVICE = "crates/hub-protocol/src/hub.rs"
 PAIRING = "crates/hub-protocol/src/hub/pairing.rs"
+COMPARISON = "crates/hub-protocol/src/device/pairing.rs"
 ACTIVATION = "crates/hub-protocol/src/device/activation.rs"
 BOOTSTRAP = "a_bootstrap_stays_pending_across_cuts_and_cannot_be_enabled_by_a_flag"
 UNCERTAIN = "unconfirmed_bootstrap_writes_require_a_fresh_restore"
@@ -28,6 +29,9 @@ CONTROLS = (
     (PAIRING, "if commitment(&attempt.start, &share)? != attempt.commitment {",
      "if false && commitment(&attempt.start, &share)? != attempt.commitment {",
      "a_relay_that_substitutes_a_message_in_either_direction_is_caught"),
+    (COMPARISON, "if sha256(transcript) != self.transcript {",
+     "if false && sha256(transcript) != self.transcript {",
+     "a_comparison_cannot_confirm_a_changed_transcript_or_the_opposite_role"),
     (ACTIVATION, " && purpose == status.purpose()", "", BOOTSTRAP),
     (ACTIVATION, "credentials.grant != *grant || ", "", BOOTSTRAP),
     (ACTIVATION, " || credentials.checkpoint.collection != *confirmed", "", BOOTSTRAP),

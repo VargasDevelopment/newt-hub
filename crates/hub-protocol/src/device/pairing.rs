@@ -1,0 +1,268 @@
+//! The shared pairing transcript and confirmation code. A caller must lock
+//! its start, enforce the commitment order, and send its MAC only after the
+//! reader approves all three groups. The Hub never holds the keys here.
+use zeroize::Zeroizing;
+
+use crate::{
+    Encoder,
+    crypto::{PairingSecret, hkdf_sha256, hmac_sha256, sha256, verify_hmac_sha256},
+    record::Hash,
+    wire::Form,
+};
+
+use super::Error;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Role {
+    Inviter = 1,
+    Joiner = 2,
+}
+
+impl Role {
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Inviter => Self::Joiner,
+            Self::Joiner => Self::Inviter,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize - 1
+    }
+}
+
+pub type Digits = [u16; 3];
+
+/// Three consecutive 13-bit values from the first 39 bits, plus 1000 each.
+pub fn sas_digits(sas: &[u8; 5]) -> Digits {
+    let bits = u64::from_be_bytes([0, 0, 0, sas[0], sas[1], sas[2], sas[3], sas[4]]) >> 1;
+    [2, 1, 0].map(|group| 1000 + ((bits >> (13 * group)) & 0x1fff) as u16)
+}
+
+pub fn commitment(start: &[u8], share: &Hash, scratch: &mut [u8]) -> Result<Hash, Error> {
+    let mut out = Encoder::new(scratch);
+    out.array(3)?;
+    out.uint(Form::PairCommitment as u64)?;
+    out.raw(start)?;
+    out.bytes(share)?;
+    Ok(sha256(out.finish()))
+}
+
+pub fn transcript<'a>(
+    start: &[u8],
+    commitment: &Hash,
+    inviter_share: &Hash,
+    joiner_share: &Hash,
+    output: &'a mut [u8],
+) -> Result<&'a [u8], Error> {
+    let mut out = Encoder::new(output);
+    out.array(4)?;
+    out.raw(start)?;
+    out.bytes(commitment)?;
+    out.bytes(inviter_share)?;
+    out.bytes(joiner_share)?;
+    Ok(out.finish())
+}
+
+pub struct Comparison {
+    digits: Digits,
+    transcript: Hash,
+    keys: Zeroizing<[[u8; 32]; 2]>,
+}
+
+impl Comparison {
+    pub fn new(secret: PairingSecret, peer_share: &Hash, transcript: &[u8]) -> Result<Self, Error> {
+        let shared = secret.agree(peer_share)?;
+        let transcript = sha256(transcript);
+        let mut scratch = [0; 40];
+        let mut out = Encoder::new(&mut scratch);
+        out.array(2)?;
+        out.uint(Form::SasInfo as u64)?;
+        out.bytes(&transcript)?;
+        let mut sas = Zeroizing::new([0; 5]);
+        hkdf_sha256(None, &*shared, out.finish(), &mut *sas)?;
+        let mut keys = Zeroizing::new([[0; 32]; 2]);
+        for role in [Role::Inviter, Role::Joiner] {
+            let mut out = Encoder::new(&mut scratch);
+            out.array(3)?;
+            out.uint(Form::ConfirmationInfo as u64)?;
+            out.uint(role as u64)?;
+            out.bytes(&transcript)?;
+            hkdf_sha256(None, &*shared, out.finish(), &mut keys[role.index()])?;
+        }
+        Ok(Self {
+            digits: sas_digits(&sas),
+            transcript,
+            keys,
+        })
+    }
+
+    pub fn digits(&self) -> Digits {
+        self.digits
+    }
+
+    /// Only call after a local Same. Use the original transcript, as already
+    /// used to derive the comparison, rather than reading it from the relay.
+    pub fn confirm(
+        &self,
+        role: Role,
+        transcript: &[u8],
+        scratch: &mut [u8],
+    ) -> Result<Hash, Error> {
+        let input = self.confirmation_input(role, transcript, scratch)?;
+        Ok(hmac_sha256(&self.keys[role.index()], input))
+    }
+
+    pub fn matches(
+        &self,
+        role: Role,
+        transcript: &[u8],
+        mac: &Hash,
+        scratch: &mut [u8],
+    ) -> Result<bool, Error> {
+        let input = self.confirmation_input(role, transcript, scratch)?;
+        Ok(verify_hmac_sha256(&self.keys[role.index()], input, mac))
+    }
+
+    fn confirmation_input<'a>(
+        &self,
+        role: Role,
+        transcript: &[u8],
+        scratch: &'a mut [u8],
+    ) -> Result<&'a [u8], Error> {
+        if sha256(transcript) != self.transcript {
+            return Err(Error::Mismatch);
+        }
+        let mut out = Encoder::new(scratch);
+        out.array(4)?;
+        out.uint(Form::ConfirmationInput as u64)?;
+        out.uint(role as u64)?;
+        out.raw(transcript)?;
+        out.uint(1)?;
+        Ok(out.finish())
+    }
+}
+
+/// Endpoint and trust already provisioned independently on this Newt.
+pub struct Endpoint<'a> {
+    pub origin: &'a str,
+    pub trust: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub struct Peer<'a> {
+    pub challenge: &'a Hash,
+    pub descriptor: &'a [u8],
+}
+
+impl<'a> Peer<'a> {
+    pub fn read_hello(
+        role: Role,
+        codec: &crate::wire::Codec<'_>,
+        bytes: &'a [u8],
+    ) -> Result<Self, Error> {
+        let view = codec.decode(Form::PairingHello, bytes)?;
+        if view.field(0)?.uint()? != role as u64 {
+            return Err(Error::Mismatch);
+        }
+        let challenge = view
+            .field(1)?
+            .bytes()?
+            .try_into()
+            .map_err(|_| Error::Bounds)?;
+        Ok(Self {
+            challenge,
+            descriptor: view.field(2)?.encoded(),
+        })
+    }
+
+    pub fn write_hello<'o>(
+        &self,
+        role: Role,
+        codec: &crate::wire::Codec<'_>,
+        output: &'o mut [u8],
+    ) -> Result<&'o [u8], Error> {
+        Ok(crate::wire::encode(
+            codec,
+            Form::PairingHello,
+            output,
+            |out| {
+                out.array(4)?;
+                out.uint(Form::PairingHello as u64)?;
+                out.uint(role as u64)?;
+                out.bytes(self.challenge)?;
+                out.raw(self.descriptor)
+            },
+        )?)
+    }
+}
+
+pub fn write_start<'o>(
+    codec: &crate::wire::Codec<'_>,
+    a: Peer<'_>,
+    b: Peer<'_>,
+    endpoint: &Endpoint<'_>,
+    at: &crate::roster::Checkpoint,
+    output: &'o mut [u8],
+) -> Result<&'o [u8], Error> {
+    Ok(crate::wire::encode(
+        codec,
+        Form::PairStart,
+        output,
+        |out| {
+            out.array(15)?;
+            out.uint(Form::PairStart as u64)?;
+            out.uint(1)?;
+            out.uint(1)?;
+            out.bytes(a.challenge)?;
+            out.bytes(b.challenge)?;
+            out.uint(Role::Inviter as u64)?;
+            out.uint(Role::Joiner as u64)?;
+            out.text(endpoint.origin)?;
+            out.raw(endpoint.trust)?;
+            out.bytes(&at.collection)?;
+            out.bytes(&at.head)?;
+            out.uint(at.version)?;
+            out.uint(at.epoch)?;
+            out.raw(a.descriptor)?;
+            out.raw(b.descriptor)
+        },
+    )?)
+}
+
+/// Check the joiner's provisioned endpoint and both frozen hellos. The
+/// returned checkpoint is still provisional until compared in person.
+pub fn join_start(
+    codec: &crate::wire::Codec<'_>,
+    start: &[u8],
+    a: Peer<'_>,
+    b: Peer<'_>,
+    endpoint: &Endpoint<'_>,
+) -> Result<crate::roster::Checkpoint, Error> {
+    use crate::wire::{MAX_SUCCESSORS, Name};
+    let start = codec.decode(Form::PairStart, start)?;
+    if start.field(2)?.bytes()? != a.challenge
+        || start.field(3)?.bytes()? != b.challenge
+        || start.named(Name::Origin)?.text()? != endpoint.origin
+        || start.named(Name::Trust)?.encoded() != endpoint.trust
+        || start.named(Name::PeerA)?.encoded() != a.descriptor
+        || start.named(Name::PeerB)?.encoded() != b.descriptor
+    {
+        return Err(Error::Mismatch);
+    }
+    let version = start.field(10)?.uint()?;
+    if version >= MAX_SUCCESSORS {
+        return Err(Error::Bounds);
+    }
+    let fixed = |field| {
+        let field: crate::wire::Value<'_> = start.field(field)?;
+        field.bytes()?.try_into().map_err(|_| Error::Bounds)
+    };
+    Ok(crate::roster::Checkpoint {
+        collection: fixed(8)?,
+        head: fixed(9)?,
+        version,
+        epoch: start.field(11)?.uint()?,
+    })
+}

@@ -19,16 +19,14 @@ use std::{
 use zeroize::Zeroizing;
 
 use super::{
-    Hash, RELAY_TTL,
+    Hash, MAX_RELAY_MESSAGE, RELAY_TTL,
     client::{self, Signer},
     codec, fixed,
 };
 use crate::{
     Decoder,
-    crypto::{
-        NetworkEntropy, PairingSecret, TryCryptoRng, hkdf_sha256, hmac_sha256, open_wrap, sha256,
-        verify_hmac_sha256,
-    },
+    crypto::{NetworkEntropy, PairingSecret, TryCryptoRng, open_wrap, sha256},
+    device::pairing::{self as shared, Comparison, Peer, Role},
     roster::{
         Add, Checkpoint, P256, VerifiedRoster,
         durable::{self, DurableRoster, Observation, Package, StoreError},
@@ -122,21 +120,7 @@ pub struct Identity<'a, S> {
     pub service: &'a S,
 }
 
-/// The endpoint both readers configured locally.
-pub struct Endpoint<'a> {
-    pub origin: &'a str,
-    pub trust: &'a [u8],
-}
-
-/// What both readers compare: three four-digit groups.
-pub type Digits = [u16; 3];
-
-/// The first 39 bits of the SAS bytes, MSB first, as three 13-bit groups
-/// plus 1000.
-pub fn sas_digits(sas: &[u8; 5]) -> Digits {
-    let bits = u64::from_be_bytes([0, 0, 0, sas[0], sas[1], sas[2], sas[3], sas[4]]) >> 1;
-    [2, 1, 0].map(|group| 1000 + ((bits >> (13 * group)) & 0x1fff) as u16)
-}
+pub use shared::{Digits, Endpoint, sas_digits};
 
 /// State shared by both roles. Steps hold every message of the attempt,
 /// whoever wrote it, so an exact duplicate replays the saved response.
@@ -154,9 +138,7 @@ struct Attempt {
     start: Vec<u8>,
     commitment: Hash,
     transcript: Vec<u8>,
-    digits: Option<Digits>,
-    // Confirmation keys for roles A and B.
-    keys: Option<Zeroizing<[[u8; 32]; 2]>>,
+    comparison: Option<Comparison>,
     confirmed: bool,
 }
 
@@ -188,8 +170,7 @@ impl Attempt {
             start: Vec::new(),
             commitment: [0; 32],
             transcript: Vec::new(),
-            digits: None,
-            keys: None,
+            comparison: None,
             confirmed: false,
         })
     }
@@ -239,7 +220,7 @@ impl Attempt {
         if result.is_err() {
             self.closed = true;
             self.secret = None;
-            self.keys = None;
+            self.comparison = None;
         }
         result
     }
@@ -252,14 +233,27 @@ impl Attempt {
         self.steps[step - 1].clone()
     }
 
+    fn own_hello(&self) -> Peer<'_> {
+        Peer {
+            challenge: &self.challenge,
+            descriptor: &self.descriptor,
+        }
+    }
+
+    fn endpoint(&self) -> Endpoint<'_> {
+        Endpoint {
+            origin: &self.origin,
+            trust: &self.trust,
+        }
+    }
+
     fn hello(&self) -> Result<Vec<u8>> {
-        encode_form(Form::PairingHello, 512, |out| {
-            out.array(4)?;
-            out.uint(Form::PairingHello as u64)?;
-            out.uint(self.role)?;
-            out.bytes(&self.challenge)?;
-            out.raw(&self.descriptor)
-        })
+        let mut bytes = [0; 512];
+        Ok(self
+            .own_hello()
+            .write_hello(self.confirmation_role(), &codec(), &mut bytes)
+            .map_err(|_| Error::Invalid)?
+            .into())
     }
 
     fn start(&self) -> Result<View<'_>> {
@@ -279,70 +273,52 @@ impl Attempt {
     /// then forget it. Nothing the peer sends later can change the digits.
     fn agree(&mut self, peer_share: &Hash) -> Result<()> {
         let secret = self.secret.take().ok_or(Error::Order)?;
-        let dh = secret.agree(peer_share).map_err(|_| Error::Crypto)?;
         let (a, b) = if self.role == ROLE_A {
             (&self.share, peer_share)
         } else {
             (peer_share, &self.share)
         };
-        self.transcript = encode_form(Form::Transcript, self.start.len() + 128, |out| {
-            out.array(4)?;
-            out.raw(&self.start)?;
-            out.bytes(&self.commitment)?;
-            out.bytes(a)?;
-            out.bytes(b)
-        })?;
-        let digest = sha256(&self.transcript);
-        let info = encode_form(Form::SasInfo, 64, |out| {
-            out.array(2)?;
-            out.uint(Form::SasInfo as u64)?;
-            out.bytes(&digest)
-        })?;
-        let mut sas = [0; 5];
-        hkdf_sha256(None, &*dh, &info, &mut sas).map_err(|_| Error::Crypto)?;
-        self.digits = Some(sas_digits(&sas));
-        let mut keys = Zeroizing::new([[0; 32]; 2]);
-        for (key, role) in keys.iter_mut().zip([ROLE_A, ROLE_B]) {
-            let info = encode_form(Form::ConfirmationInfo, 64, |out| {
-                out.array(3)?;
-                out.uint(Form::ConfirmationInfo as u64)?;
-                out.uint(role)?;
-                out.bytes(&digest)
-            })?;
-            hkdf_sha256(None, &*dh, &info, key).map_err(|_| Error::Crypto)?;
-        }
-        self.keys = Some(keys);
+        let mut bytes = vec![0; self.start.len() + 128];
+        let transcript = shared::transcript(&self.start, &self.commitment, a, b, &mut bytes)
+            .map_err(|_| Error::Invalid)?;
+        codec().validate(Form::Transcript, transcript)?;
+        self.comparison =
+            Some(Comparison::new(secret, peer_share, transcript).map_err(|_| Error::Crypto)?);
+        let length = transcript.len();
+        bytes.truncate(length);
+        self.transcript = bytes;
         Ok(())
     }
 
-    fn confirmation_input(&self, role: u64) -> Result<Vec<u8>> {
-        encode_form(Form::ConfirmationInput, self.transcript.len() + 16, |out| {
-            out.array(4)?;
-            out.uint(Form::ConfirmationInput as u64)?;
-            out.uint(role)?;
-            out.raw(&self.transcript)?;
-            out.uint(1)
-        })
+    fn confirmation_role(&self) -> Role {
+        if self.role == ROLE_A {
+            Role::Inviter
+        } else {
+            Role::Joiner
+        }
     }
 
     fn confirmation(&self) -> Result<Vec<u8>> {
-        let keys = self.keys.as_ref().ok_or(Error::Order)?;
-        let mac = hmac_sha256(
-            &keys[(self.role - 1) as usize],
-            &self.confirmation_input(self.role)?,
-        );
+        let comparison = self.comparison.as_ref().ok_or(Error::Order)?;
+        let mut scratch = vec![0; self.transcript.len() + 16];
+        let mac = comparison
+            .confirm(self.confirmation_role(), &self.transcript, &mut scratch)
+            .map_err(|_| Error::Confirmation)?;
         b32(&mac)
     }
 
     fn check_confirmation(&self, message: &[u8]) -> Result<()> {
-        let peer = 3 - self.role;
-        let keys = self.keys.as_ref().ok_or(Error::Order)?;
-        let mac = read_b32(message)?;
-        if !verify_hmac_sha256(
-            &keys[(peer - 1) as usize],
-            &self.confirmation_input(peer)?,
-            &mac,
-        ) {
+        let comparison = self.comparison.as_ref().ok_or(Error::Order)?;
+        let mut scratch = vec![0; self.transcript.len() + 16];
+        let matches = comparison
+            .matches(
+                self.confirmation_role().opposite(),
+                &self.transcript,
+                &read_b32(message)?,
+                &mut scratch,
+            )
+            .map_err(|_| Error::Confirmation)?;
+        if !matches {
             return Err(Error::Confirmation);
         }
         Ok(())
@@ -483,35 +459,24 @@ impl<'a, S: Signer> Inviter<'a, S> {
     }
 
     pub fn digits(&self) -> Option<Digits> {
-        self.attempt.digits
+        self.attempt.comparison.as_ref().map(Comparison::digits)
     }
 }
 
 /// Step 3: freeze the start array from A's verified head and B's hello.
 fn inviter_start(attempt: &mut Attempt, head: &VerifiedRoster, hello: &[u8]) -> Result<Vec<u8>> {
-    let hello = codec().decode(Form::PairingHello, hello)?;
-    if hello.field(0)?.uint()? != ROLE_B {
-        return Err(Error::Mismatch);
-    }
-    let at = head.checkpoint();
-    let start = encode_form(Form::PairStart, 2048, |out| {
-        out.array(15)?;
-        for value in [Form::PairStart as u64, 1, 1] {
-            out.uint(value)?;
-        }
-        out.bytes(&attempt.challenge)?;
-        out.raw(hello.field(1)?.encoded())?;
-        out.uint(ROLE_A)?;
-        out.uint(ROLE_B)?;
-        out.text(&attempt.origin)?;
-        out.raw(&attempt.trust)?;
-        out.bytes(&at.collection)?;
-        out.bytes(&at.head)?;
-        out.uint(at.version)?;
-        out.uint(at.epoch)?;
-        out.raw(&attempt.descriptor)?;
-        out.raw(hello.field(2)?.encoded())
-    })?;
+    let peer = Peer::read_hello(Role::Joiner, &codec(), hello).map_err(|_| Error::Mismatch)?;
+    let mut bytes = [0; MAX_RELAY_MESSAGE];
+    let start = shared::write_start(
+        &codec(),
+        attempt.own_hello(),
+        peer,
+        &attempt.endpoint(),
+        &head.checkpoint(),
+        &mut bytes,
+    )
+    .map_err(|_| Error::Invalid)?
+    .to_vec();
     attempt.start = start.clone();
     Ok(start)
 }
@@ -682,7 +647,7 @@ impl<'a, S: Signer> Joiner<'a, S> {
     }
 
     pub fn digits(&self) -> Option<Digits> {
-        self.attempt.digits
+        self.attempt.comparison.as_ref().map(Comparison::digits)
     }
 
     /// Activate from the pending enrollment saved in this attempt's
@@ -864,24 +829,18 @@ fn check_enrollment(
 /// Step 3 on B: its own challenge, descriptor and endpoint, and A's values
 /// exactly as A's hello offered them. The checkpoint stays provisional.
 fn joiner_start(attempt: &Attempt, start: &[u8]) -> Result<()> {
-    let start = codec().decode(Form::PairStart, start)?;
-    let hello = codec().decode(
-        Form::PairingHello,
-        attempt.steps[0].as_deref().ok_or(Error::Order)?,
+    let hello = attempt.steps[0].as_deref().ok_or(Error::Order)?;
+    let a = Peer::read_hello(Role::Inviter, &codec(), hello).map_err(|_| Error::Mismatch)?;
+    shared::join_start(&codec(), start, a, attempt.own_hello(), &attempt.endpoint()).map_err(
+        |error| {
+            if error == crate::device::Error::Mismatch {
+                Error::Mismatch
+            } else {
+                Error::Invalid
+            }
+        },
     )?;
-    let own = start.field(2)?.encoded() == hello.field(1)?.encoded()
-        && start.field(3)?.bytes()? == attempt.challenge
-        && start.named(Name::Origin)?.text()? == attempt.origin
-        && start.named(Name::Trust)?.encoded() == attempt.trust
-        && start.named(Name::PeerA)?.encoded() == hello.field(2)?.encoded()
-        && start.named(Name::PeerB)?.encoded() == attempt.descriptor;
-    if !own {
-        return Err(Error::Mismatch);
-    }
-    // An add needs a next roster_version within the chain bound.
-    if start.field(10)?.uint()? >= MAX_SUCCESSORS {
-        return Err(Error::Invalid);
-    }
+
     Ok(())
 }
 
@@ -1148,13 +1107,8 @@ fn purpose(form: Form, role: u64, transcript: &[u8]) -> Result<Vec<u8>> {
 
 /// SHA-256 of [commitment purpose, start, B share].
 fn commitment(start: &[u8], share: &Hash) -> Result<Hash> {
-    let bytes = encode_form(Form::PairCommitment, start.len() + 48, |out| {
-        out.array(3)?;
-        out.uint(Form::PairCommitment as u64)?;
-        out.raw(start)?;
-        out.bytes(share)
-    })?;
-    Ok(sha256(&bytes))
+    let mut scratch = vec![0; start.len() + 48];
+    shared::commitment(start, share, &mut scratch).map_err(|_| Error::Commitment)
 }
 
 /// Check [signing proof, service proof] against the peer's descriptor keys.

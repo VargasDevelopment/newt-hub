@@ -5,6 +5,7 @@
 
 pub mod activation;
 pub mod credentials;
+pub mod pairing;
 pub mod seal;
 pub mod trust;
 

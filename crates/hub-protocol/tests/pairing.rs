@@ -312,6 +312,36 @@ fn redeem(
     net.hub.handle(op, bytes, net.now)
 }
 
+#[test]
+fn a_comparison_cannot_confirm_a_changed_transcript_or_the_opposite_role() {
+    use newt_hub_protocol::{
+        crypto::PairingSecret,
+        device::pairing::{Comparison, Role},
+    };
+    let a = PairingSecret::generate(&mut fresh(3)).unwrap();
+    let b = PairingSecret::generate(&mut fresh(4)).unwrap();
+    let a_share = a.public_key();
+    let b_share = b.public_key();
+    let transcript = b"frozen comparison";
+    let a = Comparison::new(a, &b_share, transcript).unwrap();
+    let b = Comparison::new(b, &a_share, transcript).unwrap();
+    assert_eq!(a.digits(), b.digits());
+    let mut scratch = [0; 64];
+    let mac = a.confirm(Role::Inviter, transcript, &mut scratch).unwrap();
+    assert_eq!(
+        b.matches(Role::Inviter, transcript, &mac, &mut scratch),
+        Ok(true)
+    );
+    assert_eq!(
+        b.matches(Role::Joiner, transcript, &mac, &mut scratch),
+        Ok(false)
+    );
+    assert!(
+        a.confirm(Role::Inviter, b"changed comparison", &mut scratch)
+            .is_err()
+    );
+}
+
 // TEST-S5-01. A and B run every step through the Hub relay and compare the
 // same digits. The authority's signed add carries B's wrap; B verifies the
 // chain through the compared checkpoint, opens the wrap and only then saves.
@@ -441,7 +471,11 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
                 .is_err()
         );
         let evidence_request = client::relay(&ATTEMPT, 11, None).unwrap();
-        assert!(client_b.call(&mut net, Operation::Relay, &evidence_request).is_err());
+        assert!(
+            client_b
+                .call(&mut net, Operation::Relay, &evidence_request)
+                .is_err()
+        );
         let active = b.activate(&reply, only(&wrap)).unwrap();
         assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
         assert_eq!(active.roster.verified().unwrap().checkpoint(), head);
