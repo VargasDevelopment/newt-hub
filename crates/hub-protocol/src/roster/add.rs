@@ -3,7 +3,7 @@
 
 use zeroize::Zeroizing;
 
-use super::{Commitment, Error, Member, Result, Row, VerifiedRoster};
+use super::{Checkpoint, Commitment, Error, Member, Result, Row, VerifiedRoster};
 use crate::{
     Encoder,
     crypto::{self, NetworkEntropy, TryCryptoRng, seal_wrap, sha256},
@@ -11,11 +11,11 @@ use crate::{
 };
 
 // The CBOR heads of a four-field tagged array: [tag, ...3 fields].
-const BODY_HEAD: [u8; 2] = [0x84, 3];
+pub(super) const BODY_HEAD: [u8; 2] = [0x84, 3];
 const WRAP_HEAD: [u8; 2] = [0x84, 7];
 const PAYLOAD_LEN: usize = 70;
 const MAX_WRAP_HEADER: usize = 160;
-const SPACE: Error = Error::Wire(crate::Error::Space);
+pub(super) const SPACE: Error = Error::Wire(crate::Error::Space);
 
 pub struct Add<'a> {
     /// The signed body; the authority signs SHA-256 of these bytes.
@@ -24,7 +24,7 @@ pub struct Add<'a> {
 }
 
 impl Row<'_> {
-    fn encode(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
+    pub(super) fn encode(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
         let recovery = self.role == 3;
         out.array(if recovery { 4 } else { 5 })?;
         out.bytes(self.id)?;
@@ -104,8 +104,10 @@ impl VerifiedRoster {
         let core_hash = sha256(&rest[..core_len]);
         let joiner = self.joiner(joiner)?;
         let version = next_version(self.checkpoint.version)?;
-        let wrap =
-            self.seal_joiner_wrap(&joiner, &core_hash, entropy, id_key, content_key, wrap)?;
+        let wrap = self.seal_issued_wrap(
+            &joiner, Checkpoint { version: next_version(self.checkpoint.version)?, ..self.checkpoint },
+            &core_hash, entropy, id_key, content_key, wrap,
+        )?;
         let issued = Commitment {
             id: *joiner.id,
             version,
@@ -141,23 +143,23 @@ impl VerifiedRoster {
         Ok(joiner)
     }
 
-    fn seal_joiner_wrap<'a>(
+    pub(super) fn seal_issued_wrap<'a>(
         &self,
         joiner: &Row<'_>,
+        at: Checkpoint,
         core_hash: &[u8; 32],
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
         id_key: &[u8; 32],
         content_key: &[u8; 32],
         wrap: &'a mut [u8],
     ) -> Result<&'a [u8]> {
-        let at = self.checkpoint;
         let (head, rest) = wrap.split_at_mut_checked(2).ok_or(SPACE)?;
         head.copy_from_slice(&WRAP_HEAD);
         let mut out = Encoder::new(rest);
         out.array(9)?;
         out.uint(Form::WrapHeader as u64)?;
         out.bytes(core_hash)?;
-        out.uint(next_version(at.version)?)?;
+        out.uint(at.version)?;
         out.uint(at.epoch)?;
         out.bytes(&at.collection)?;
         out.uint(1)?;
@@ -199,7 +201,7 @@ impl VerifiedRoster {
     }
 }
 
-fn next_version(version: u64) -> Result<u64> {
+pub(super) fn next_version(version: u64) -> Result<u64> {
     version
         .checked_add(1)
         .filter(|&next| next <= MAX_SUCCESSORS)

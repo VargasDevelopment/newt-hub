@@ -13,6 +13,7 @@ SERVICE = "crates/hub-protocol/src/hub.rs"
 PAIRING = "crates/hub-protocol/src/hub/pairing.rs"
 COMPARISON = "crates/hub-protocol/src/device/pairing.rs"
 ACTIVATION = "crates/hub-protocol/src/device/activation.rs"
+CUTOVER = "crates/hub-protocol/src/hub/cutover.rs"
 BOOTSTRAP = "a_bootstrap_stays_pending_across_cuts_and_cannot_be_enabled_by_a_flag"
 UNCERTAIN = "unconfirmed_bootstrap_writes_require_a_fresh_restore"
 JOINING = "joining_keeps_the_grant_across_cuts_and_cannot_become_pending_without_resealing"
@@ -21,6 +22,10 @@ NO_ENROLLMENT = "expired_files_and_cancelled_attempts_leave_no_enrollment"
 ONE_CONFIRMATION = "one_newt_choosing_same_does_not_release_the_other_confirmation"
 
 CONTROLS = (
+    (CUTOVER, "if !self.authority\n            || intent.field(2)?.bytes()? != self.scope",
+     "if intent.field(2)?.bytes()? != self.scope", "only_the_main_newt_can_freeze_a_removal"),
+    (CUTOVER, "|| staged.digest != fixed(digest)?", "",
+     "removal_rejects_a_changed_later_replacement_without_publishing_earlier_books"),
     (SETUP, "|| invite.collection != tx.setup_collection()?", "",
      "a_first_file_cannot_claim_a_collection_initialized_in_the_meantime"),
     (SETUP, "|| now >= invite.expires", "", NO_ENROLLMENT),
@@ -69,7 +74,7 @@ def check(work, source_path, guard, replacement, test):
         command = [
             "cargo", "test", "--offline", "--locked", "-p", "newt-hub-protocol",
             "--features", "client-crypto,host-verify", "--test",
-            "device" if source_path == ACTIVATION else "pairing",
+            {ACTIVATION: "device", CUTOVER: "hub"}.get(source_path, "pairing"),
             test, "--", "--exact",
         ]
         result = subprocess.run(

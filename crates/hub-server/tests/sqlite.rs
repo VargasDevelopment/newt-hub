@@ -13,7 +13,7 @@ use std::{
 use newt_hub_protocol::hub::{
     self, Hash,
     storage::{
-        Challenge, Collection, Grant, MemoryStorage, Receipt, ReceiptKey, Record, Relay, Scope,
+        Challenge, Collection, Cutover, Grant, MemoryStorage, Receipt, ReceiptKey, Record, Relay, Scope,
         Storage, Transaction,
     },
 };
@@ -196,7 +196,7 @@ fn open_refuses_foreign_or_rebound_databases_unchanged() {
         "tagged",
         "PRAGMA application_id = 7; PRAGMA user_version = 1;",
     );
-    for (name, version) in [("older", 1), ("future", 4)] {
+    for (name, version) in [("older", 1), ("future", 5)] {
         setup(
             name,
             &format!(
@@ -427,6 +427,40 @@ fn sqlite_and_memory_stores_agree() {
 }
 
 #[test]
+fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
+    let dir = Scratch::new();
+    let path = dir.0.join("cutover.sqlite");
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    let (collection, source, _) = old();
+    let (mut frozen, staged, _) = new();
+    let mut frozen = frozen.take().unwrap();
+    frozen.successors.clear();
+    let source = source.unwrap();
+    let staged = staged.unwrap();
+    let cutover = Cutover { intent: [11; 32], core: [12; 32] };
+    store.transaction(|tx| {
+        tx.save_collection(COLLECTION, collection.unwrap())?;
+        tx.save_record(COLLECTION, BOOK, source.clone())?;
+        tx.save_collection(COLLECTION, frozen)?;
+        tx.save_cutover(COLLECTION, Some(cutover))?;
+        tx.retire(COLLECTION, [7; 16])?;
+        tx.stage_record(COLLECTION, BOOK, staged.clone())
+    }).unwrap();
+    drop(store);
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    store.transaction(|tx| {
+        assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
+        assert!(tx.retired(&COLLECTION, &[7; 16])?);
+        assert_eq!(tx.cutover(&COLLECTION)?, Some(cutover));
+        assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source));
+        assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged));
+        tx.save_cutover(COLLECTION, None)?;
+        assert!(tx.staged_record(&COLLECTION, &BOOK)?.is_none());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn a_v2_database_keeps_its_collection_when_setup_tables_are_added() {
     let dir = Scratch::new();
     let path = dir.0.join("old.sqlite");
@@ -438,6 +472,7 @@ fn a_v2_database_keeps_its_collection_when_setup_tables_are_added() {
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
         "DROP TABLE setup_invite; DROP TABLE pending_join; DROP TABLE setup_managed;
+         DROP TABLE cutovers; DROP TABLE retired_devices; DROP TABLE staged_records;
          PRAGMA user_version = 2;",
     )
     .unwrap();

@@ -3,6 +3,7 @@
 //! transactional storage and entropy.
 
 pub mod client;
+mod cutover;
 pub mod pairing;
 mod request;
 mod setup;
@@ -239,6 +240,9 @@ enum Access {
 fn access(tx: &mut impl Transaction, grant: &Grant, now: u64) -> Result<Access> {
     match grant.scope {
         Scope::Device(device) => {
+            if tx.retired(&grant.collection, &device)? {
+                return Err(Error::Refused);
+            }
             let collection = tx.collection(&grant.collection)?.ok_or(Error::Refused)?;
             let chain = verify_chain(&grant.collection, &collection)?;
             let head = chain.last().ok_or(Error::Storage)?;
@@ -532,6 +536,11 @@ impl Context<'_> {
                 state
                     .verify_issued(wraps.iter().copied())
                     .map_err(|_| Error::Refused)?;
+                for device in state.device_ids() {
+                    if tx.retired(&self.scope, device)? {
+                        return Err(Error::Refused);
+                    }
+                }
                 let promotion = setup::promotion(tx, head, &state, self.now)?;
                 let signed = codec().decode(Form::SignedSuccessor, signed)?;
                 let body = signed.field(0)?.view(Form::SignedBody);
@@ -543,33 +552,16 @@ impl Context<'_> {
                     return Err(Error::Refused);
                 }
                 let signed = signed.encoded();
-                // A refusal still commits this transaction for the consumed
-                // challenge, so the wraps are saved only with their head.
-                for wrap in wraps {
-                    let header = codec().decode(Form::Wrap, wrap)?.field(0)?;
-                    let recipient = fixed(header.view(Form::WrapHeader).field(5)?)?;
-                    tx.save_wrap(self.scope, next.head, recipient, wrap.into())?;
-                }
-                // Keep each recipient's current wrap, a carried one under the
-                // head that issued it, and release the wraps this head replaces.
-                for (recipient, version) in head.superseded(&state) {
-                    let issuing = usize::try_from(version)
-                        .ok()
-                        .and_then(|index| self.chain.get(index))
-                        .ok_or(Error::Storage)?
-                        .checkpoint()
-                        .head;
-                    tx.delete_wrap(&self.scope, &issuing, &recipient)?;
-                }
-                let mut collection = self.collection.clone();
-                collection.successors.push(signed.into());
-                tx.save_collection(self.scope, collection)?;
+                self.publish(tx, head, &state, signed, wraps, false)?;
                 if let Some((grant, device)) = promotion {
                     tx.activate_join_grant(&grant, device)?;
                     tx.set_pending_join(None)?;
                 }
                 self.remember(tx, current.epoch, Some(next.head))
             }
+            Request::CutoverBegin(intent, signature) => self.cutover_begin(tx, head, intent, &signature),
+            Request::CutoverStage(intent, envelope) => self.cutover_stage(tx, current, &intent, envelope),
+            Request::CutoverCommit(intent, signed, wraps) => self.cutover_commit(tx, head, &intent, signed, wraps),
             Request::RecordCas(base, envelope) => {
                 self.record_cas(tx, current.epoch, base, envelope)
             }
@@ -590,6 +582,29 @@ impl Context<'_> {
                 self.encode_receipt(&key, receipt)
             }
         }
+    }
+
+    fn publish(
+        &self, tx: &mut impl Transaction, parent: &VerifiedRoster, state: &VerifiedRoster,
+        signed: &[u8], wraps: Vec<&[u8]>, fenced: bool,
+    ) -> Result<()> {
+        let next = state.checkpoint();
+        for wrap in wraps {
+            let header = codec().decode(Form::Wrap, wrap)?.field(0)?;
+            let recipient = fixed(header.view(Form::WrapHeader).field(5)?)?;
+            tx.save_wrap(self.scope, next.head, recipient, wrap.into())?;
+        }
+        // A carried wrap stays under its issuing head. Retire only those
+        // that the new head no longer commits to.
+        for (recipient, version) in parent.superseded(state) {
+            let issuing = usize::try_from(version).ok().and_then(|index| self.chain.get(index))
+                .ok_or(Error::Storage)?.checkpoint().head;
+            tx.delete_wrap(&self.scope, &issuing, &recipient)?;
+        }
+        let mut collection = self.collection.clone();
+        collection.successors.push(signed.into());
+        collection.fenced = fenced;
+        tx.save_collection(self.scope, collection)
     }
 
     /// SPEC-REPLAY-1: fence, current epoch, a same-epoch writer head in the

@@ -1282,3 +1282,186 @@ fn wrap_read_serves_the_devices_own_wrap_from_any_state_in_its_chain() {
     let b = net.device(collection, B, 4);
     assert_eq!(read(&mut net, &b, &added, &B), Ok(vec![0xf6]));
 }
+
+#[test]
+fn only_the_main_newt_can_freeze_a_removal() {
+    let genesis = fixture("genesis");
+    let add = fixture("first-add");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, vec![add.clone()], false);
+    let a = net.device(collection, A, 2);
+    let b = net.device(collection, B, 4);
+    let parent = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap()
+        .advance(&add).unwrap();
+    let core = sha256(parent.remove_core(&B, &mut [0; 2048]).unwrap());
+    let (intent, _) = removal_intent(parent.checkpoint(), &core, &Key::new(1));
+    assert_eq!(b.call(&mut net, Operation::CutoverBegin, &intent), Err(client::Error::Refused));
+    assert!(net.store(|tx| tx.cutover(&collection)).is_none());
+    let (bad_signer, _) = removal_intent(parent.checkpoint(), &core, &Key::new(3));
+    assert_eq!(a.call(&mut net, Operation::CutoverBegin, &bad_signer), Err(client::Error::Refused));
+    assert!(a.call(&mut net, Operation::CutoverBegin, &intent).is_ok());
+    assert_eq!(b.call(&mut net, Operation::RosterList, &[0x80]), Err(client::Error::Refused));
+}
+
+#[test]
+fn removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps() {
+    let genesis = fixture("genesis");
+    let add = fixture("first-add");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, vec![add.clone()], false);
+    let a = net.device(collection, A, 2);
+    let b = net.device(collection, B, 4);
+    let parent = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap()
+        .advance(&add).unwrap();
+    let at = parent.checkpoint();
+    let book = [8; 16];
+    let original = envelope(at, book, 1, None, 0);
+    let source = sha256(&original);
+    let write = client::record_cas(None, &original).unwrap();
+    assert_eq!(a.mutate(&mut net, Operation::RecordCas, &write), Ok(Outcome::Committed(source)));
+    let core = sha256(parent.remove_core(&B, &mut [0; 2048]).unwrap());
+    let (begin, intent) = removal_intent(at, &core, &Key::new(1));
+    let mut intent_bytes = [0; 108];
+    let request = newt_hub_protocol::client::cutover::intent(&at, &core, &mut intent_bytes).unwrap();
+    let signature = Key::new(1).sign_prehash(&intent);
+    let frozen = a.begin_cutover(&mut net, request, &signature).unwrap();
+    assert_eq!(frozen, [newt_hub_protocol::client::cutover::Source { book, revision: 1, digest: source }]);
+    assert_eq!(a.begin_cutover(&mut net, request, &signature).unwrap(), frozen);
+    assert_eq!(net.requests.last(), Some(&begin));
+    assert_eq!(a.mutate(&mut net, Operation::RecordCas, &write), Err(client::Error::Refused));
+    assert_eq!(b.call(&mut net, Operation::RecordRead, &client::record_read(&book)), Err(client::Error::Refused));
+
+    let locator = vector("Locator", 0);
+    let next_key = [0x79; 32];
+    let target = Checkpoint { version: at.version + 1, epoch: at.epoch + 1, ..at };
+    let replacement = client::seal_position(
+        &mut fresh(503), &next_key, &Position {
+            book, revision: 2, predecessor: Some(source), locator: &locator,
+            binding: Binding::Migration { parent: at, target, core },
+        },
+    ).unwrap();
+    let replacement_digest = sha256(&replacement);
+    let manifest = cbor(|out| {
+        out.array(2)?;
+        out.uint(Form::RotationManifest as u64)?;
+        out.array(1)?;
+        out.array(3)?;
+        out.array(3)?;
+        out.bytes(&book)?;
+        out.uint(1)?;
+        out.bytes(&source)?;
+        out.bytes(&replacement_digest)?;
+        out.null()
+    });
+    let empty = cbor(|out| {
+        out.array(2)?;
+        out.uint(Form::RotationManifest as u64)?;
+        out.array(0)
+    });
+    let (omission, omitted_wraps, _) = removal_package(&parent, &empty, &next_key);
+    let bad = client::cutover_commit(&intent, &omission, &omitted_wraps).unwrap();
+    assert_eq!(a.mutate(&mut net, Operation::CutoverCommit, &bad), Err(client::Error::Refused));
+    let (signed, wraps, next) = removal_package(&parent, &manifest, &next_key);
+    let commit = client::cutover_commit(&intent, &signed, &wraps).unwrap();
+    assert_eq!(a.mutate(&mut net, Operation::CutoverCommit, &commit), Err(client::Error::Refused));
+    let stage = client::cutover_stage(&intent, &replacement).unwrap();
+    assert_eq!(a.mutate(&mut net, Operation::CutoverStage, &stage), Ok(Outcome::Committed(replacement_digest)));
+    assert_eq!(a.call(&mut net, Operation::RecordRead, &client::record_read(&book)).unwrap(), original);
+    net.lose_replies = 1;
+    net.faulty = Some(Operation::CutoverCommit);
+    assert_eq!(a.mutate(&mut net, Operation::CutoverCommit, &commit), Ok(Outcome::Committed(next.head)));
+    assert_eq!(a.status(&mut net, Operation::CutoverCommit, &commit), Ok(Outcome::Committed(next.head)));
+    assert!(net.store(|tx| tx.cutover(&collection)).is_none());
+    assert!(net.store(|tx| tx.staged_record(&collection, &book)).is_none());
+    assert_eq!(b.call(&mut net, Operation::WrapRead, &client::wrap_read(&next.head, &A)), Err(client::Error::Refused));
+    assert_eq!(a.call(&mut net, Operation::WrapRead, &client::wrap_read(&next.head, &A)).unwrap(), wraps[0]);
+    let live = a.call(&mut net, Operation::RecordRead, &client::record_read(&book)).unwrap();
+    assert_eq!(live, replacement);
+    let dir = Scratch::new();
+    let roster = DurableRoster::install(&dir.0, &collection, &genesis, &[&add, &signed]).unwrap();
+    assert_eq!(client::open_position(&roster, &next_key, &book, &live).unwrap().locator, locator);
+    assert!(client::open_position(&roster, &[2; 32], &book, &live).is_err());
+}
+
+fn removal_intent(at: Checkpoint, core: &Hash, key: &Key) -> (Vec<u8>, Hash) {
+    let mut bytes = [0; 108];
+    let intent = newt_hub_protocol::client::cutover::intent(&at, core, &mut bytes).unwrap();
+    let digest = sha256(intent);
+    let request = cbor(|out| {
+        out.array(2)?;
+        out.raw(intent)?;
+        out.bytes(&key.sign_prehash(&digest))
+    });
+    (request, digest)
+}
+
+fn removal_package(parent: &VerifiedRoster, manifest: &[u8], key: &Hash) -> (Vec<u8>, Vec<Vec<u8>>, Checkpoint) {
+    use newt_hub_protocol::roster::{MAX_ROTATION_WRAP, signed_successor};
+    let mut buffer = [0; 4096];
+    let mut wraps = [[0; MAX_ROTATION_WRAP]; 1];
+    let removal = parent.remove_device(&B, manifest, &mut fresh(129), &[1; 32], key, &mut buffer, &mut wraps).unwrap();
+    let mut signed = [0; 4096];
+    let signature = Key::new(1).sign_prehash(&sha256(removal.body));
+    let signed = signed_successor(removal.body, &signature, &mut signed).unwrap().to_vec();
+    let next = parent.advance(&signed).unwrap().checkpoint();
+    let wraps = removal.issued().map(<[u8]>::to_vec).collect();
+    (signed, wraps, next)
+}
+
+#[test]
+fn removal_rejects_a_changed_later_replacement_without_publishing_earlier_books() {
+    let genesis = fixture("genesis");
+    let add = fixture("first-add");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, vec![add.clone()], false);
+    let main = net.device(collection, A, 2);
+    let parent = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap()
+        .advance(&add).unwrap();
+    let at = parent.checkpoint();
+    let core = sha256(parent.remove_core(&B, &mut [0; 2048]).unwrap());
+    let (begin, intent) = removal_intent(at, &core, &Key::new(1));
+    let books = [[1; 16], [2; 16]];
+    let places = books.map(|book| envelope(at, book, 1, None, 0));
+    for place in &places {
+        let write = client::record_cas(None, place).unwrap();
+        assert_eq!(main.mutate(&mut net, Operation::RecordCas, &write), Ok(Outcome::Committed(sha256(place))));
+    }
+    main.call(&mut net, Operation::CutoverBegin, &begin).unwrap();
+    let locator = vector("Locator", 0);
+    let key = [0x70; 32];
+    let target = Checkpoint { version: at.version + 1, epoch: at.epoch + 1, ..at };
+    let mut replacements = [[0; 32]; 2];
+    for (index, (book, source)) in books.iter().zip(&places).enumerate() {
+        let replacement = client::seal_position(&mut fresh(129 + index as u64), &key, &Position {
+            book: *book, revision: 2, predecessor: Some(sha256(source)), locator: &locator,
+            binding: Binding::Migration { parent: at, target, core },
+        }).unwrap();
+        let stage = client::cutover_stage(&intent, &replacement).unwrap();
+        replacements[index] = sha256(&replacement);
+        assert_eq!(main.mutate(&mut net, Operation::CutoverStage, &stage), Ok(Outcome::Committed(replacements[index])));
+    }
+    replacements[1][0] ^= 1;
+    let manifest = cbor(|out| {
+        out.array(2)?;
+        out.uint(Form::RotationManifest as u64)?;
+        out.array(books.len())?;
+        for ((book, source), replacement) in books.iter().zip(&places).zip(&replacements) {
+            out.array(3)?;
+            out.array(3)?;
+            out.bytes(book)?;
+            out.uint(1)?;
+            out.bytes(&sha256(source))?;
+            out.bytes(replacement)?;
+            out.null()?;
+        }
+        Ok(())
+    });
+    let (signed, wraps, _) = removal_package(&parent, &manifest, &key);
+    let commit = client::cutover_commit(&intent, &signed, &wraps).unwrap();
+    assert_eq!(main.mutate(&mut net, Operation::CutoverCommit, &commit), Err(client::Error::Refused));
+    for (book, old_place) in books.iter().zip(places) {
+        assert_eq!(main.call(&mut net, Operation::RecordRead, &client::record_read(book)).unwrap(), old_place);
+    }
+    assert!(net.store(|tx| tx.collection(&collection)).unwrap().fenced);
+    assert!(net.store(|tx| tx.cutover(&collection)).is_some());
+}

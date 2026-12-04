@@ -65,6 +65,14 @@ pub struct Record {
     pub envelope: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cutover {
+    pub intent: Hash,
+    pub core: Hash,
+}
+
+pub use crate::client::cutover::Source;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReceiptKey {
     pub grant: Id,
@@ -132,6 +140,14 @@ pub trait Transaction {
     fn record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>>;
     fn record_count(&mut self, collection: &Hash) -> Result<usize>;
     fn save_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()>;
+    /// Live metadata in book-ID order. The write fence keeps it frozen.
+    fn inventory(&mut self, collection: &Hash) -> Result<Vec<Source>>;
+    fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>>;
+    fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()>;
+    fn retired(&mut self, collection: &Hash, device: &Id) -> Result<bool>;
+    fn retire(&mut self, collection: Hash, device: Id) -> Result<()>;
+    fn staged_record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>>;
+    fn stage_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()>;
     fn receipt(&mut self, key: &ReceiptKey) -> Result<Option<Receipt>>;
     /// Discard expired entries and retain at most 256 receipts per collection.
     /// Only committed outcomes are saved.
@@ -151,6 +167,9 @@ pub struct MemoryStorage {
     relays: BTreeMap<Hash, Relay>,
     records: BTreeMap<(Hash, Id), Record>,
     receipts: BTreeMap<ReceiptKey, Receipt>,
+    cutovers: BTreeMap<Hash, Cutover>,
+    retired: BTreeSet<(Hash, Id)>,
+    staged: BTreeMap<(Hash, Id), Record>,
 }
 
 impl Storage for MemoryStorage {
@@ -292,6 +311,44 @@ impl Transaction for MemoryStorage {
 
     fn save_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()> {
         self.records.insert((collection, book), record);
+        Ok(())
+    }
+
+    fn inventory(&mut self, collection: &Hash) -> Result<Vec<Source>> {
+        Ok(self.records.range((*collection, [0; 16])..=(*collection, [255; 16]))
+            .map(|((_, book), record)| Source { book: *book, revision: record.revision, digest: record.digest })
+            .collect())
+    }
+
+    fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>> {
+        Ok(self.cutovers.get(collection).copied())
+    }
+
+    fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()> {
+        if let Some(cutover) = cutover {
+            self.cutovers.insert(collection, cutover);
+        } else {
+            self.cutovers.remove(&collection);
+            self.staged.retain(|(scope, _), _| *scope != collection);
+        }
+        Ok(())
+    }
+
+    fn retired(&mut self, collection: &Hash, device: &Id) -> Result<bool> {
+        Ok(self.retired.contains(&(*collection, *device)))
+    }
+
+    fn retire(&mut self, collection: Hash, device: Id) -> Result<()> {
+        self.retired.insert((collection, device));
+        Ok(())
+    }
+
+    fn staged_record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>> {
+        Ok(self.staged.get(&(*collection, *book)).cloned())
+    }
+
+    fn stage_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()> {
+        self.staged.insert((collection, book), record);
         Ok(())
     }
 

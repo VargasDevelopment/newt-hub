@@ -3,6 +3,7 @@
 //! record is written once, here; `hub::client` adds the host's retries,
 //! durable roster and owned buffers.
 
+pub mod cutover;
 pub mod pairing;
 
 use zeroize::Zeroize;
@@ -103,6 +104,9 @@ pub enum Operation {
     WrapRead = 6,
     RecordRead = 7,
     RecordCas = 8,
+    CutoverBegin = 9,
+    CutoverStage = 10,
+    CutoverCommit = 11,
     MutationStatus = 12,
     RosterList = 17,
     SetupFirst = 19,
@@ -112,7 +116,7 @@ pub enum Operation {
     SetupReconcile = 23,
 }
 
-const ROUTES: [(Operation, &str); 14] = [
+const ROUTES: [(Operation, &str); 17] = [
     (Operation::Challenge, "challenge"),
     (Operation::Relay, "pairing/relay"),
     (Operation::RosterRead, "roster/read"),
@@ -120,6 +124,9 @@ const ROUTES: [(Operation, &str); 14] = [
     (Operation::WrapRead, "wrap/read"),
     (Operation::RecordRead, "record/read"),
     (Operation::RecordCas, "record/cas"),
+    (Operation::CutoverBegin, "cutover/begin"),
+    (Operation::CutoverStage, "cutover/stage"),
+    (Operation::CutoverCommit, "cutover/commit"),
     (Operation::MutationStatus, "mutation/status"),
     (Operation::RosterList, "roster/list"),
     (Operation::SetupFirst, "setup/first"),

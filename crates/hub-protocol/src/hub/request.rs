@@ -31,6 +31,9 @@ pub(super) enum Request<'a> {
     RosterList,
     RecordRead(Id),
     RecordCas(Option<u32>, View<'a>),
+    CutoverBegin(View<'a>, [u8; 64]),
+    CutoverStage(Hash, View<'a>),
+    CutoverCommit(Hash, &'a [u8], Vec<&'a [u8]>),
     MutationStatus(u64, Hash),
 }
 
@@ -60,8 +63,8 @@ impl<'a> Request<'a> {
         use Operation::*;
         let count = match operation {
             RosterList | PairingPending | SetupReconcile => 0,
-            RosterCommit | WrapRead | RecordCas | MutationStatus => 2,
-            Relay => 3,
+            RosterCommit | WrapRead | RecordCas | CutoverBegin | CutoverStage | MutationStatus => 2,
+            Relay | CutoverCommit => 3,
             Challenge | SetupFirst | SetupJoin => return Err(Error::Invalid),
             _ => 1,
         };
@@ -81,13 +84,15 @@ impl<'a> Request<'a> {
             },
             RosterRead => Self::RosterRead(optional(input, |input| Ok(*input.fixed()?))?),
             RosterCommit => {
-                let successor = codec().take(Form::SignedSuccessor, input)?.encoded();
-                // At most one wrap per signed-body commitment.
-                let count = input.array(MAX_DEVICES + 1)?;
-                let wraps = (0..count)
-                    .map(|_| Ok(codec().take(Form::Wrap, input)?.encoded()))
-                    .collect::<Result<_>>()?;
+                let (successor, wraps) = package(input)?;
                 Self::RosterCommit(successor, wraps)
+            }
+            CutoverBegin => Self::CutoverBegin(codec().take(Form::CutoverIntent, input)?, *input.fixed()?),
+            CutoverStage => Self::CutoverStage(*input.fixed()?, codec().take(Form::Envelope, input)?),
+            CutoverCommit => {
+                let intent = *input.fixed()?;
+                let (successor, wraps) = package(input)?;
+                Self::CutoverCommit(intent, successor, wraps)
             }
             WrapRead => Self::WrapRead(*input.fixed()?, *input.fixed()?),
             RecordRead => Self::RecordRead(*input.fixed()?),
@@ -100,7 +105,9 @@ impl<'a> Request<'a> {
             ),
             MutationStatus => {
                 let original = input.uint()?;
-                if original != RosterCommit as u64 && original != RecordCas as u64 {
+                if ![RosterCommit, RecordCas, CutoverBegin, CutoverStage, CutoverCommit]
+                    .iter().any(|op| *op as u64 == original)
+                {
                     return Err(Error::Invalid);
                 }
                 Self::MutationStatus(original, *input.fixed()?)
@@ -108,6 +115,15 @@ impl<'a> Request<'a> {
             Challenge | SetupFirst | SetupJoin => return Err(Error::Invalid),
         })
     }
+}
+
+fn package<'a>(input: &mut Decoder<'a>) -> Result<(&'a [u8], Vec<&'a [u8]>)> {
+    let successor = codec().take(Form::SignedSuccessor, input)?.encoded();
+    let count = input.array(MAX_DEVICES + 1)?;
+    let wraps = (0..count)
+        .map(|_| Ok(codec().take(Form::Wrap, input)?.encoded()))
+        .collect::<Result<_>>()?;
+    Ok((successor, wraps))
 }
 
 pub(super) fn challenge(bytes: &[u8]) -> Result<Id> {

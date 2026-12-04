@@ -124,6 +124,9 @@ fn join(
     if device.named(Name::Role)?.uint()? != 2 {
         return Err(Error::Invalid);
     }
+    if tx.retired(&collection, &fixed(device.named(Name::Id)?)?)? {
+        return Err(Error::Refused);
+    }
     let expires = expiry(now)?;
     tx.save_grant(
         grant,

@@ -7,13 +7,13 @@ use std::{fmt, fs, io, path::Path, time::Duration};
 use newt_hub_protocol::hub::{
     Error, Hash, Id, Result,
     storage::{
-        Challenge, Collection, Grant, Invite, PendingJoin, Receipt, ReceiptKey, Record, Relay,
-        Scope, Storage, Transaction,
+        Challenge, Collection, Cutover, Grant, Invite, PendingJoin, Receipt, ReceiptKey, Record, Relay,
+        Scope, Source, Storage, Transaction,
     },
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 // "NHUB": marks the file as a Hub database before anything changes it.
 const APPLICATION_ID: i64 = 0x4e48_5542;
 // Matches the core's per-collection receipt bound.
@@ -79,6 +79,19 @@ CREATE TABLE setup_managed (
 ) STRICT;
 ";
 
+const CUTOVER_SCHEMA: &str = "
+CREATE TABLE cutovers (
+    collection BLOB PRIMARY KEY, intent BLOB NOT NULL, core BLOB NOT NULL
+) STRICT;
+CREATE TABLE retired_devices (
+    collection BLOB NOT NULL, device BLOB NOT NULL, PRIMARY KEY (collection, device)
+) STRICT;
+CREATE TABLE staged_records (
+    collection BLOB NOT NULL, book BLOB NOT NULL, revision INTEGER NOT NULL,
+    digest BLOB NOT NULL, envelope BLOB NOT NULL, PRIMARY KEY (collection, book)
+) STRICT;
+";
+
 pub struct SqliteStorage {
     connection: Connection,
 }
@@ -129,7 +142,7 @@ fn kind(connection: &Connection) -> rusqlite::Result<Kind> {
     let objects: i64 =
         connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
     Ok(match (read("application_id")?, read("user_version")?) {
-        (APPLICATION_ID, 2 | SCHEMA_VERSION) => Kind::Hub,
+        (APPLICATION_ID, 2..=SCHEMA_VERSION) => Kind::Hub,
         (0, 0) if objects == 0 => Kind::Empty,
         _ => Kind::Foreign,
     })
@@ -178,14 +191,18 @@ impl SqliteStorage {
         // Check again under the write lock: another process may have
         // initialized the file since.
         let setup = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if check(&setup, origin)? {
+        let new = check(&setup, origin)?;
+        let version = setup.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        if new {
             setup.execute_batch(SCHEMA)?;
             setup.execute("INSERT INTO hub (origin) VALUES (?1)", [origin])?;
             setup.pragma_update(None, "application_id", APPLICATION_ID)?;
+        }
+        if version < 3 {
             setup.execute_batch(SETUP_SCHEMA)?;
-            setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else if setup.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 2 {
-            setup.execute_batch(SETUP_SCHEMA)?;
+        }
+        if version < 4 {
+            setup.execute_batch(CUTOVER_SCHEMA)?;
             setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         setup.commit()?;
@@ -635,6 +652,62 @@ impl Transaction for SqliteTx<'_> {
                 ],
             )
             .map_err(storage)?;
+        Ok(())
+    }
+
+    fn inventory(&mut self, collection: &Hash) -> Result<Vec<Source>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT book, revision, digest FROM records WHERE collection = ?1 ORDER BY book",
+        ).map_err(storage)?;
+        statement.query_map([collection], |row| Ok(Source {
+            book: row.get(0)?, revision: row.get(1)?, digest: row.get(2)?,
+        })).and_then(Iterator::collect).map_err(storage)
+    }
+
+    fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>> {
+        self.0.query_row(
+            "SELECT intent, core FROM cutovers WHERE collection = ?1", [collection],
+            |row| Ok(Cutover { intent: row.get(0)?, core: row.get(1)? }),
+        ).optional().map_err(storage)
+    }
+
+    fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()> {
+        if let Some(row) = cutover {
+            self.0.execute(
+                "INSERT INTO cutovers VALUES (?1, ?2, ?3)", params![collection, row.intent, row.core],
+            ).map_err(storage)?;
+        } else {
+            self.0.execute("DELETE FROM staged_records WHERE collection = ?1", [collection]).map_err(storage)?;
+            self.0.execute("DELETE FROM cutovers WHERE collection = ?1", [collection]).map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    fn retired(&mut self, collection: &Hash, device: &Id) -> Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM retired_devices WHERE collection = ?1 AND device = ?2)",
+            params![collection, device], |row| row.get(0),
+        ).map_err(storage)
+    }
+
+    fn retire(&mut self, collection: Hash, device: Id) -> Result<()> {
+        self.0.execute("INSERT OR IGNORE INTO retired_devices VALUES (?1, ?2)", params![collection, device])
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn staged_record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>> {
+        self.0.query_row(
+            "SELECT revision, digest, envelope FROM staged_records WHERE collection = ?1 AND book = ?2",
+            params![collection, book],
+            |row| Ok(Record { revision: row.get(0)?, digest: row.get(1)?, envelope: row.get(2)? }),
+        ).optional().map_err(storage)
+    }
+
+    fn stage_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()> {
+        self.0.execute("INSERT OR REPLACE INTO staged_records VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![collection, book, record.revision, record.digest, record.envelope],
+        ).map_err(storage)?;
         Ok(())
     }
 
