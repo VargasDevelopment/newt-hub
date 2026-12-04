@@ -879,3 +879,38 @@ fn pairing_requests_sign_the_exact_bounded_relay_bytes() {
     assert!(pending(&[0xf6, 0]).is_err());
     assert!(relay_message(&[0x42, 4, 5, 0]).is_err());
 }
+
+#[test]
+fn device_can_publish_reconcile_and_read_the_enrollment_package() {
+    use newt_hub_protocol::client::pairing;
+
+    let successor = vector("SignedSuccessor", 0);
+    let wrap = vector("Wrap", 0);
+    let mut scratch = [0; 4096];
+    let commit = pairing::commit(P256::HOST, &successor, &[&wrap], &mut scratch).unwrap();
+    assert_eq!(commit.operation(), Operation::RosterCommit);
+    let digest = *commit.digest();
+    assert_eq!(
+        digest,
+        sha256(&host::roster_commit(&successor, &[&wrap]).unwrap())
+    );
+
+    let status = pairing::commit_status(&digest, &mut scratch).unwrap();
+    assert_eq!(status.operation(), Operation::MutationStatus);
+    assert_eq!(
+        *status.digest(),
+        sha256(&cbor(|out| {
+            out.array(2)?;
+            out.uint(Operation::RosterCommit as u64)?;
+            out.bytes(&digest)
+        }))
+    );
+
+    let (head, recipient) = ([7; 32], [8; 16]);
+    let read = pairing::read_wrap(&head, &recipient, &mut scratch).unwrap();
+    assert_eq!(read.operation(), Operation::WrapRead);
+    assert_eq!(*read.digest(), sha256(&host::wrap_read(&head, &recipient)));
+    assert_eq!(pairing::wrap(&wrap), Ok(Some(wrap.as_slice())));
+    assert!(pairing::commit(P256::HOST, &[0xf6], &[&wrap], &mut scratch).is_err());
+    assert!(pairing::commit(P256::HOST, &successor, &[&[0xf6]], &mut scratch).is_err());
+}

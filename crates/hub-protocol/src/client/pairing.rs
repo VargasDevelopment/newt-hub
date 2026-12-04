@@ -1,6 +1,10 @@
 //! Caller-buffer encoding for the signed pairing routes.
-use super::{Body, Id, Operation, Result, end};
+use super::{Body, Hash, Id, Operation, Result, codec, end};
 use crate::{Decoder, Encoder};
+use crate::{
+    roster::P256,
+    wire::{Form, MAX_DEVICES},
+};
 
 pub const LAST_STEP: u64 = 11;
 pub const MAX_MESSAGE: usize = 2048;
@@ -70,6 +74,73 @@ pub fn pending(reply: &[u8]) -> Result<Option<Id>> {
 
 pub fn relay_message(reply: &[u8]) -> Result<Option<&[u8]>> {
     optional(reply, |input| Ok(input.bytes(MAX_MESSAGE)?))
+}
+
+/// Publish the signed successor and wraps that the main Newt saved before
+/// sending. The caller keeps this body (or its digest) to reconcile a cut.
+pub fn commit<'a>(
+    p256: P256,
+    successor: &[u8],
+    wraps: &[&[u8]],
+    output: &'a mut [u8],
+) -> Result<Body<'a>> {
+    let codec = p256.codec();
+    codec.validate(Form::SignedSuccessor, successor)?;
+    if wraps.len() > MAX_DEVICES + 1 {
+        return Err(crate::Error::Bound.into());
+    }
+    for wrap in wraps {
+        codec.validate(Form::Wrap, wrap)?;
+    }
+    Body::write(Operation::RosterCommit, output, |out| {
+        write_commit(out, successor, wraps.iter().copied())
+    })
+}
+
+pub(crate) fn write_commit<'a>(
+    out: &mut Encoder<'_>,
+    successor: &[u8],
+    wraps: impl ExactSizeIterator<Item = &'a [u8]>,
+) -> core::result::Result<(), crate::Error> {
+    out.array(2)?;
+    out.raw(successor)?;
+    out.array(wraps.len())?;
+    for wrap in wraps {
+        out.raw(wrap)?;
+    }
+    Ok(())
+}
+
+pub fn commit_status<'a>(commit: &Hash, output: &'a mut [u8]) -> Result<Body<'a>> {
+    Body::write(Operation::MutationStatus, output, |out| {
+        out.array(2)?;
+        out.uint(Operation::RosterCommit as u64)?;
+        out.bytes(commit)
+    })
+}
+
+pub fn read_wrap<'a>(head: &Hash, device: &Id, output: &'a mut [u8]) -> Result<Body<'a>> {
+    Body::write(Operation::WrapRead, output, |out| {
+        write_wrap_read(out, head, device)
+    })
+}
+
+pub(crate) fn write_wrap_read(
+    out: &mut Encoder<'_>,
+    head: &Hash,
+    device: &Id,
+) -> core::result::Result<(), crate::Error> {
+    out.array(2)?;
+    out.bytes(head)?;
+    out.bytes(device)
+}
+
+/// Verify a returned wrap against its roster commitment before opening it.
+pub fn wrap(reply: &[u8]) -> Result<Option<&[u8]>> {
+    if reply == [0xf6] {
+        return Ok(None);
+    }
+    Ok(Some(codec().decode(Form::Wrap, reply)?.encoded()))
 }
 
 fn optional<'a, T>(
