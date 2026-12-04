@@ -40,7 +40,7 @@ pub fn sas_digits(sas: &[u8; 5]) -> Digits {
     [2, 1, 0].map(|group| 1000 + ((bits >> (13 * group)) & 0x1fff) as u16)
 }
 
-pub fn commitment(start: &[u8], share: &Hash, scratch: &mut [u8]) -> Result<Hash, Error> {
+fn commitment(start: &[u8], share: &Hash, scratch: &mut [u8]) -> Result<Hash, Error> {
     let mut out = Encoder::new(scratch);
     out.array(3)?;
     out.uint(Form::PairCommitment as u64)?;
@@ -49,7 +49,7 @@ pub fn commitment(start: &[u8], share: &Hash, scratch: &mut [u8]) -> Result<Hash
     Ok(sha256(out.finish()))
 }
 
-pub fn transcript<'a>(
+fn transcript<'a>(
     start: &[u8],
     commitment: &Hash,
     inviter_share: &Hash,
@@ -63,6 +63,74 @@ pub fn transcript<'a>(
     out.bytes(inviter_share)?;
     out.bytes(joiner_share)?;
     Ok(out.finish())
+}
+
+pub struct ShareSecret(PairingSecret);
+
+impl ShareSecret {
+    pub fn generate(
+        entropy: &mut crate::crypto::NetworkEntropy<impl crate::crypto::TryCryptoRng>,
+    ) -> Result<Self, Error> {
+        Ok(Self(PairingSecret::generate(entropy)?))
+    }
+
+    /// Step 4. The joiner sends its commitment and holds its share.
+    pub fn commit(self, start: &[u8], scratch: &mut [u8]) -> Result<(CommittedShare, Hash), Error> {
+        let public = self.0.public_key();
+        let digest = commitment(start, &public, scratch)?;
+        Ok((self.freeze(Role::Joiner, start, public, digest), digest))
+    }
+
+    /// Step 5. The inviter makes its share available only with a commitment.
+    pub fn answer(self, start: &[u8], digest: Hash) -> (CommittedShare, Hash) {
+        let public = self.0.public_key();
+        (self.freeze(Role::Inviter, start, public, digest), public)
+    }
+
+    fn freeze(self, role: Role, start: &[u8], public: Hash, commitment: Hash) -> CommittedShare {
+        CommittedShare {
+            role,
+            start: sha256(start),
+            public,
+            commitment,
+            secret: self.0,
+        }
+    }
+}
+
+pub struct CommittedShare {
+    role: Role,
+    start: Hash,
+    public: Hash,
+    commitment: Hash,
+    secret: PairingSecret,
+}
+
+impl CommittedShare {
+    /// Step 6. Check the frozen start and commitment before exposing any
+    /// confirmation. The joiner can now send its share.
+    pub fn compare<'a>(
+        self,
+        codec: &crate::wire::Codec<'_>,
+        start: &[u8],
+        peer_share: &Hash,
+        output: &'a mut [u8],
+    ) -> Result<(Comparison, &'a [u8], Hash), Error> {
+        if sha256(start) != self.start {
+            return Err(Error::Mismatch);
+        }
+        let (a, b) = match self.role {
+            Role::Inviter => (&self.public, peer_share),
+            Role::Joiner => (peer_share, &self.public),
+        };
+        if commitment(start, b, output)? != self.commitment {
+            return Err(Error::Mismatch);
+        }
+        let transcript = transcript(start, &self.commitment, a, b, output)?;
+        codec.validate(Form::Transcript, transcript)?;
+        let comparison = Comparison::new(self.secret, peer_share, transcript)?;
+        Ok((comparison, transcript, self.public))
+    }
 }
 
 pub struct Comparison {

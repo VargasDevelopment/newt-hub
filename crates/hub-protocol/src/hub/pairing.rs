@@ -25,9 +25,10 @@ use super::{
 };
 use crate::{
     Decoder,
-    crypto::{NetworkEntropy, PairingSecret, TryCryptoRng, sha256},
+    crypto::{NetworkEntropy, TryCryptoRng, sha256},
     device::pairing::{
-        self as shared, Comparison, EnrollmentWrap, Peer, Possession, PossessionKey, Role,
+        self as shared, CommittedShare, Comparison, EnrollmentWrap, Peer, Possession,
+        PossessionKey, Role, ShareSecret,
     },
     roster::{
         Add, Checkpoint, P256, VerifiedRoster,
@@ -132,13 +133,12 @@ struct Attempt {
     closed: bool,
     steps: [Option<Vec<u8>>; STEPS],
     challenge: Hash,
-    secret: Option<PairingSecret>,
-    share: Hash,
+    secret: Option<ShareSecret>,
+    committed: Option<CommittedShare>,
     origin: String,
     trust: Vec<u8>,
     descriptor: Vec<u8>,
     start: Vec<u8>,
-    commitment: Hash,
     transcript: Vec<u8>,
     comparison: Option<Comparison>,
     confirmed: bool,
@@ -157,20 +157,19 @@ impl Attempt {
             return Err(Error::Mismatch);
         }
         let challenge = *entropy.key().map_err(|_| Error::Crypto)?;
-        let secret = PairingSecret::generate(entropy).map_err(|_| Error::Crypto)?;
+        let secret = ShareSecret::generate(entropy).map_err(|_| Error::Crypto)?;
         Ok(Self {
             role,
             deadline: now.checked_add(RELAY_TTL).ok_or(Error::Invalid)?,
             closed: false,
             steps: Default::default(),
             challenge,
-            share: secret.public_key(),
             secret: Some(secret),
+            committed: None,
             origin: endpoint.origin.into(),
             trust: endpoint.trust.into(),
             descriptor: descriptor.into(),
             start: Vec::new(),
-            commitment: [0; 32],
             transcript: Vec::new(),
             comparison: None,
             confirmed: false,
@@ -222,6 +221,7 @@ impl Attempt {
         if result.is_err() {
             self.closed = true;
             self.secret = None;
+            self.committed = None;
             self.comparison = None;
         }
         result
@@ -273,23 +273,21 @@ impl Attempt {
 
     /// Derive the digits and both confirmation keys from the shared secret,
     /// then forget it. Nothing the peer sends later can change the digits.
-    fn agree(&mut self, peer_share: &Hash) -> Result<()> {
-        let secret = self.secret.take().ok_or(Error::Order)?;
-        let (a, b) = if self.role == ROLE_A {
-            (&self.share, peer_share)
-        } else {
-            (peer_share, &self.share)
-        };
+    fn agree(&mut self, peer_share: &Hash) -> Result<Hash> {
+        let committed = self.committed.take().ok_or(Error::Order)?;
         let mut bytes = vec![0; self.start.len() + 128];
-        let transcript = shared::transcript(&self.start, &self.commitment, a, b, &mut bytes)
-            .map_err(|_| Error::Invalid)?;
-        codec().validate(Form::Transcript, transcript)?;
-        self.comparison =
-            Some(Comparison::new(secret, peer_share, transcript).map_err(|_| Error::Crypto)?);
+        let (comparison, transcript, own_share) = committed
+            .compare(&codec(), &self.start, peer_share, &mut bytes)
+            .map_err(|error| match error {
+                crate::device::Error::Mismatch => Error::Commitment,
+                crate::device::Error::Crypto(_) => Error::Crypto,
+                _ => Error::Invalid,
+            })?;
+        self.comparison = Some(comparison);
         let length = transcript.len();
         bytes.truncate(length);
         self.transcript = bytes;
-        Ok(())
+        Ok(own_share)
     }
 
     fn confirmation_role(&self) -> Role {
@@ -418,15 +416,13 @@ impl<'a, S: Signer> Inviter<'a, S> {
             .receive(step, message, now, |attempt, message| match step {
                 2 => inviter_start(attempt, head, message).map(Some),
                 4 => {
-                    attempt.commitment = read_b32(message)?;
-                    b32(&attempt.share).map(Some)
+                    let secret = attempt.secret.take().ok_or(Error::Order)?;
+                    let (committed, share) = secret.answer(&attempt.start, read_b32(message)?);
+                    attempt.committed = Some(committed);
+                    b32(&share).map(Some)
                 }
                 6 => {
-                    let share = read_b32(message)?;
-                    if commitment(&attempt.start, &share)? != attempt.commitment {
-                        return Err(Error::Commitment);
-                    }
-                    attempt.agree(&share)?;
+                    attempt.agree(&read_b32(message)?)?;
                     Ok(None)
                 }
                 8 => {
@@ -579,13 +575,18 @@ impl<'a, S: Signer> Joiner<'a, S> {
                 }
                 3 => {
                     joiner_start(attempt, message)?;
+                    let secret = attempt.secret.take().ok_or(Error::Order)?;
+                    let mut scratch = vec![0; message.len() + 48];
+                    let (committed, digest) = secret
+                        .commit(message, &mut scratch)
+                        .map_err(|_| Error::Commitment)?;
+                    attempt.committed = Some(committed);
                     attempt.start = message.into();
-                    attempt.commitment = commitment(message, &attempt.share)?;
-                    b32(&attempt.commitment).map(Some)
+                    b32(&digest).map(Some)
                 }
                 5 => {
-                    attempt.agree(&read_b32(message)?)?;
-                    b32(&attempt.share).map(Some)
+                    let share = attempt.agree(&read_b32(message)?)?;
+                    b32(&share).map(Some)
                 }
                 7 => {
                     attempt.check_confirmation(message)?;
@@ -1069,12 +1070,6 @@ fn read_evidence(evidence: &[u8]) -> Result<(View<'_>, [u8; 64])> {
         return Err(Error::Invalid);
     }
     Ok((approval, signature))
-}
-
-/// SHA-256 of [commitment purpose, start, B share].
-fn commitment(start: &[u8], share: &Hash) -> Result<Hash> {
-    let mut scratch = vec![0; start.len() + 48];
-    shared::commitment(start, share, &mut scratch).map_err(|_| Error::Commitment)
 }
 
 /// Check [signing proof, service proof] against the peer's descriptor keys.

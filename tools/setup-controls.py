@@ -10,7 +10,6 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SETUP = "crates/hub-protocol/src/hub/setup.rs"
 SERVICE = "crates/hub-protocol/src/hub.rs"
-PAIRING = "crates/hub-protocol/src/hub/pairing.rs"
 COMPARISON = "crates/hub-protocol/src/device/pairing.rs"
 ACTIVATION = "crates/hub-protocol/src/device/activation.rs"
 BOOTSTRAP = "a_bootstrap_stays_pending_across_cuts_and_cannot_be_enabled_by_a_flag"
@@ -26,8 +25,8 @@ CONTROLS = (
     (SERVICE, "setup::check_hello(&pending, message)?;", "let _ = pending;", ENROLLS),
     (SERVICE, "|| (!authority && tx.setup_managed(&grant.collection)?)", "", ENROLLS),
     (SERVICE, "&& promotion.is_none()", "&& false && promotion.is_none()", NO_ENROLLMENT),
-    (PAIRING, "if commitment(&attempt.start, &share)? != attempt.commitment {",
-     "if false && commitment(&attempt.start, &share)? != attempt.commitment {",
+    (COMPARISON, "if commitment(start, b, output)? != self.commitment {",
+     "if false && commitment(start, b, output)? != self.commitment {",
      "a_relay_that_substitutes_a_message_in_either_direction_is_caught"),
     (COMPARISON, "if sha256(transcript) != self.transcript {",
      "if false && sha256(transcript) != self.transcript {",
