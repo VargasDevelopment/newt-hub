@@ -1937,3 +1937,50 @@ fn joining_must_confirm_its_local_write_before_redeeming() {
         );
     }
 }
+
+#[test]
+fn a_join_replacement_changes_only_the_grant_in_the_joining_domain() {
+    let disk = Shared::default();
+    let mut joiner = credentials(Trust::Pin([0x62; 32]));
+    joiner.checkpoint = BEFORE_JOIN;
+    let mut random = entropy();
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.begin_joining(&mut radio_off(), &mut random, &joiner), Outcome::Saved);
+    drop(device);
+    let mut device = armed(&disk, Fault::CutLost);
+    assert_eq!(
+        device.refresh_joining(&mut Wifi { on: true }, &mut random, &joiner.grant, [8; 16]),
+        Outcome::Refused(Refusal::RadioOn),
+    );
+    assert_eq!(
+        device.refresh_joining(&mut radio_off(), &mut random, &joiner.grant, [0; 16]),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    assert_eq!(
+        device.refresh_joining(&mut radio_off(), &mut random, &joiner.grant, [8; 16]),
+        Outcome::Unconfirmed,
+    );
+    drop(device);
+    let mut device = armed(&disk, Fault::CutLanded);
+    assert_eq!(device.open_joining().unwrap().grant, joiner.grant);
+    assert_eq!(
+        device.refresh_joining(&mut radio_off(), &mut random, &[7; 16], [8; 16]),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    assert_eq!(
+        device.refresh_joining(&mut radio_off(), &mut random, &joiner.grant, [8; 16]),
+        Outcome::Unconfirmed,
+    );
+    assert_eq!(device.open_joining().err(), Some(Refusal::Uncertain));
+    drop(device);
+
+    let mut device = armed(&disk, Fault::None);
+    let current = device.open_joining().unwrap();
+    assert_eq!(current.grant, [8; 16]);
+    assert_eq!(current.device, joiner.device);
+    assert_eq!(current.trust, joiner.trust);
+    assert_eq!(*current.secrets.service, *joiner.secrets.service);
+    assert_eq!(current.checkpoint, BEFORE_JOIN);
+    assert!(current.keys.is_none());
+    assert_eq!(device.open().err(), Some(Refusal::Status));
+}

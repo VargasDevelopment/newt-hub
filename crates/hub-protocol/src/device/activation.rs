@@ -636,6 +636,37 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         })
     }
 
+    /// A fresh file can replace an unused or expired relay grant after the
+    /// caller has tried signed reconciliation at the same pinned Hub.
+    pub fn refresh_joining(
+        &mut self,
+        radio: &mut impl Radio,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        previous: &Id,
+        replacement: Id,
+    ) -> Outcome {
+        match self.known() {
+            Ok(Status::Joining) => {}
+            Ok(_) => return Refusal::Status.into(),
+            Err(refusal) => return refusal.into(),
+        }
+        if let Some(refusal) = self.gate(radio) {
+            return refusal.into();
+        }
+        if replacement == [0; 16] {
+            return Refusal::Attempt.into();
+        }
+        self.seal_and_commit(Status::Joining, |key, sealed, output, plain| {
+            reseal((Status::Joining, Purpose::Joining), key, sealed, entropy, output, plain, |credentials| {
+                if credentials.grant != *previous {
+                    return Err(Refusal::Attempt);
+                }
+                credentials.grant = replacement;
+                Ok(())
+            })
+        })
+    }
+
     /// Called after local Same and the peer's confirmation, before sending
     /// the proof that permits membership. The caller saves the transcript
     /// whose hash this records and verifies it against the pinned Hub reply.
@@ -659,7 +690,7 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
             return Refusal::Attempt.into();
         }
         self.seal_and_commit(Status::Pending { attempt, candidate: None }, |key, sealed, output, plain| {
-            reseal(Status::Joining, key, sealed, entropy, output, plain, |credentials| {
+            reseal((Status::Joining, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
                 if credentials.grant != *grant || credentials.checkpoint != BEFORE_JOIN {
                     return Err(Refusal::Attempt);
                 }
@@ -688,7 +719,7 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
             return refusal.into();
         }
         self.seal_and_commit(Status::Active { enabled: true }, |key, sealed, output, plain| {
-            reseal(Status::Bootstrap, key, sealed, entropy, output, plain, |credentials| {
+            reseal((Status::Bootstrap, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
                 if credentials.grant != *grant || credentials.checkpoint.collection != *confirmed {
                     return Err(Refusal::Attempt);
                 }
@@ -749,7 +780,7 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         }
         let old = current;
         self.seal_and_commit(Status::Active { enabled: true }, |key, sealed, output, plain| {
-            reseal(old, key, sealed, entropy, output, plain, |credentials| {
+            reseal((old, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
                 if checkpoint.collection != credentials.checkpoint.collection {
                     return Err(Refusal::Attempt);
                 }
@@ -803,7 +834,7 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         }
         let old = current;
         self.seal_and_commit(old, |key, sealed, output, plain| {
-            reseal(old, key, sealed, entropy, output, plain, |credentials| {
+            reseal((old, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
                 credentials.trust = approved.0;
                 Ok(())
             })
@@ -954,7 +985,7 @@ fn open_saved<E: From<Refusal>>(
 
 #[inline(never)]
 fn reseal(
-    status: Status,
+    (status, purpose): (Status, Purpose),
     sealing_key: &mut impl SealingKey,
     sealed: &[u8],
     entropy: &mut NetworkEntropy<impl TryCryptoRng>,
@@ -974,7 +1005,7 @@ fn reseal(
     if sealing_key.read(&mut key) != KeyRead::Present {
         return Err(Outcome::Refused(Refusal::Key));
     }
-    seal_credentials(entropy, &key, credentials, Purpose::Credentials, output, scratch)
+    seal_credentials(entropy, &key, credentials, purpose, output, scratch)
 }
 
 #[inline(never)]

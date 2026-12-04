@@ -50,6 +50,8 @@ CONTROLS = (
      "Status::Joining => credentials.keys.is_none(),", JOINING),
     (ACTIVATION, "credentials.grant != *grant || credentials.checkpoint != BEFORE_JOIN",
      "credentials.checkpoint != BEFORE_JOIN", JOINING),
+    (ACTIVATION, "if credentials.grant != *previous {", "if false {",
+     "a_join_replacement_changes_only_the_grant_in_the_joining_domain"),
 )
 
 
