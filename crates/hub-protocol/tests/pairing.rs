@@ -1532,6 +1532,43 @@ fn expired_files_and_cancelled_attempts_leave_no_enrollment() {
 }
 
 #[test]
+fn a_declined_join_revokes_the_old_grant_and_allows_a_new_file() {
+    let (cast, _) = Cast::new();
+    let mut net = Net::new(ORIGIN);
+    let mut token = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(true));
+    redeem(&mut net, true, &token, [8; 16], &cast.genesis).unwrap();
+    let collection = sha256(&cast.genesis);
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    redeem(&mut net, false, &token, ATTEMPT, &cast.b).unwrap();
+    let joining = Client::new(ORIGIN, &cast.trust, ATTEMPT, collection, Key::new(4)).unwrap();
+    let cancel = cbor(|out| {
+        out.array(1)?;
+        out.bytes(&ATTEMPT)
+    });
+    assert_eq!(
+        joining.call(&mut net, Operation::PairingCancel, &cancel),
+        Ok(vec![0xf6])
+    );
+    assert!(
+        joining
+            .call(&mut net, Operation::SetupReconcile, &[0x80])
+            .is_err()
+    );
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    let replacement = [7; 16];
+    assert_eq!(
+        redeem(&mut net, false, &token, replacement, &cast.b),
+        Ok(cbor(|out| out.bytes(&collection))),
+    );
+    let next = Client::new(ORIGIN, &cast.trust, replacement, collection, Key::new(4)).unwrap();
+    assert!(
+        next.call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .is_err()
+    );
+}
+
+#[test]
 fn a_first_file_cannot_claim_a_collection_initialized_in_the_meantime() {
     let (cast, _) = Cast::new();
     let mut net = Net::new(ORIGIN);

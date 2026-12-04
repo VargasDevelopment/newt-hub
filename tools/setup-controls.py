@@ -25,6 +25,8 @@ CONTROLS = (
      "a_first_file_cannot_claim_a_collection_initialized_in_the_meantime"),
     (SETUP, "|| now >= invite.expires", "", NO_ENROLLMENT),
     (SETUP, "tx.set_invite(None)?;", "", NO_ENROLLMENT),
+    (SETUP, "relay.expires = now;", "",
+     "a_declined_join_revokes_the_old_grant_and_allows_a_new_file"),
     (SERVICE, "setup::check_hello(&pending, message)?;", "let _ = pending;", ENROLLS),
     (SERVICE, "|| (!authority && tx.setup_managed(&grant.collection)?)", "", ENROLLS),
     (SERVICE, "&& promotion.is_none()", "&& false && promotion.is_none()", NO_ENROLLMENT),
