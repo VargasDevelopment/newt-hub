@@ -4,10 +4,12 @@
 
 mod config;
 mod serve;
+mod setup;
 pub mod sqlite;
 
 pub use config::{Config, Deadlines, USAGE};
 pub use serve::{Instance, StartError};
+pub use setup::add_a_newt;
 
 use newt_hub_protocol::hub::{self, Entropy};
 

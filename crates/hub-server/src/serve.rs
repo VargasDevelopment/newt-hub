@@ -107,7 +107,7 @@ impl Instance {
         if !valid_origin(&config.origin) {
             return Err(StartError::Origin);
         }
-        let acceptor = TlsAcceptor::from(Arc::new(tls(config)?));
+        let acceptor = TlsAcceptor::from(Arc::new(tls(config)?.0));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -158,13 +158,20 @@ impl Drop for Instance {
     }
 }
 
-fn tls(config: &Config) -> Result<ServerConfig, StartError> {
+pub(crate) fn tls(config: &Config) -> Result<(ServerConfig, hub::Hash), StartError> {
     let failed = |path: &Path, error: &dyn fmt::Display| {
         StartError::Tls(format!("{}: {error}", path.display()))
     };
     let chain = CertificateDer::pem_file_iter(&config.certificate)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|error| failed(&config.certificate, &error))?;
+    use tokio_rustls::rustls::server::ParsedCertificate;
+    let leaf = chain
+        .first()
+        .ok_or_else(|| StartError::Tls("certificate chain is empty".into()))?;
+    let leaf =
+        ParsedCertificate::try_from(leaf).map_err(|error| failed(&config.certificate, &error))?;
+    let pin = newt_hub_protocol::crypto::sha256(leaf.subject_public_key_info().as_ref());
     let key = PrivateKeyDer::from_pem_file(&config.private_key)
         .map_err(|error| failed(&config.private_key, &error))?;
     let mut server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -172,7 +179,7 @@ fn tls(config: &Config) -> Result<ServerConfig, StartError> {
         .and_then(|builder| builder.with_no_client_auth().with_single_cert(chain, key))
         .map_err(|error| failed(&config.certificate, &error))?;
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(server)
+    Ok((server, pin))
 }
 
 fn worker(

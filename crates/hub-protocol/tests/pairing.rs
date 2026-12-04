@@ -294,6 +294,24 @@ fn digits_match_the_independent_sas_vector() {
     assert_eq!(sas_digits(&[0xff; 5]), [9191; 3]);
 }
 
+fn redeem(
+    net: &mut Net,
+    first: bool,
+    token: &Hash,
+    grant: Id,
+    payload: &[u8],
+) -> newt_hub_protocol::hub::Result<Vec<u8>> {
+    let mut request = [0; 512];
+    let bytes =
+        newt_hub_protocol::client::setup_request(token, &grant, payload, &mut request).unwrap();
+    let op = if first {
+        Operation::SetupFirst
+    } else {
+        Operation::SetupJoin
+    };
+    net.hub.handle(op, bytes, net.now)
+}
+
 // TEST-S5-01. A and B run every step through the Hub relay and compare the
 // same digits. The authority's signed add carries B's wrap; B verifies the
 // chain through the compared checkpoint, opens the wrap and only then saves.
@@ -301,18 +319,67 @@ fn digits_match_the_independent_sas_vector() {
 fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpoint() {
     let (cast, mut roster) = Cast::new();
     let mut net = Net::new(ORIGIN);
-    let collection = net.hub.install_collection(&cast.genesis).unwrap();
-    let client_a = net.device(collection, A, 2);
+    let collection = sha256(&cast.genesis);
+    let main_grant = [8; 16];
+    let mut first = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut first, net.now), Ok(true));
+    redeem(&mut net, true, &first, main_grant, &cast.genesis).unwrap();
+    let client_a = Client::new(ORIGIN, &cast.trust, main_grant, collection, Key::new(2)).unwrap();
+    let mut join = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut join, net.now), Ok(false));
+    // Lose the setup response. The saved grant and service key suffice to
+    // learn the collection, without sending the redeemed invite again.
+    drop(redeem(&mut net, false, &join, ATTEMPT, &cast.b).unwrap());
+    let provisional = Client::new(ORIGIN, &cast.trust, ATTEMPT, [0; 32], Key::new(4)).unwrap();
+    assert_eq!(
+        provisional
+            .call(&mut net, Operation::SetupReconcile, &[0x80])
+            .unwrap(),
+        cbor(|out| out.bytes(&collection))
+    );
+    let other_key = Client::new(ORIGIN, &cast.trust, ATTEMPT, [0; 32], Key::new(6)).unwrap();
+    assert!(
+        other_key
+            .call(&mut net, Operation::SetupReconcile, &[0x80])
+            .is_err()
+    );
+    assert_eq!(
+        redeem(&mut net, false, &join, [6; 16], &cast.b),
+        Err(newt_hub_protocol::hub::Error::Refused)
+    );
+    assert_eq!(
+        client_a
+            .call(&mut net, Operation::PairingPending, &[0x80])
+            .unwrap(),
+        cbor(|out| out.bytes(&ATTEMPT))
+    );
+    let client_b = Client::new(ORIGIN, &cast.trust, ATTEMPT, collection, Key::new(4)).unwrap();
     let dir_b;
     {
         let (mut a, hello, mut b) = cast.readers(&roster, 1);
         dir_b = cast.b_dir();
         put(&mut net, &client_a, 1, &hello);
-        let grant = net
-            .hub
-            .issue_pairing_grant(collection, ATTEMPT, cast.keys[3].public(), net.now)
-            .unwrap();
-        let client_b = Client::new(ORIGIN, &cast.trust, grant, collection, Key::new(4)).unwrap();
+        assert!(
+            client_b
+                .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+                .is_err()
+        );
+        let next = b.receive(1, &hello, net.now).unwrap().unwrap();
+        let foreign_device = descriptor(C, &Key::new(5), &Key::new(6), C_WRAP_PUBLIC);
+        let foreign_hello = cbor(|out| {
+            out.array(4)?;
+            out.uint(Form::PairingHello as u64)?;
+            out.uint(2)?;
+            out.bytes(&[4; 32])?;
+            out.raw(&foreign_device)
+        });
+        let invalid_step = client::relay(&ATTEMPT, 2, Some(&foreign_hello)).unwrap();
+        assert!(
+            client_b
+                .call(&mut net, Operation::Relay, &invalid_step)
+                .is_err()
+        );
+        assert_eq!(b.receive(1, &hello, net.now), Ok(Some(next)));
         // Each writer polls the previous step, then writes its own.
         for step in 1..=11 {
             let joiner_reads = step % 2 == 1;
@@ -357,7 +424,24 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
         let head = publish(&mut net, &client_a, &mut roster);
 
         // The Hub now lists B, so B can hold a device grant and read its wrap.
-        let (reply, wrap) = fetch(&mut net, collection, B, 4, &head.head);
+        let reply = client_b
+            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .unwrap();
+        let wrap = client_b
+            .call(
+                &mut net,
+                Operation::WrapRead,
+                &client::wrap_read(&head.head, &B),
+            )
+            .unwrap();
+        let wrap = client::wrap(&wrap).unwrap().unwrap();
+        assert!(
+            client_b
+                .call(&mut net, Operation::PairingPending, &[0x80])
+                .is_err()
+        );
+        let evidence_request = client::relay(&ATTEMPT, 11, None).unwrap();
+        assert!(client_b.call(&mut net, Operation::Relay, &evidence_request).is_err());
         let active = b.activate(&reply, only(&wrap)).unwrap();
         assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
         assert_eq!(active.roster.verified().unwrap().checkpoint(), head);
@@ -1279,4 +1363,96 @@ fn a_contender_cannot_join_an_attempt_bound_to_another_joiner() {
         );
         assert_eq!(&get(&mut net, &client_a, 2), first.1);
     }
+}
+
+#[test]
+fn expired_files_and_cancelled_attempts_leave_no_enrollment() {
+    use newt_hub_protocol::hub::Error::Refused;
+    let (cast, _) = Cast::new();
+    let mut net = Net::new(ORIGIN);
+    let mut first = [0; 32];
+    let main = [8; 16];
+    assert_eq!(net.hub.new_invite(&mut first, net.now), Ok(true));
+    net.now += RELAY_TTL;
+    assert_eq!(
+        redeem(&mut net, true, &first, main, &cast.genesis),
+        Err(Refused)
+    );
+
+    assert_eq!(net.hub.new_invite(&mut first, net.now), Ok(true));
+    redeem(&mut net, true, &first, main, &cast.genesis).unwrap();
+    let collection = sha256(&cast.genesis);
+    let a = Client::new(ORIGIN, &cast.trust, main, collection, Key::new(2)).unwrap();
+    let b = Client::new(ORIGIN, &cast.trust, ATTEMPT, collection, Key::new(4)).unwrap();
+    let mut token = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    assert_eq!(
+        redeem(&mut net, true, &token, [5; 16], &cast.genesis),
+        Err(Refused)
+    );
+    net.now += RELAY_TTL;
+    assert_eq!(
+        redeem(&mut net, false, &token, ATTEMPT, &cast.b),
+        Err(Refused)
+    );
+
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    redeem(&mut net, false, &token, ATTEMPT, &cast.b).unwrap();
+    let commit = client::roster_commit(&fixture("first-add"), &[fixture("first-wrap")]).unwrap();
+    // Even a validly signed roster child cannot bypass comparison on a
+    // collection set up through the invite command.
+    assert!(
+        a.mutate(&mut net, Operation::RosterCommit, &commit)
+            .is_err()
+    );
+    assert!(
+        b.call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .is_err()
+    );
+    let cancel = cbor(|out| {
+        out.array(1)?;
+        out.bytes(&ATTEMPT)
+    });
+    a.call(&mut net, Operation::PairingCancel, &cancel).unwrap();
+    assert_eq!(
+        a.call(&mut net, Operation::PairingPending, &[0x80]),
+        Ok(vec![0xf6])
+    );
+    assert!(
+        a.mutate(&mut net, Operation::RosterCommit, &commit)
+            .is_err()
+    );
+    assert!(
+        b.call(
+            &mut net,
+            Operation::WrapRead,
+            &client::wrap_read(&collection, &B)
+        )
+        .is_err()
+    );
+    assert_eq!(
+        a.call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .unwrap(),
+        chain(&cast.genesis, &[])
+    );
+    assert_eq!(
+        redeem(&mut net, false, &token, [5; 16], &cast.b),
+        Err(Refused)
+    );
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+}
+
+#[test]
+fn a_first_file_cannot_claim_a_collection_initialized_in_the_meantime() {
+    let (cast, _) = Cast::new();
+    let mut net = Net::new(ORIGIN);
+    let mut token = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(true));
+    net.hub
+        .install_collection(&fixture("other-genesis"))
+        .unwrap();
+    assert_eq!(
+        redeem(&mut net, true, &token, [5; 16], &cast.genesis),
+        Err(newt_hub_protocol::hub::Error::Refused)
+    );
 }

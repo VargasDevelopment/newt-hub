@@ -436,3 +436,64 @@ fn failed_starts_leave_no_database() {
     assert!(Instance::start(&good).is_ok());
     assert!(good.database.exists());
 }
+
+#[test]
+fn a_first_file_claims_one_empty_collection_across_concurrent_https_requests() {
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HUB_A.1]);
+    let config = config(&dir.0, HUB_A);
+    let instance = Instance::start(&config).unwrap();
+    let address = instance.address();
+    let setup = dir.0.join("newt-sync.txt");
+    newt_hub_server::add_a_newt(&config, &setup).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&setup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(newt_hub_server::add_a_newt(&config, &setup).is_err());
+    let text = std::fs::read_to_string(&setup).unwrap();
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(&lines[..3], &["newt-sync 1", "first", HUB_A.0]);
+    assert_eq!(lines[3].len(), 64);
+    let token =
+        std::array::from_fn(|i| u8::from_str_radix(&lines[4][2 * i..2 * i + 2], 16).unwrap());
+    let ca = dir.0.join("ca.pem");
+    let start = Barrier::new(2);
+    let results = thread::scope(|scope| {
+        let claim = |n, fixture_name| {
+            let mut net = Https::new(address, HUB_A.1, &ca);
+            let genesis = fixture(fixture_name);
+            let mut scratch = [0; 512];
+            let request =
+                newt_hub_protocol::client::setup_request(&token, &[n; 16], &genesis, &mut scratch)
+                    .unwrap();
+            start.wait();
+            net.send("setup/first", &["application/cbor"], request.to_vec())
+                .unwrap()
+                .0
+        };
+        let a = scope.spawn(move || claim(20, "genesis"));
+        let b = scope.spawn(move || claim(21, "other-genesis"));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|&&status| status == StatusCode::OK)
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|&&status| status == StatusCode::FORBIDDEN)
+            .count(),
+        1
+    );
+
+    let join = dir.0.join("join.txt");
+    newt_hub_server::add_a_newt(&config, &join).unwrap();
+    let text = std::fs::read_to_string(join).unwrap();
+    assert_eq!(text.lines().nth(1), Some("join"));
+}

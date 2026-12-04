@@ -85,7 +85,7 @@ fn tls_pair() -> Tls {
         .with_root_certificates(roots)
         .with_no_client_auth();
     Tls {
-        acceptor: TlsAcceptor::from(Arc::new(tls(&config).unwrap())),
+        acceptor: TlsAcceptor::from(Arc::new(tls(&config).unwrap().0)),
         connector: TlsConnector::from(Arc::new(client)),
         _dir: dir,
     }

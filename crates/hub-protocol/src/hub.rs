@@ -5,13 +5,14 @@
 pub mod client;
 pub mod pairing;
 mod request;
+mod setup;
 pub mod storage;
 pub mod sync;
 
 use std::{string::String, vec, vec::Vec};
 
 use crate::{
-    Encoder,
+    Decoder, Encoder,
     crypto::sha256,
     roster::{P256, VerifiedRoster},
     verify::{p256_point, p256_prehash},
@@ -150,6 +151,9 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         if body.len() > MAX_BODY {
             return Err(Error::Invalid);
         }
+        if matches!(operation, Operation::SetupFirst | Operation::SetupJoin) {
+            return self.redeem(operation == Operation::SetupFirst, body, now);
+        }
         if operation == Operation::Challenge {
             let id = request::challenge(body)?;
             let entropy = &mut self.entropy;
@@ -277,6 +281,7 @@ fn serve(
     request: Request<'_>,
 ) -> Result<Vec<u8>> {
     match (access(tx, grant, now)?, request) {
+        (_, Request::SetupReconcile) => encode(34, |out| out.bytes(&grant.collection)),
         (
             Access::Pairing(granted),
             Request::Relay {
@@ -285,20 +290,39 @@ fn serve(
                 message,
             },
         ) if granted == attempt => relay(tx, grant.collection, true, attempt, step, message, now),
+        (Access::Pairing(granted), Request::PairingCancel(attempt)) if granted == attempt => {
+            setup::cancel(tx, grant.collection, attempt, now)
+        }
         (Access::Pairing(_), _) => Err(Error::Refused),
         (
-            Access::Device { collection, .. },
+            Access::Device {
+                authority,
+                collection,
+                ..
+            },
             Request::Relay {
                 attempt,
                 step,
                 message,
             },
         ) => {
-            if collection.fenced {
+            if collection.fenced || (!authority && tx.setup_managed(&grant.collection)?) {
                 return Err(Error::Refused);
             }
             relay(tx, grant.collection, false, attempt, step, message, now)
         }
+        (
+            Access::Device {
+                authority: true, ..
+            },
+            Request::PairingCancel(attempt),
+        ) => setup::cancel(tx, grant.collection, attempt, now),
+        (
+            Access::Device {
+                authority: true, ..
+            },
+            Request::PairingPending,
+        ) => setup::pending(tx, grant.collection, now),
         (
             Access::Device {
                 device,
@@ -353,6 +377,14 @@ fn relay(
             None => Ok(vec![0xf6]),
         };
     };
+    if joiner
+        && step == 2
+        && let Some(pending) = tx
+            .pending_join()?
+            .filter(|join| join.collection == collection && join.grant == attempt)
+    {
+        setup::check_hello(&pending, message)?;
+    }
     if step.is_multiple_of(2) != joiner {
         return Err(Error::Refused);
     }
@@ -393,7 +425,10 @@ impl Context<'_> {
         let head = self.chain.last().ok_or(Error::Storage)?;
         let current = head.checkpoint();
         match request {
-            Request::Relay { .. } => Err(Error::Refused),
+            Request::Relay { .. }
+            | Request::PairingPending
+            | Request::PairingCancel(_)
+            | Request::SetupReconcile => Err(Error::Refused),
             Request::RosterRead(after) => {
                 let from = match after {
                     None => 0,
@@ -497,6 +532,17 @@ impl Context<'_> {
                 state
                     .verify_issued(wraps.iter().copied())
                     .map_err(|_| Error::Refused)?;
+                let promotion = setup::promotion(tx, head, &state, self.now)?;
+                let signed = codec().decode(Form::SignedSuccessor, signed)?;
+                let body = signed.field(0)?.view(Form::SignedBody);
+                let core = body.field(0)?.view(Form::Core);
+                if core.field(4)?.uint()? == 1
+                    && promotion.is_none()
+                    && tx.setup_managed(&self.scope)?
+                {
+                    return Err(Error::Refused);
+                }
+                let signed = signed.encoded();
                 // A refusal still commits this transaction for the consumed
                 // challenge, so the wraps are saved only with their head.
                 for wrap in wraps {
@@ -518,6 +564,10 @@ impl Context<'_> {
                 let mut collection = self.collection.clone();
                 collection.successors.push(signed.into());
                 tx.save_collection(self.scope, collection)?;
+                if let Some((grant, device)) = promotion {
+                    tx.activate_join_grant(&grant, device)?;
+                    tx.set_pending_join(None)?;
+                }
                 self.remember(tx, current.epoch, Some(next.head))
             }
             Request::RecordCas(base, envelope) => {

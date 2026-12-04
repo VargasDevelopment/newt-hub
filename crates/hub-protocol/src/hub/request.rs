@@ -16,6 +16,9 @@ pub(super) struct Signed<'a> {
 }
 
 pub(super) enum Request<'a> {
+    PairingPending,
+    SetupReconcile,
+    PairingCancel(Id),
     Relay {
         attempt: Id,
         step: usize,
@@ -56,15 +59,18 @@ impl<'a> Request<'a> {
     fn decode(operation: Operation, input: &mut Decoder<'a>) -> Result<Self> {
         use Operation::*;
         let count = match operation {
-            RosterList => 0,
+            RosterList | PairingPending | SetupReconcile => 0,
             RosterCommit | WrapRead | RecordCas | MutationStatus => 2,
             Relay => 3,
-            Challenge => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin => return Err(Error::Invalid),
             _ => 1,
         };
         array(input, count)?;
         Ok(match operation {
             RosterList => Self::RosterList,
+            PairingPending => Self::PairingPending,
+            SetupReconcile => Self::SetupReconcile,
+            PairingCancel => Self::PairingCancel(*input.fixed()?),
             Relay => Self::Relay {
                 attempt: *input.fixed()?,
                 step: match input.uint()? {
@@ -99,7 +105,7 @@ impl<'a> Request<'a> {
                 }
                 Self::MutationStatus(original, *input.fixed()?)
             }
-            Challenge => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin => return Err(Error::Invalid),
         })
     }
 }

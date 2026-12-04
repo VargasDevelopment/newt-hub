@@ -141,7 +141,7 @@ const MAYBE_HASH: Field = Nullable(&HASH);
 const TRUST: Field = Choice(CaTrust, PinTrust);
 const ORIGIN: Field = Text(Origin);
 const TEXT: Field = Text(Exact);
-const OPERATION: Field = Uint(1, 18);
+const OPERATION: Field = Uint(1, 23);
 // Drop loss reasons: 1 missing, 2 corrupt.
 const REASON: Field = Uint(1, 2);
 

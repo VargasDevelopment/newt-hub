@@ -103,9 +103,14 @@ pub enum Operation {
     RecordCas = 8,
     MutationStatus = 12,
     RosterList = 17,
+    SetupFirst = 19,
+    SetupJoin = 20,
+    PairingPending = 21,
+    PairingCancel = 22,
+    SetupReconcile = 23,
 }
 
-const ROUTES: [(Operation, &str); 9] = [
+const ROUTES: [(Operation, &str); 14] = [
     (Operation::Challenge, "challenge"),
     (Operation::Relay, "pairing/relay"),
     (Operation::RosterRead, "roster/read"),
@@ -115,6 +120,11 @@ const ROUTES: [(Operation, &str); 9] = [
     (Operation::RecordCas, "record/cas"),
     (Operation::MutationStatus, "mutation/status"),
     (Operation::RosterList, "roster/list"),
+    (Operation::SetupFirst, "setup/first"),
+    (Operation::SetupJoin, "setup/join"),
+    (Operation::PairingPending, "pairing/pending"),
+    (Operation::PairingCancel, "pairing/cancel"),
+    (Operation::SetupReconcile, "setup/reconcile"),
 ];
 
 impl Operation {
@@ -133,8 +143,25 @@ impl Operation {
     }
 }
 
+/// A setup redemption sent only over independently pinned HTTPS. The ID
+/// must come from fresh reader entropy and be saved before redemption.
+pub fn setup_request<'a>(
+    invite: &Hash,
+    grant: &Id,
+    genesis_or_device: &[u8],
+    output: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    let mut out = Encoder::new(output);
+    out.array(3)?;
+    out.bytes(invite)?;
+    out.bytes(grant)?;
+    out.raw(genesis_or_device)?;
+    Ok(out.finish())
+}
+
 /// Canonical service-proof preimage. The request digest covers the exact
-/// inner request array.
+/// inner request array. Setup reconciliation is the sole signed operation
+/// that uses null for the collection, since the reader may not know it yet.
 pub fn service_proof<'o>(
     service: &Service<'_>,
     operation: Operation,
@@ -149,7 +176,11 @@ pub fn service_proof<'o>(
         out.uint(1)?;
         out.text(service.origin)?;
         out.bytes(service.grant)?;
-        out.bytes(service.collection)?;
+        if operation == Operation::SetupReconcile {
+            out.null()?;
+        } else {
+            out.bytes(service.collection)?;
+        }
         out.uint(operation as u64)?;
         out.bytes(challenge)?;
         out.bytes(request_digest)

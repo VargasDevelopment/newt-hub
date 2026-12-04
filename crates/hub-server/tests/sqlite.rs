@@ -196,7 +196,7 @@ fn open_refuses_foreign_or_rebound_databases_unchanged() {
         "tagged",
         "PRAGMA application_id = 7; PRAGMA user_version = 1;",
     );
-    for (name, version) in [("older", 1), ("future", 3)] {
+    for (name, version) in [("older", 1), ("future", 4)] {
         setup(
             name,
             &format!(
@@ -424,4 +424,32 @@ fn sqlite_and_memory_stores_agree() {
     assert_eq!(failed, ["Err(Entropy)"]);
     assert!(expected[7].starts_with("Ok(\"266 "), "{}", expected[7]);
     assert_eq!(script(&mut sqlite), expected);
+}
+
+#[test]
+fn a_v2_database_keeps_its_collection_when_setup_tables_are_added() {
+    let dir = Scratch::new();
+    let path = dir.0.join("old.sqlite");
+    let input = old();
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    store.transaction(|tx| write(tx, input)).unwrap();
+    drop(store);
+    let before = read(&path);
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "DROP TABLE setup_invite; DROP TABLE pending_join; DROP TABLE setup_managed;
+         PRAGMA user_version = 2;",
+    )
+    .unwrap();
+    drop(old);
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    store
+        .transaction(|tx| {
+            assert!(tx.setup_collection()?.is_some());
+            assert!(tx.invite()?.is_none());
+            assert!(tx.pending_join()?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert!(read(&path) == before);
 }

@@ -1,0 +1,63 @@
+use std::{
+    fs::OpenOptions,
+    io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use newt_hub_protocol::hub::{self, Hub};
+
+use crate::{Config, SystemEntropy, serve, sqlite::SqliteStorage};
+
+/// Write the setup file on the Hub, independently of the network listener.
+/// Its private access mode is set before any credential bytes are written.
+pub fn add_a_newt(config: &Config, destination: &Path) -> Result<(), String> {
+    if !hub::valid_origin(&config.origin) {
+        return Err("Use a canonical HTTPS origin.".into());
+    }
+    let (_, pin) = serve::tls(config).map_err(|error| error.to_string())?;
+    let store =
+        SqliteStorage::open(&config.database, &config.origin).map_err(|error| error.to_string())?;
+    let mut hub =
+        Hub::new(&config.origin, store, SystemEntropy).map_err(|_| "Could not open Hub setup.")?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "Check the Hub clock.")?
+        .as_secs();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)
+        .map_err(|error| error.to_string())?;
+    let mut token = [0; 32];
+    let result = hub
+        .new_invite(&mut token, now)
+        .map_err(|error| match error {
+            hub::Error::Refused => {
+                "There is an enrollment in progress or this Hub has multiple collections.".into()
+            }
+            _ => "Could not issue a setup file.".into(),
+        })
+        .and_then(|first| {
+            let purpose = if first { "first" } else { "join" };
+            writeln!(file, "newt-sync 1\n{purpose}\n{}", config.origin)
+                .and_then(|()| hex_line(&mut file, &pin))
+                .and_then(|()| hex_line(&mut file, &token))
+                .and_then(|()| file.sync_all())
+                .map_err(|error| error.to_string())
+        });
+    if result.is_err() {
+        drop(file);
+        std::fs::remove_file(destination).map_err(|error| error.to_string())?;
+    }
+    result
+}
+
+fn hex_line(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    for byte in bytes {
+        write!(output, "{byte:02x}")?;
+    }
+    writeln!(output)
+}

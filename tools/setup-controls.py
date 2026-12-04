@@ -1,0 +1,67 @@
+"""Prove the private onboarding tests notice missing protocol guards."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SETUP = "crates/hub-protocol/src/hub/setup.rs"
+SERVICE = "crates/hub-protocol/src/hub.rs"
+PAIRING = "crates/hub-protocol/src/hub/pairing.rs"
+ENROLLS = "readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpoint"
+NO_ENROLLMENT = "expired_files_and_cancelled_attempts_leave_no_enrollment"
+
+CONTROLS = (
+    (SETUP, "|| invite.collection != tx.setup_collection()?", "",
+     "a_first_file_cannot_claim_a_collection_initialized_in_the_meantime"),
+    (SETUP, "|| now >= invite.expires", "", NO_ENROLLMENT),
+    (SETUP, "tx.set_invite(None)?;", "", NO_ENROLLMENT),
+    (SERVICE, "setup::check_hello(&pending, message)?;", "let _ = pending;", ENROLLS),
+    (SERVICE, "|| (!authority && tx.setup_managed(&grant.collection)?)", "", ENROLLS),
+    (SERVICE, "&& promotion.is_none()", "&& false && promotion.is_none()", NO_ENROLLMENT),
+    (PAIRING, "if commitment(&attempt.start, &share)? != attempt.commitment {",
+     "if false && commitment(&attempt.start, &share)? != attempt.commitment {",
+     "a_relay_that_substitutes_a_message_in_either_direction_is_caught"),
+)
+
+
+def check(work, source_path, guard, replacement, test):
+    path = work / source_path
+    original = path.read_text()
+    if original.count(guard) != 1:
+        raise RuntimeError(f"{source_path}: expected one occurrence of {guard}")
+    path.write_text(original.replace(guard, replacement))
+    try:
+        command = [
+            "cargo", "test", "--offline", "--locked", "-p", "newt-hub-protocol",
+            "--features", "client-crypto,host-verify", "--test", "pairing",
+            test, "--", "--exact",
+        ]
+        result = subprocess.run(
+            command, cwd=work, env=dict(os.environ, CARGO_HOME=str(ROOT / ".cargo-home")),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        if result.returncode != 101 or f"test {test} ... FAILED" not in result.stdout:
+            raise RuntimeError(f"{test} did not fail with {guard} bypassed\n{result.stdout}")
+        print(f"PASS: {test} detected the missing guard {guard}", flush=True)
+    finally:
+        path.write_text(original)
+
+
+def main():
+    scratch = ROOT / ".tools"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="setup-controls-", dir=scratch) as name:
+        work = Path(name)
+        shutil.copytree(ROOT / "crates", work / "crates")
+        for file in ("Cargo.toml", "Cargo.lock"):
+            shutil.copyfile(ROOT / file, work / file)
+        for control in CONTROLS:
+            check(work, *control)
+
+
+if __name__ == "__main__":
+    main()

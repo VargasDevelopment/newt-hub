@@ -1,6 +1,24 @@
-use std::{collections::BTreeMap, vec::Vec};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 
 use super::{Error, Hash, Id, Result};
+
+#[derive(Clone, Copy)]
+pub struct Invite {
+    pub digest: Hash,
+    pub collection: Option<Hash>,
+    pub expires: u64,
+}
+
+#[derive(Clone)]
+pub struct PendingJoin {
+    pub collection: Hash,
+    pub grant: Id,
+    pub expires: u64,
+    pub descriptor: Vec<u8>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collection {
@@ -77,6 +95,16 @@ pub trait Storage {
 }
 
 pub trait Transaction {
+    /// The private setup command serves one collection per Hub database.
+    fn setup_collection(&mut self) -> Result<Option<Hash>>;
+    fn invite(&mut self) -> Result<Option<Invite>>;
+    fn set_invite(&mut self, invite: Option<Invite>) -> Result<()>;
+    fn pending_join(&mut self) -> Result<Option<PendingJoin>>;
+    fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()>;
+    fn activate_join_grant(&mut self, id: &Id, device: Id) -> Result<()>;
+    fn manage_setup(&mut self, collection: Hash) -> Result<()>;
+    fn setup_managed(&mut self, collection: &Hash) -> Result<bool>;
+
     fn collection(&mut self, id: &Hash) -> Result<Option<Collection>>;
     fn save_collection(&mut self, id: Hash, value: Collection) -> Result<()>;
     fn grant(&mut self, id: &Id) -> Result<Option<Grant>>;
@@ -113,6 +141,9 @@ pub trait Transaction {
 /// Reference store for direct-call tests and host simulations.
 #[derive(Clone, Default)]
 pub struct MemoryStorage {
+    invite: Option<Invite>,
+    pending: Option<PendingJoin>,
+    setup_managed: BTreeSet<Hash>,
     collections: BTreeMap<Hash, Collection>,
     grants: BTreeMap<Id, Grant>,
     challenges: BTreeMap<Id, Challenge>,
@@ -134,6 +165,49 @@ impl Storage for MemoryStorage {
 }
 
 impl Transaction for MemoryStorage {
+    fn setup_collection(&mut self) -> Result<Option<Hash>> {
+        if self.collections.len() > 1 {
+            return Err(Error::Refused);
+        }
+        Ok(self.collections.keys().next().copied())
+    }
+
+    fn invite(&mut self) -> Result<Option<Invite>> {
+        Ok(self.invite)
+    }
+
+    fn set_invite(&mut self, invite: Option<Invite>) -> Result<()> {
+        self.invite = invite;
+        Ok(())
+    }
+
+    fn pending_join(&mut self) -> Result<Option<PendingJoin>> {
+        Ok(self.pending.clone())
+    }
+
+    fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()> {
+        self.pending = pending;
+        Ok(())
+    }
+
+    fn activate_join_grant(&mut self, id: &Id, device: Id) -> Result<()> {
+        let grant = self.grants.get_mut(id).ok_or(Error::Storage)?;
+        if !matches!(grant.scope, Scope::Pairing { .. }) {
+            return Err(Error::Storage);
+        }
+        grant.scope = Scope::Device(device);
+        Ok(())
+    }
+
+    fn manage_setup(&mut self, collection: Hash) -> Result<()> {
+        self.setup_managed.insert(collection);
+        Ok(())
+    }
+
+    fn setup_managed(&mut self, collection: &Hash) -> Result<bool> {
+        Ok(self.setup_managed.contains(collection))
+    }
+
     fn collection(&mut self, id: &Hash) -> Result<Option<Collection>> {
         Ok(self.collections.get(id).cloned())
     }

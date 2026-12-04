@@ -40,7 +40,8 @@ impl Default for Deadlines {
     }
 }
 
-pub const USAGE: &str = "usage: newt-hub --origin https://HOST[:PORT] --cert CHAIN.pem \
+pub const USAGE: &str =
+    "usage: newt-hub [add-a-newt] --origin https://HOST[:PORT] --cert CHAIN.pem \
 --key KEY.pem --db HUB.sqlite [--bind ADDRESS:PORT]
 
 The default bind address is 127.0.0.1:8443. Pass a LAN address explicitly.";
