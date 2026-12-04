@@ -266,3 +266,72 @@ pub fn join_start(
         epoch: start.field(11)?.uint()?,
     })
 }
+
+/// A compared peer must appear at the pin, and its exact joiner must appear
+/// in the next signed roster as a kind 1 add. The optional approved core is
+/// the one the joiner managed to save before its last restart.
+pub fn enrollment_matches(
+    at_pin: &crate::roster::VerifiedRoster,
+    enrolled: &crate::roster::VerifiedRoster,
+    peer: &[u8],
+    joiner: &[u8],
+    approved: Option<&Hash>,
+    scratch: &mut [u8],
+) -> Result<bool, crate::roster::Error> {
+    if !at_pin.lists(peer)? {
+        return Ok(false);
+    }
+    let expected = sha256(at_pin.add_core(joiner, scratch)?);
+    Ok(approved.is_none_or(|core| core == &expected) && enrolled.core_hash() == Some(expected))
+}
+
+/// A wrap checked against the recipient's commitment at an anchored head.
+pub struct EnrollmentWrap<'a>(crate::wire::View<'a>);
+
+impl<'a> EnrollmentWrap<'a> {
+    pub fn verify(
+        head: &crate::roster::VerifiedRoster,
+        issuing: &crate::roster::VerifiedRoster,
+        recipient: &crate::record::Id,
+        bytes: &'a [u8],
+    ) -> Result<Self, Error> {
+        head.verify_wrap(issuing, recipient, bytes)
+            .map_err(|_| Error::Mismatch)?;
+        Ok(Self(super::codec().decode(Form::Wrap, bytes)?))
+    }
+
+    pub fn open(self, secret: &[u8; 32]) -> Result<super::credentials::CollectionKeys, Error> {
+        use crate::wire::Name;
+        let header = self.0.field(0)?.encoded();
+        let mut info = [0; 160];
+        let info = info.get_mut(..header.len()).ok_or(Error::Bounds)?;
+        info.copy_from_slice(header);
+        // Wrap info is the verified header under its own canonical tag.
+        info[1] = Form::WrapInfo as u8;
+        let sealed = self.0.named(Name::Sealed)?.bytes()?;
+        let (ciphertext, tag) = sealed.split_at(70);
+        let mut payload = Zeroizing::new([0; 70]);
+        payload.copy_from_slice(ciphertext);
+        let peer = self
+            .0
+            .field(1)?
+            .bytes()?
+            .try_into()
+            .map_err(|_| Error::Bounds)?;
+        let tag = tag.try_into().map_err(|_| Error::Bounds)?;
+        crate::crypto::open_wrap(secret, peer, info, header, tag, &mut payload[..])?;
+        let plain = super::codec().decode(Form::WrapPayload, &payload[..])?;
+        let key = |field| {
+            let bytes = plain
+                .field(field)?
+                .bytes()?
+                .try_into()
+                .map_err(|_| Error::Bounds)?;
+            Ok::<_, Error>(Zeroizing::new(bytes))
+        };
+        Ok(super::credentials::CollectionKeys {
+            id: key(0)?,
+            content: key(1)?,
+        })
+    }
+}

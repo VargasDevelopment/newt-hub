@@ -805,20 +805,77 @@ fn setup_reconciliation_signs_the_empty_request_without_a_collection() {
     let digest = sha256(&[0x80]);
     let challenge = [3; 32];
     let mut scratch = [0; 512];
-    let scope = Service { origin, grant: &grant, collection: &[0; 32] };
+    let scope = Service {
+        origin,
+        grant: &grant,
+        collection: &[0; 32],
+    };
     let mut body = Body::new(&Request::SetupReconcile, &mut scratch).unwrap();
     assert_eq!(body.digest(), &digest);
     let reply = [&[0x81, 0x58, 0x20][..], &challenge].concat();
-    let signed = body.sign(&scope, Challenge::decode(&reply).unwrap(), |hash| {
-        Ok(host::Signer::sign_prehash(&Key::new(4), hash))
-    }).unwrap();
+    let signed = body
+        .sign(&scope, Challenge::decode(&reply).unwrap(), |hash| {
+            Ok(host::Signer::sign_prehash(&Key::new(4), hash))
+        })
+        .unwrap();
     assert_eq!(signed[52], 0x80);
-    let proof = service_proof(origin, &grant, &collection, Operation::SetupReconcile, &challenge, &digest).unwrap();
+    let proof = service_proof(
+        origin,
+        &grant,
+        &collection,
+        Operation::SetupReconcile,
+        &challenge,
+        &digest,
+    )
+    .unwrap();
     let at = proof.iter().position(|b| *b == 0xf6).unwrap();
-    assert_eq!(&proof[at..at+2], &[0xf6, Operation::SetupReconcile as u8]);
+    assert_eq!(&proof[at..at + 2], &[0xf6, Operation::SetupReconcile as u8]);
 
     let mut result = [&[0x58, 0x20][..], &collection].concat();
     assert_eq!(client::setup_collection(&result), Ok(collection));
     result.push(0);
     assert!(client::setup_collection(&result).is_err());
+}
+
+#[test]
+fn pairing_requests_sign_the_exact_bounded_relay_bytes() {
+    use newt_hub_protocol::client::pairing::{MAX_MESSAGE, PairingRequest, pending, relay_message};
+    let attempt = [3; 16];
+    let mut scratch = [0; MAX_MESSAGE + 256];
+    for request in [
+        PairingRequest::Pending,
+        PairingRequest::Cancel(&attempt),
+        PairingRequest::Relay {
+            attempt: &attempt,
+            step: 2,
+            message: None,
+        },
+        PairingRequest::Relay {
+            attempt: &attempt,
+            step: 11,
+            message: Some(&[7; MAX_MESSAGE]),
+        },
+    ] {
+        let digest = sha256(request.encode(&mut scratch).unwrap());
+        assert_eq!(*request.body(&mut scratch).unwrap().digest(), digest);
+    }
+    let too_long = [0; MAX_MESSAGE + 1];
+    let rejected = PairingRequest::Relay {
+        attempt: &attempt,
+        step: 2,
+        message: Some(&too_long),
+    };
+    assert!(rejected.body(&mut scratch).is_err());
+    let rejected = PairingRequest::Relay {
+        attempt: &attempt,
+        step: 12,
+        message: None,
+    };
+    assert!(rejected.body(&mut scratch).is_err());
+    let encoded_id = [&[0x50][..], &attempt].concat();
+    assert_eq!(pending(&encoded_id), Ok(Some(attempt)));
+    assert_eq!(relay_message(&[0x42, 4, 5]), Ok(Some(&[4, 5][..])));
+    assert_eq!(pending(&[0xf6]), Ok(None));
+    assert!(pending(&[0xf6, 0]).is_err());
+    assert!(relay_message(&[0x42, 4, 5, 0]).is_err());
 }

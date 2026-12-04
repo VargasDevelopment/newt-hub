@@ -3,6 +3,8 @@
 //! record is written once, here; `hub::client` adds the host's retries,
 //! durable roster and owned buffers.
 
+pub mod pairing;
+
 use zeroize::Zeroize;
 
 use crate::{

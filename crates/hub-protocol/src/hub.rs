@@ -32,8 +32,8 @@ pub const CHALLENGE_TTL: u64 = 60;
 pub const RELAY_TTL: u64 = 10 * 60;
 const RECEIPT_TTL: u64 = 24 * 60 * 60;
 const MAX_RECORDS: usize = 200;
-const RELAY_STEPS: u64 = 11;
-pub const MAX_RELAY_MESSAGE: usize = 2048;
+use crate::client::pairing::LAST_STEP as RELAY_STEPS;
+pub use crate::client::pairing::MAX_MESSAGE as MAX_RELAY_MESSAGE;
 
 /// Refused covers unknown, forbidden, expired and replayed requests alike, so
 /// a caller learns nothing about scopes it does not hold.

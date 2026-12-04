@@ -25,8 +25,8 @@ use super::{
 };
 use crate::{
     Decoder,
-    crypto::{NetworkEntropy, PairingSecret, TryCryptoRng, open_wrap, sha256},
-    device::pairing::{self as shared, Comparison, Peer, Role},
+    crypto::{NetworkEntropy, PairingSecret, TryCryptoRng, sha256},
+    device::pairing::{self as shared, Comparison, EnrollmentWrap, Peer, Role},
     roster::{
         Add, Checkpoint, P256, VerifiedRoster,
         durable::{self, DurableRoster, Observation, Package, StoreError},
@@ -738,24 +738,25 @@ pub fn resume(
     // pairs with this device's current wrap there, so the installed head and
     // the returned key share an epoch. Both are verified before either opens.
     let id: [u8; 16] = fixed(codec().decode(Form::Device, descriptor)?.named(Name::Id)?)?;
-    let verify = |state: &VerifiedRoster, wrap: &[u8]| -> Result<()> {
+    let verify = |state: &VerifiedRoster, wrap| {
         let version = state.wrap_version(&id).ok_or(Error::Mismatch)?;
         let issuing = usize::try_from(version)
             .ok()
             .and_then(|index| states.get(index))
             .ok_or(Error::Mismatch)?;
-        state
-            .verify_wrap(issuing, &id, wrap)
-            .map_err(|_| Error::Mismatch)
+        EnrollmentWrap::verify(state, issuing, &id, wrap).map_err(|_| Error::Mismatch)
     };
-    verify(enrolled, wraps.enrollment)?;
+    let enrollment = verify(enrolled, wraps.enrollment)?;
     let current = match (wraps.head, head.checkpoint() == enrolled.checkpoint()) {
         (None, true) => None,
-        (Some(wrap), false) => verify(head, wrap).map(|()| Some(wrap))?,
+        (Some(wrap), false) => Some(verify(head, wrap)?),
         _ => return Err(Error::Mismatch),
     };
-    let open = |wrap| open_committed(wrap_secret, codec().decode(Form::Wrap, wrap)?);
-    let enrollment = open(wraps.enrollment)?;
+    let open = |wrap: EnrollmentWrap<'_>| {
+        let keys = wrap.open(wrap_secret).map_err(|_| Error::Crypto)?;
+        Ok::<_, Error>((keys.id, keys.content))
+    };
+    let enrollment = open(enrollment)?;
     let (id_key, content_key) = match current {
         Some(wrap) => {
             let (id_key, content_key) = open(wrap)?;
@@ -810,17 +811,13 @@ fn check_enrollment(
     joiner: &[u8],
     candidate: Option<&Hash>,
 ) -> Result<()> {
-    if !at_pin.lists(peer_a)? {
-        return Err(Error::Mismatch);
-    }
     let mut core = vec![0; MAX_BODY];
-    let add = at_pin
-        .add_core(joiner, &mut core)
-        .map_err(|_| Error::Mismatch)?;
-    let expected = sha256(add);
-    if candidate.is_some_and(|candidate| candidate != &expected)
-        || enrolled.core_hash() != Some(expected)
-    {
+    if !shared::enrollment_matches(at_pin, enrolled, peer_a, joiner, candidate, &mut core).map_err(
+        |error| match error {
+            crate::roster::Error::Unavailable => Error::Unavailable,
+            _ => Error::Mismatch,
+        },
+    )? {
         return Err(Error::Mismatch);
     }
     Ok(())
@@ -1014,31 +1011,6 @@ impl PendingEnrollment {
             .and_then(|dir| dir.sync_all())
             .map_err(|_| Error::Store)
     }
-}
-
-fn open_committed(secret: &[u8; 32], wrap: View<'_>) -> Result<(Secret, Secret)> {
-    let header = wrap.field(0)?.encoded();
-    let mut info = header.to_vec();
-    // Wrap info is the header under its own tag, the second byte.
-    info[1] = Form::WrapInfo as u8;
-    let sealed = wrap.named(Name::Sealed)?.bytes()?;
-    let (ciphertext, tag) = sealed.split_at(sealed.len() - 16);
-    let mut payload = Zeroizing::new([0; 70]);
-    payload.copy_from_slice(ciphertext);
-    open_wrap(
-        secret,
-        &fixed(wrap.field(1)?)?,
-        &info,
-        header,
-        tag.try_into().map_err(|_| Error::Invalid)?,
-        &mut payload[..],
-    )
-    .map_err(|_| Error::Crypto)?;
-    let payload = codec().decode(Form::WrapPayload, &payload[..])?;
-    Ok((
-        Zeroizing::new(fixed(payload.field(0)?)?),
-        Zeroizing::new(fixed(payload.field(1)?)?),
-    ))
 }
 
 fn encode_form(

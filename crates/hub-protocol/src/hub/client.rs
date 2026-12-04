@@ -8,7 +8,6 @@ use std::{string::String, vec, vec::Vec};
 use super::{Hash, Id, Operation, codec, encode, fixed};
 pub use crate::client::{Binding, DropProof, Outcome, Position};
 use crate::{
-    Decoder,
     client::{self, Body, Challenge, Cites, MAX_ORDINARY_ENVELOPE, Read, Request, Service, Writer},
     crypto::{NetworkEntropy, TryCryptoRng, sha256},
     roster::{Checkpoint, P256, SignedSuccessor, VerifiedRoster, durable::DurableRoster},
@@ -224,30 +223,14 @@ fn request(request: &Request<'_>) -> Result<Vec<u8>> {
 
 /// A pairing/relay request: write `message` at `step`, or read it with None.
 pub fn relay(attempt: &Id, step: usize, message: Option<&[u8]>) -> Result<Vec<u8>> {
-    Ok(encode(message.map_or(0, <[u8]>::len) + 32, |out| {
-        out.array(3)?;
-        out.bytes(attempt)?;
-        out.uint(step as u64)?;
-        match message {
-            Some(message) => out.bytes(message),
-            None => out.null(),
-        }
-    })?)
+    let mut output = [0; client::pairing::MAX_MESSAGE + 32];
+    let request = client::pairing::PairingRequest::Relay { attempt, step: step as u64, message };
+    Ok(request.encode(&mut output)?.into())
 }
 
 /// A relay read reply: the step's message, or None while it is unwritten.
 pub fn relay_message(reply: &[u8]) -> Result<Option<&[u8]>> {
-    let mut input = Decoder::new(reply);
-    let message = if input.next()? == 0xf6 {
-        input.null()?;
-        None
-    } else {
-        Some(input.bytes(super::MAX_RELAY_MESSAGE)?)
-    };
-    if !input.remaining().is_empty() {
-        return Err(Error::Invalid);
-    }
-    Ok(message)
+    Ok(client::pairing::relay_message(reply)?)
 }
 
 /// A roster/commit request: the signed successor and the wraps it issues,

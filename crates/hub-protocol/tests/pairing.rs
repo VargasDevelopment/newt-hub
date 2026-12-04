@@ -479,6 +479,36 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
         let active = b.activate(&reply, only(&wrap)).unwrap();
         assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
         assert_eq!(active.roster.verified().unwrap().checkpoint(), head);
+
+        // The promoted grant can fetch and decrypt a position immediately.
+        let book = [8; 16];
+        let locator = vector("Locator", 0);
+        let sealed = client::seal_position(
+            &mut fresh(10),
+            &CONTENT_KEY,
+            &client::Position {
+                book,
+                revision: 1,
+                predecessor: None,
+                binding: client::Binding::Writer(head),
+                locator: &locator,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            client_a.mutate(
+                &mut net,
+                Operation::RecordCas,
+                &client::record_cas(None, &sealed).unwrap()
+            ),
+            Ok(Outcome::Committed(sha256(&sealed))),
+        );
+        let reply = client_b
+            .call(&mut net, Operation::RecordRead, &client::record_read(&book))
+            .unwrap();
+        let opened =
+            client::open_position(&active.roster, &active.content_key, &book, &reply).unwrap();
+        assert_eq!(opened.locator, locator);
     }
     // The saved chain survives a restart.
     let reopened = DurableRoster::open(&dir_b, &collection).unwrap();
