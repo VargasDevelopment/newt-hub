@@ -42,7 +42,10 @@ cargo run --locked -p newt-hub-server --example synthetic-probe -- \
 
 Use a separately verified CA PEM for the endpoint under test. The probe
 requires TLS 1.2 with hostname verification and only that CA set, with no
-redirects. The TLS mode expects the origin's 400 on an empty challenge. The
+redirects. For the Cloudflare edge, use the self-signed roots that anchor
+the served chains (in December 2026, GTS Root R1 and R4) from a trusted
+root store and compare their public keys with a second store. Update the
+set when Cloudflare changes the issuing CA. The TLS mode expects the origin's 400 on an empty challenge. The
 sync mode writes one encrypted synthetic position and verifies its signed
 read-back using only the deterministic one-reader `dev-seed` collection. Use it on the disposable synthetic dataset
 before founder use, or on an isolated authorized staging run. The single
@@ -54,7 +57,9 @@ Run the probe after a deployment, TLS change or recovery and during the
 Lead's routine checks. Hand off exceptions to the backup operator in the
 existing private channel. Confirm each UTC day has a `backup_ok` and a matching
 object; page the Lead for a missing copy or failure. Check both services'
-CPU, RAM and egress and the SQLite volume's disk usage. Review workspace
+CPU, RAM and egress and the SQLite volume's disk usage
+(`railway metrics --all --since 1d`; add `--raw` for the series). Measure
+volume use with `df` over Railway SSH, since the volume metric lags. Review workspace
 month-to-date and projected compute against the $5 credit and $10 hard cap,
 including the connector's share. Check disk at 50% and 75% and investigate
 persistent CPU/RAM spikes, more 503s or rising egress. Route built-in alerts
@@ -100,7 +105,10 @@ would roll back the maintenance mode together with the database.
 
 On a trusted restoration workstation, use scoped read-only S3 credentials
 in the environment for the download
-and the founder's independently held decryption identity. The restored
+and the founder's independently held decryption identity. The download
+needs a curl that adds `x-amz-content-sha256` to SigV4 requests. curl
+8.18 does. Debian bookworm's curl 7.88.1, as in the Hub image, does not,
+and R2 answers 400, so do not run the drill inside that image. The restored
 database goes in a restricted directory. Use the key corresponding to the
 snapshot, including after rotation.
 
@@ -124,14 +132,18 @@ service offline and the drill above to prepare a copy for the founder.
 
 1. Suspend sync. On Railway SSH create `/data/control/offline` and run
    `sync -f /data/control`. Redeploy the same known-good image. It starts
-   only the maintenance shell container. SSH into the new deployment
+   only the maintenance shell container. Wait until the previous deployment
+   shows `REMOVED`, because Railway SSH can still reach the old instance
+   during rollout. SSH into the new deployment
    instance and verify `test -f /run/hub/offline` and a `closed` mode.
    Preserve the existing files and WAL as evidence outside the served
    path. Check available volume space before making copies.
 2. Get the private deployment **instance** ID from Railway and transfer the
    candidate using `scp <candidate> <instance-id>@ssh.railway.com:/data/control/verified.sqlite`
    with the registered SSH key. Verify the candidate's SHA-256 from both
-   ends. Run as the Hub operator on Railway. The path to restore is
+   ends. Railway SSH also forwards stdin, so a small candidate can be sent
+   without the instance ID:
+   `base64 -w0 <candidate> | railway ssh --service hub-server -- sh -c 'umask 077; base64 -d > /data/control/verified.sqlite && sha256sum /data/control/verified.sqlite'`. Run as the Hub operator on Railway. The path to restore is
    `/data/synthetic/hub.sqlite`. Check that `HUB_DATASET` is `synthetic`
    before continuing.
 3. Save a pre-restore copy if readable. With the app offline, run these

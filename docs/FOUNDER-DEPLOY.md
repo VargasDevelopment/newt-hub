@@ -20,7 +20,9 @@ qualified firmware build that supports this profile.
 1. In Railway **Workspace → Usage → Set Usage Limits**, stay on Hobby and
    set **Compute hard limit** to **$10 USD** with a **$5 compute email alert**.
    Verify automatic warnings at $7.50 and $9 and workspace shutdown at $10.
-   Review shared-workspace impact before confirming.
+   Review shared-workspace impact before confirming. The CLI equivalent is
+   `railway usage limit set --target workspace --soft 5 --hard 10`. The
+   limit covers every project in the workspace, not only Hub.
 2. In Cloudflare **R2 → Overview**, create a private **Standard** bucket
    named `newt-hub-backups`. Leave the development URL and custom domains
    disabled. In **Settings → Object Lifecycle Rules**, expire objects in
@@ -28,16 +30,26 @@ qualified firmware build that supports this profile.
    the **30-day** retention window. Verify actual expiry during the rollout.
    Create one **Object Read & Write** S3 token
    scoped to this bucket. Use a separately scoped **Object Read Only** token
-   for drills. Leave the N2 backup bucket and token alone.
+   for drills. Leave the N2 backup bucket and token alone. Keep R2's
+   default multipart-abort rule next to the expiry rule. Without the
+   dashboard, a bucket-scoped API token with **Workers R2 Storage Bucket
+   Item Write** (and **Read**) works as the S3 credential: the access key ID
+   is the token ID and the secret is the SHA-256 hex of the token value.
+   Creating account-owned tokens needs API-token permissions that a
+   Wrangler/`cf` OAuth login may lack.
 3. Generate an age X25519 identity on the founder's trusted machine with
    `age-keygen -o <private-identity-file>`. Keep it in the founder's
    password manager and in an independent recovery copy. Put only the
    corresponding `age-keygen -y <private-identity-file>` public recipient
-   on Railway.
+   on Railway. A synthetic-only stage may use a separate disposable
+   identity. Replace `HUB_BACKUP_RECIPIENT` with the founder's recipient
+   before changing `HUB_DATASET` to `live`.
 4. Issue an origin certificate from a dedicated private CA for
    `DNS:hub-origin.example.com`, with `serverAuth` EKU and a monitored
    expiry. This DNS name is only the verified TLS identity. It requires no
-   DNS record. Keep the CA signing key offline. Put the leaf chain and
+   DNS record. A `pathlen:0` CA with a critical `nameConstraints` permit
+   for that one name limits what a leaked CA key can sign. Keep the CA
+   signing key offline. Put the leaf chain and
    leaf key on `hub-server`, and only the public CA PEM on `hub-tunnel`.
    Cloudflare's edge certificate is independent. For origin CA rotation,
    trust both roots in the connector before replacing the origin leaf, then
@@ -52,7 +64,10 @@ qualified firmware build that supports this profile.
    `/tmp/hub-origin-ca.pem`, and keep **No TLS Verify** and **Match SNI to Host**
    off. Confirm the
    hostname has a single proxied DNS CNAME to
-   `<tunnel-uuid>.cfargotunnel.com`, created by the published route. Leave
+   `<tunnel-uuid>.cfargotunnel.com`, created by the published route. A route
+   set through the API (`cf tunnels config update`) creates no DNS record,
+   so create that CNAME yourself. Use `http_status:404` as the final
+   catch-all ingress rule. Leave
    private-network routes, Worker routes and header overrides off for this
    hostname.
 
@@ -61,7 +76,10 @@ qualified firmware build that supports this profile.
 Create two empty services, `hub-server` and `hub-tunnel`, in the dedicated
 project. Enter these runtime variables in Railway before applying IaC so
 `preserve()` can retain their values. Seal credentials. Keep values out
-of build arguments, shell history and source files.
+of build arguments, shell history and source files. `railway variable set
+--service <service> --skip-deploys --stdin <KEY>` reads one value from
+stdin, including multiline PEM. Sealing is a dashboard action (variable
+menu → **Seal**); the CLI and public API have no seal operation.
 
 | Service | Variable | Value |
 |---|---|---|
@@ -82,6 +100,14 @@ the volume is in the server's region. Keep one replica per service and
 disable app sleeping so daily copies run. Upload the clean archive via
 Railway CLI. Keep source within the private checkout and Railway's builder.
 
+The CLI evaluates `.railway/railway.ts` with `node --experimental-strip-types`.
+A Node build without TypeScript support fails with `ERR_NO_TYPESCRIPT`. The
+file has no type syntax, so a `.mjs` copy passed with `--file` works. The SDK
+checks the CLI version by running the program in `$_`, so call the `railway`
+binary directly, not through `timeout`, `npx` or another wrapper. Move
+`node_modules` and the copy out of the archive before `railway up` and
+confirm the archive still matches the commit.
+
 ```sh
 railway up --service hub-server
 railway up deploy/tunnel --path-as-root --service hub-tunnel
@@ -95,7 +121,10 @@ fatal diagnostics because its request errors can include raw URLs.
 ## Edge and first traffic
 
 - Verify Universal SSL is active for this hostname and the endpoint
-  negotiates TLS 1.2. Enable Certificate Transparency Monitoring for the
+  negotiates TLS 1.2. Capture the served chain for firmware qualification.
+  In December 2026 both the ECDSA and RSA chains ended in a Google Trust
+  Services root cross-signed by GlobalSign Root CA. Cloudflare can change
+  the issuing CA at renewal. Enable Certificate Transparency Monitoring for the
   zone and set its alert recipient. Hub routes need no JavaScript challenge
   or cache. Check Bot Fight Mode before putting it in the path and avoid
   changing protection for unrelated hostnames.
@@ -109,12 +138,20 @@ fatal diagnostics because its request errors can include raw URLs.
      not any(http.request.headers["content-type"][*] eq "application/cbor")))
   ```
 
-- The Free rate-limiting rule can match path but lacks host and method
-  fields. Check the zone's other hostnames for matching paths first.
-  Use `starts_with(http.request.uri.path, "/v1/")` only if that prefix is
-  exclusive to Hub in the zone. Otherwise choose unambiguous Hub paths
-  or hold the rate rule for founder review. Use **IP**, **300 requests
-  per 10 seconds**, **Block**, **10-second** mitigation. Verify ordinary
+- Scope the single Free rate-limiting rule to Hub. The Free plan accepted
+  `http.host` with a path prefix in December 2026:
+
+  ```text
+  (http.host eq "hub.example.com" and
+    starts_with(http.request.uri.path, "/v1/"))
+  ```
+
+  If the plan rejects the host field, use the path alone only after
+  checking that `/v1/` is unused by the zone's other hostnames. Otherwise
+  hold the rate rule for founder review. Use **IP**, **300 requests
+  per 10 seconds**, **Block**, **10-second** mitigation. A burst of about
+  360 requests from one IP should end in edge 429s that clear after the
+  mitigation window. Verify ordinary
   two-reader passes on a shared IP fit. Observe edge 429s in Cloudflare
   Security Events. Keep Railway Hobby's own seven-day logs and restrict
   dashboard access. Cloudflare also processes edge traffic and retains
@@ -124,8 +161,11 @@ fatal diagnostics because its request errors can include raw URLs.
   `/data/synthetic/hub.sqlite` via the offline installation procedure in
   [Operations](HUB-OPERATIONS.md). Run `resume-sync` so only existing
   synthetic grants work. From outside Railway run the TLS and signed sync
-  probes. Send a bogus `CF-Connecting-IP` header, protected-field canaries
-  in CBOR or headers and an unknown route. Confirm the app reports the
+  probes. Cloudflare rejects a client-supplied `CF-Connecting-IP` header at
+  the edge with 403 (error 1000), so confirm that separately. Send bogus
+  `X-Forwarded-For`, `True-Client-IP` and `X-Real-IP` headers,
+  protected-field canaries in CBOR, headers, query and path, and an unknown
+  route. Confirm the app reports the
   probe machine's public IP, classifies the request and omits the canary text. Confirm
   the WAF blocks disallowed paths, methods and media types. Exercise
   pause, suspend, redeploy and the encrypted backup drill with synthetic
