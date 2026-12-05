@@ -467,3 +467,36 @@ pub fn issue_wrap(
         out.bytes(&payload)
     })
 }
+
+pub fn descriptor(id: Id, signing: &Key, service: &Key, wrap: &str) -> Vec<u8> {
+    member(id, 2, signing, service, wrap)
+}
+
+pub fn member(id: Id, role: u64, signing: &Key, service: &Key, wrap: &str) -> Vec<u8> {
+    cbor(|out| {
+        out.array(5)?;
+        out.bytes(&id)?;
+        out.uint(role)?;
+        out.bytes(&signing.public())?;
+        out.bytes(&service.public())?;
+        out.bytes(&hex(wrap))
+    })
+}
+
+pub fn redeem(
+    net: &mut Net,
+    first: bool,
+    token: &Hash,
+    grant: Id,
+    payload: &[u8],
+) -> newt_hub_protocol::hub::Result<Vec<u8>> {
+    let mut request = [0; 512];
+    let bytes =
+        newt_hub_protocol::client::setup_request(token, &grant, payload, &mut request).unwrap();
+    let op = if first {
+        Operation::SetupFirst
+    } else {
+        Operation::SetupJoin
+    };
+    net.hub.handle(op, bytes, net.now)
+}

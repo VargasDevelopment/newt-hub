@@ -36,21 +36,6 @@ const ID_KEY: [u8; 32] = [1; 32];
 const CONTENT_KEY: [u8; 32] = [2; 32];
 const START: u64 = 1_000_000;
 
-fn descriptor(id: Id, signing: &Key, service: &Key, wrap: &str) -> Vec<u8> {
-    member(id, 2, signing, service, wrap)
-}
-
-fn member(id: Id, role: u64, signing: &Key, service: &Key, wrap: &str) -> Vec<u8> {
-    cbor(|out| {
-        out.array(5)?;
-        out.bytes(&id)?;
-        out.uint(role)?;
-        out.bytes(&signing.public())?;
-        out.bytes(&service.public())?;
-        out.bytes(&hex(wrap))
-    })
-}
-
 fn secret(text: &str) -> [u8; 32] {
     hex(text).try_into().unwrap()
 }
@@ -300,24 +285,6 @@ fn digits_match_the_independent_sas_vector() {
     assert_eq!(sas_digits(&sas.try_into().unwrap()), [8910, 1142, 2138]);
     assert_eq!(sas_digits(&[0; 5]), [1000; 3]);
     assert_eq!(sas_digits(&[0xff; 5]), [9191; 3]);
-}
-
-fn redeem(
-    net: &mut Net,
-    first: bool,
-    token: &Hash,
-    grant: Id,
-    payload: &[u8],
-) -> newt_hub_protocol::hub::Result<Vec<u8>> {
-    let mut request = [0; 512];
-    let bytes =
-        newt_hub_protocol::client::setup_request(token, &grant, payload, &mut request).unwrap();
-    let op = if first {
-        Operation::SetupFirst
-    } else {
-        Operation::SetupJoin
-    };
-    net.hub.handle(op, bytes, net.now)
 }
 
 #[test]

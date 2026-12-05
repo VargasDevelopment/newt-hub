@@ -23,8 +23,8 @@ ONE_CONFIRMATION = "one_newt_choosing_same_does_not_release_the_other_confirmati
 
 CONTROLS = (
     ("device", ACTIVATION,
-     "ForgetRole::AcknowledgedPrivateForget => {\n                (KeyChange(()), self.journal.commit_forget(&[VERSION, OFF]))",
-     "ForgetRole::AcknowledgedPrivateForget => {\n                (KeyChange(()), self.journal.commit_off(&[VERSION, OFF]))",
+     "| ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {\n                (KeyChange(()), self.journal.commit_forget(&[VERSION, OFF]))",
+     "| ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {\n                (KeyChange(()), self.journal.commit_off(&[VERSION, OFF]))",
      "private_forget_supersedes_a_newer_outer_record"),
     ("hub", SETUP, "if tx.retired(&collection, &fixed(device.named(Name::Id)?)?)? {",
      "if false && tx.retired(&collection, &fixed(device.named(Name::Id)?)?)? {",

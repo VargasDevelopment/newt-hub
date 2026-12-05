@@ -884,11 +884,9 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
             return Err(Refusal::RadioOn);
         }
         let (permit, journal) = match role {
-            ForgetRole::AcknowledgedPrivateForget => {
+            ForgetRole::AcknowledgedPrivateForget
+            | ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {
                 (KeyChange(()), self.journal.commit_forget(&[VERSION, OFF]))
-            }
-            ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {
-                (self.key_change(role)?, self.journal.commit_forget(&[VERSION, OFF]))
             }
             _ => (self.key_change(role)?, self.journal.commit_off(&[VERSION, OFF])),
         };
