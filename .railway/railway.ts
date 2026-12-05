@@ -11,7 +11,11 @@ export default defineRailway((ctx) => {
   const hub = service("hub-server", {
     replicas: 1,
     build: { builder: "DOCKERFILE" },
-    deploy: { sleepApplication: false, requiredMountPath: "/data" },
+    deploy: {
+      sleepApplication: false,
+      requiredMountPath: "/data",
+      restartPolicyType: "ALWAYS",
+    },
     volumeMounts: { "/data": data },
     env: {
       HUB_TUNNEL_HOST: tunnel.env.RAILWAY_PRIVATE_DOMAIN,
