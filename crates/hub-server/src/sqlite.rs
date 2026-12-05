@@ -13,7 +13,7 @@ use newt_hub_protocol::hub::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 // "NHUB": marks the file as a Hub database before anything changes it.
 const APPLICATION_ID: i64 = 0x4e48_5542;
 // Matches the core's per-collection receipt bound.
@@ -90,6 +90,15 @@ CREATE TABLE staged_records (
     collection BLOB NOT NULL, book BLOB NOT NULL, revision INTEGER NOT NULL,
     digest BLOB NOT NULL, envelope BLOB NOT NULL, PRIMARY KEY (collection, book)
 ) STRICT;
+";
+
+const SETUP_JOIN_HISTORY_SCHEMA: &str = "
+CREATE TABLE setup_joins (
+    collection BLOB NOT NULL, descriptor BLOB NOT NULL,
+    PRIMARY KEY (collection, descriptor)
+) STRICT;
+INSERT OR IGNORE INTO setup_joins (collection, descriptor)
+SELECT collection, descriptor FROM pending_join;
 ";
 
 pub struct SqliteStorage {
@@ -203,6 +212,9 @@ impl SqliteStorage {
         }
         if version < 4 {
             setup.execute_batch(CUTOVER_SCHEMA)?;
+        }
+        if version < 5 {
+            setup.execute_batch(SETUP_JOIN_HISTORY_SCHEMA)?;
             setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         setup.commit()?;
@@ -353,6 +365,36 @@ impl Transaction for SqliteTx<'_> {
                 .execute("DELETE FROM pending_join WHERE slot = 0", [])
                 .map_err(storage)?;
         }
+        Ok(())
+    }
+
+    fn record_setup_join(&mut self, collection: Hash, descriptor: Vec<u8>) -> Result<()> {
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO setup_joins (collection, descriptor) VALUES (?1, ?2)",
+                params![collection, descriptor],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn has_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<bool> {
+        self.0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM setup_joins WHERE collection = ?1 AND descriptor = ?2)",
+                params![collection, descriptor],
+                |row| row.get(0),
+            )
+            .map_err(storage)
+    }
+
+    fn clear_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<()> {
+        self.0
+            .execute(
+                "DELETE FROM setup_joins WHERE collection = ?1 AND descriptor = ?2",
+                params![collection, descriptor],
+            )
+            .map_err(storage)?;
         Ok(())
     }
 

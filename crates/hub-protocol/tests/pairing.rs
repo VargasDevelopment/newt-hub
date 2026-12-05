@@ -1617,6 +1617,83 @@ fn an_expired_pending_join_still_lets_main_land_the_resent_add_without_activatin
 }
 
 #[test]
+fn an_unpaired_device_add_is_refused_on_a_setup_managed_collection() {
+    let (cast, _) = Cast::new();
+    let mut net = Net::new(ORIGIN);
+    let collection = sha256(&cast.genesis);
+    let main_grant = [8; 16];
+    let mut token = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(true));
+    redeem(&mut net, true, &token, main_grant, &cast.genesis).unwrap();
+    let client_a = Client::new(ORIGIN, &cast.trust, main_grant, collection, Key::new(2)).unwrap();
+
+    // B never redeemed a setup join invite: the authority's signed add must be refused.
+    let commit_b = client::roster_commit(&fixture("first-add"), &[fixture("first-wrap")]).unwrap();
+    assert!(
+        client_a
+            .mutate(&mut net, Operation::RosterCommit, &commit_b)
+            .is_err()
+    );
+    assert_eq!(
+        client_a
+            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .unwrap(),
+        chain(&cast.genesis, &[])
+    );
+
+    // Another device C redeeming and expiring still does not authorize adding unpaired B.
+    let device_c = descriptor(C, &Key::new(5), &Key::new(6), C_WRAP_PUBLIC);
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    redeem(&mut net, false, &token, [11; 16], &device_c).unwrap();
+    net.now += RELAY_TTL;
+    assert!(
+        client_a
+            .mutate(&mut net, Operation::RosterCommit, &commit_b)
+            .is_err()
+    );
+    assert_eq!(
+        client_a
+            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .unwrap(),
+        chain(&cast.genesis, &[])
+    );
+
+    // Once B itself redeems a join, expires, and is replaced by a live join for C,
+    // main's resent add for B lands without activating B or disturbing C's pending join.
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    redeem(&mut net, false, &token, ATTEMPT, &cast.b).unwrap();
+    net.now += RELAY_TTL;
+    let c_attempt = [10; 16];
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    redeem(&mut net, false, &token, c_attempt, &device_c).unwrap();
+
+    let head = sha256(
+        codec()
+            .decode(Form::SignedSuccessor, &fixture("first-add"))
+            .unwrap()
+            .field(0)
+            .unwrap()
+            .encoded(),
+    );
+    assert_eq!(
+        client_a.mutate(&mut net, Operation::RosterCommit, &commit_b),
+        Ok(Outcome::Committed(head))
+    );
+    let client_b = Client::new(ORIGIN, &cast.trust, ATTEMPT, collection, Key::new(4)).unwrap();
+    assert!(
+        client_b
+            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .is_err()
+    );
+    assert_eq!(
+        client_a
+            .call(&mut net, Operation::PairingPending, &[0x80])
+            .unwrap(),
+        cbor(|out| out.bytes(&c_attempt))
+    );
+}
+
+#[test]
 fn a_declined_join_revokes_the_old_grant_and_allows_a_new_file() {
     let (cast, _) = Cast::new();
     let mut net = Net::new(ORIGIN);

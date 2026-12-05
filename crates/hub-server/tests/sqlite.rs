@@ -13,8 +13,8 @@ use std::{
 use newt_hub_protocol::hub::{
     self, Hash,
     storage::{
-        Challenge, Collection, Cutover, Grant, MemoryStorage, Receipt, ReceiptKey, Record, Relay, Scope,
-        Storage, Transaction,
+        Challenge, Collection, Cutover, Grant, MemoryStorage, PendingJoin, Receipt, ReceiptKey,
+        Record, Relay, Scope, Storage, Transaction,
     },
 };
 use newt_hub_server::sqlite::{OpenError, SqliteStorage};
@@ -196,7 +196,7 @@ fn open_refuses_foreign_or_rebound_databases_unchanged() {
         "tagged",
         "PRAGMA application_id = 7; PRAGMA user_version = 1;",
     );
-    for (name, version) in [("older", 1), ("future", 5)] {
+    for (name, version) in [("older", 1), ("future", 6)] {
         setup(
             name,
             &format!(
@@ -473,6 +473,7 @@ fn a_v2_database_keeps_its_collection_when_setup_tables_are_added() {
     old.execute_batch(
         "DROP TABLE setup_invite; DROP TABLE pending_join; DROP TABLE setup_managed;
          DROP TABLE cutovers; DROP TABLE retired_devices; DROP TABLE staged_records;
+         DROP TABLE setup_joins;
          PRAGMA user_version = 2;",
     )
     .unwrap();
@@ -483,8 +484,43 @@ fn a_v2_database_keeps_its_collection_when_setup_tables_are_added() {
             assert!(tx.setup_collection()?.is_some());
             assert!(tx.invite()?.is_none());
             assert!(tx.pending_join()?.is_none());
+            assert!(!tx.has_setup_join(&COLLECTION, b"never")?);
             Ok(())
         })
         .unwrap();
     assert!(read(&path) == before);
+}
+
+#[test]
+fn a_v4_database_backfills_pending_join_into_setup_joins() {
+    let dir = Scratch::new();
+    let path = dir.0.join("v4.sqlite");
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    let descriptor = b"pending-device-descriptor".to_vec();
+    store
+        .transaction(|tx| {
+            tx.set_pending_join(Some(PendingJoin {
+                collection: COLLECTION,
+                grant: [9; 16],
+                expires: 100,
+                descriptor: descriptor.clone(),
+            }))?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch("DROP TABLE setup_joins; PRAGMA user_version = 4;")
+        .unwrap();
+    drop(old);
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    store
+        .transaction(|tx| {
+            assert!(tx.has_setup_join(&COLLECTION, &descriptor)?);
+            assert!(!tx.has_setup_join(&COLLECTION, b"other")?);
+            tx.clear_setup_join(&COLLECTION, &descriptor)?;
+            assert!(!tx.has_setup_join(&COLLECTION, &descriptor)?);
+            Ok(())
+        })
+        .unwrap();
 }

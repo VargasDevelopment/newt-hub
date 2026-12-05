@@ -153,7 +153,25 @@ fn join(
         expires,
         descriptor: descriptor.into(),
     }))?;
+    tx.record_setup_join(collection, descriptor.into())?;
     Ok(collection)
+}
+
+/// Find the one device descriptor added by a `kind == 1` successor core.
+pub(super) fn added_device<'a>(
+    previous: &VerifiedRoster,
+    core: &crate::wire::View<'a>,
+) -> Result<&'a [u8]> {
+    let mut found = None;
+    for item in core.named(Name::Devices)?.items()? {
+        let descriptor = item?.encoded();
+        if !previous.lists(descriptor).map_err(|_| Error::Storage)?
+            && found.replace(descriptor).is_some()
+        {
+            return Err(Error::Refused);
+        }
+    }
+    found.ok_or(Error::Refused)
 }
 
 pub(super) fn pending(tx: &mut impl Transaction, collection: Hash, now: u64) -> Result<Vec<u8>> {

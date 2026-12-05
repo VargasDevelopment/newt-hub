@@ -109,6 +109,9 @@ pub trait Transaction {
     fn set_invite(&mut self, invite: Option<Invite>) -> Result<()>;
     fn pending_join(&mut self) -> Result<Option<PendingJoin>>;
     fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()>;
+    fn record_setup_join(&mut self, collection: Hash, descriptor: Vec<u8>) -> Result<()>;
+    fn has_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<bool>;
+    fn clear_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<()>;
     fn activate_join_grant(&mut self, id: &Id, device: Id) -> Result<()>;
     fn manage_setup(&mut self, collection: Hash) -> Result<()>;
     fn setup_managed(&mut self, collection: &Hash) -> Result<bool>;
@@ -159,6 +162,7 @@ pub trait Transaction {
 pub struct MemoryStorage {
     invite: Option<Invite>,
     pending: Option<PendingJoin>,
+    setup_joins: BTreeSet<(Hash, Vec<u8>)>,
     setup_managed: BTreeSet<Hash>,
     collections: BTreeMap<Hash, Collection>,
     grants: BTreeMap<Id, Grant>,
@@ -206,6 +210,20 @@ impl Transaction for MemoryStorage {
 
     fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()> {
         self.pending = pending;
+        Ok(())
+    }
+
+    fn record_setup_join(&mut self, collection: Hash, descriptor: Vec<u8>) -> Result<()> {
+        self.setup_joins.insert((collection, descriptor));
+        Ok(())
+    }
+
+    fn has_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<bool> {
+        Ok(self.setup_joins.contains(&(*collection, descriptor.to_vec())))
+    }
+
+    fn clear_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<()> {
+        self.setup_joins.remove(&(*collection, descriptor.to_vec()));
         Ok(())
     }
 
