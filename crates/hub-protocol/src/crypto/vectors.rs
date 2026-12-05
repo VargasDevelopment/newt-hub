@@ -2,13 +2,12 @@
 use core::convert::Infallible;
 
 use super::{
-    NetworkEntropy, TryCryptoRng, TryRng, X25519_BASE, hkdf_sha256, hmac_sha256, hpke_base::gcm,
-    open_wrap, seal_wrap, sha256, x25519_live,
+    Error, NetworkEntropy, TryCryptoRng, TryRng, hkdf_sha256, hmac_sha256, hpke_base::gcm,
+    open_wrap, seal_wrap, sha256, wrap_public, x25519_agree,
 };
 
 struct Fixture {
     seed: [u8; 32],
-    blinding: u8,
 }
 
 impl TryRng for Fixture {
@@ -23,22 +22,15 @@ impl TryRng for Fixture {
     }
 
     fn try_fill_bytes(&mut self, output: &mut [u8]) -> Result<(), Self::Error> {
-        if output.len() == 32 {
-            output.copy_from_slice(&self.seed);
-        } else {
-            for byte in output {
-                self.blinding = self.blinding.wrapping_add(17);
-                *byte = self.blinding;
-            }
-        }
+        output.copy_from_slice(&self.seed);
         Ok(())
     }
 }
 
 impl TryCryptoRng for Fixture {}
 
-fn fixture(seed: [u8; 32], blinding: u8) -> NetworkEntropy<Fixture> {
-    NetworkEntropy::from_ready_source(Fixture { seed, blinding })
+fn fixture(seed: [u8; 32]) -> NetworkEntropy<Fixture> {
+    NetworkEntropy::from_ready_source(Fixture { seed })
 }
 
 const fn hex<const N: usize>(s: &str) -> [u8; N] {
@@ -83,7 +75,10 @@ fn hashes(corrupt: u8) -> u8 {
         hmac_sha256(&[0x0b; 20], b"Hi There"),
         hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"),
         corrupt == HMAC,
-    );
+    ) && hmac_sha256(
+        &[0xaa; 131],
+        b"Test Using Larger Than Block-Size Key - Hash Key First",
+    ) == hex("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
     // RFC 5869 A.1
     let mut material = [0; 42];
     let hkdf = hkdf_sha256(
@@ -113,13 +108,15 @@ fn agreement(corrupt: bool) -> bool {
         hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
     const SHARED: [u8; 32] =
         hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
-    let mut entropy = fixture([7; 32], 0);
-    x25519_live(&ALICE, &X25519_BASE, &mut entropy).is_ok_and(|value| *value == ALICE_PUBLIC)
-        && x25519_live(&BOB, &X25519_BASE, &mut entropy).is_ok_and(|value| *value == BOB_PUBLIC)
-        && x25519_live(&ALICE, &BOB_PUBLIC, &mut entropy)
-            .is_ok_and(|value| matches(*value, SHARED, corrupt))
-        && x25519_live(&BOB, &ALICE_PUBLIC, &mut entropy).is_ok_and(|value| *value == SHARED)
-        && x25519_live(&ALICE, &[0; 32], &mut entropy).is_err()
+    let mut one = [0; 32];
+    one[0] = 1;
+    wrap_public(&ALICE) == ALICE_PUBLIC
+        && wrap_public(&BOB) == BOB_PUBLIC
+        && x25519_agree(&ALICE, &BOB_PUBLIC).is_ok_and(|value| matches(*value, SHARED, corrupt))
+        && x25519_agree(&BOB, &ALICE_PUBLIC).is_ok_and(|value| *value == SHARED)
+        && [&[0; 32], &one]
+            .into_iter()
+            .all(|peer| x25519_agree(&ALICE, peer).err() == Some(Error::Key))
 }
 
 fn aes_gcm(corrupt: bool) -> bool {
@@ -149,39 +146,27 @@ fn hpke(corrupt: bool) -> bool {
     let info = b"Ode on a Grecian Urn";
     let aad = b"Count-0";
     let plain = *b"Beauty is truth, truth beauty";
-    for blind in [0, 91] {
-        let mut entropy = fixture(seed, blind);
-        let mut text = plain;
-        let Ok(wrap) = seal_wrap(&mut entropy, &public, info, aad, &mut text) else {
+    let mut text = plain;
+    let Ok(wrap) = seal_wrap(&mut fixture(seed), &public, info, aad, &mut text) else {
+        return false;
+    };
+    if !matches(
+        text,
+        hex("f938558b5d72f1a23810b4be2ab4f84331acc02fc97babc53a52ae8218"),
+        corrupt,
+    ) || wrap.encapsulation
+        != hex("37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431")
+        || wrap.tag != hex("a355a96d8770ac83d07bea87e13c512a")
+    {
+        return false;
+    }
+    let mut rejected = text;
+    let mut tag = wrap.tag;
+    tag[0] ^= 1;
+    for (body, tag, valid) in [(&mut rejected, &tag, false), (&mut text, &wrap.tag, true)] {
+        let result = open_wrap(&private, &wrap.encapsulation, info, aad, tag, body);
+        if result.is_ok() != valid || *body != if valid { plain } else { [0; 29] } {
             return false;
-        };
-        if !matches(
-            text,
-            hex("f938558b5d72f1a23810b4be2ab4f84331acc02fc97babc53a52ae8218"),
-            corrupt,
-        ) || wrap.encapsulation
-            != hex("37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431")
-            || wrap.tag != hex("a355a96d8770ac83d07bea87e13c512a")
-        {
-            return false;
-        }
-        let mut rejected = text;
-        let mut tag = wrap.tag;
-        tag[0] ^= 1;
-        for (body, tag, valid) in [(&mut rejected, &tag, false), (&mut text, &wrap.tag, true)] {
-            let result = open_wrap(
-                #[cfg(target_os = "none")]
-                &mut entropy,
-                &private,
-                &wrap.encapsulation,
-                info,
-                aad,
-                tag,
-                body,
-            );
-            if result.is_ok() != valid || *body != if valid { plain } else { [0; 29] } {
-                return false;
-            }
         }
     }
     true
@@ -224,7 +209,7 @@ fn rfc9180_matches_independent_hpke_library() {
     let aad = b"Count-0";
     let mut actual = *b"Beauty is truth, truth beauty";
     let mut expected = actual;
-    let seal = seal_wrap(&mut fixture(seed, 0), &public, info, aad, &mut actual).unwrap();
+    let seal = seal_wrap(&mut fixture(seed), &public, info, aad, &mut actual).unwrap();
     type KemSuite = X25519HkdfSha256;
     let key = <KemSuite as Kem>::PublicKey::from_bytes(&public).unwrap();
     let (enc, tag) = single_shot_seal_inout_detached_with_rng::<AesGcm128, HkdfSha256, KemSuite>(
@@ -233,7 +218,7 @@ fn rfc9180_matches_independent_hpke_library() {
         info,
         expected.as_mut_slice().into(),
         aad,
-        &mut Fixture { seed, blinding: 0 },
+        &mut Fixture { seed },
     )
     .unwrap();
     assert_eq!(seal.encapsulation, enc.to_bytes()[..]);

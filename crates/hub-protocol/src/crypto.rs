@@ -31,7 +31,6 @@ use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 #[cfg(not(target_os = "none"))]
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-#[cfg(not(target_os = "none"))]
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -57,7 +56,7 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     hash.finish()
 }
 
-fn hmac_parts<const N: usize>(key: &[u8], parts: [&[u8]; N], output: &mut [u8; 32]) {
+pub(crate) fn hmac_parts<const N: usize>(key: &[u8], parts: [&[u8]; N], output: &mut [u8; 32]) {
     #[cfg(not(target_os = "none"))]
     {
         let mut state = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key)
@@ -96,21 +95,30 @@ pub fn hkdf_sha256(
 }
 
 #[cfg(target_os = "none")]
-pub(crate) fn nonce_mac(key: &[u8; 32], value: &[u8; 32], data: &[&[u8]], out: &mut [u8; 32]) {
-    let mut parts = [&[][..]; 4];
-    parts[0] = value;
-    parts[1..1 + data.len()].copy_from_slice(data);
-    sdk::hmac(key, parts, out);
-}
-
-#[cfg(target_os = "none")]
 pub fn hkdf_sha256(
     salt: Option<&[u8]>,
     input: &[u8],
     info: &[u8],
     output: &mut [u8],
 ) -> Result<(), Error> {
-    sdk::hkdf(salt, input, info, output)
+    if output.len() > 255 * 32 {
+        return Err(Error::Bounds);
+    }
+    // RFC 5869 over the same SDK SHA engine. Keep the PRK and prior block in
+    // owned, wiped storage and avoid the SDK generic HMAC's temporary digest.
+    let mut prk = Zeroizing::new([0; 32]);
+    hmac_parts(salt.unwrap_or(&[]), [input], &mut prk);
+    let mut block = Zeroizing::new([0; 32]);
+    let mut previous = Zeroizing::new([0; 32]);
+    let mut used = 0;
+    for (index, chunk) in output.chunks_mut(32).enumerate() {
+        let counter = [(index + 1) as u8];
+        hmac_parts(&prk[..], [&previous[..used], info, &counter], &mut block);
+        chunk.copy_from_slice(&block[..chunk.len()]);
+        previous.copy_from_slice(&block[..]);
+        used = block.len();
+    }
+    Ok(())
 }
 
 /// Owns entropy availability for one network boot. The firmware must open it
@@ -207,90 +215,40 @@ impl Blinding {
     }
 }
 
-const X25519_BASE: [u8; 32] = [
-    9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-#[cfg(not(target_os = "none"))]
 pub fn wrap_public(secret: &[u8; 32]) -> [u8; 32] {
     PublicKey::from(&StaticSecret::from(*secret)).to_bytes()
 }
 
-/// Derive the public key using the network boot's live blinding source.
-pub fn wrap_public_live(
-    secret: &[u8; 32],
-    entropy: &mut NetworkEntropy<impl TryCryptoRng>,
-) -> Result<[u8; 32], Error> {
-    x25519_live(secret, &X25519_BASE, entropy).map(|public| *public)
-}
-
-fn x25519_live(
-    secret: &[u8; 32],
-    public: &[u8; 32],
-    entropy: &mut NetworkEntropy<impl TryCryptoRng>,
-) -> Result<Zeroizing<[u8; 32]>, Error> {
-    #[cfg(target_os = "none")]
-    {
-        if !canonical_x25519(public) {
-            return Err(Error::Key);
-        }
-        let mut output = Zeroizing::new([0; 32]);
-        let mut pool = Blinding::new();
-        entropy.blind(&mut pool)?;
-        sdk::x25519(secret, public, &mut pool, &mut output)?;
-        reject_zero(output)
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        let _ = entropy;
-        x25519_host(secret, public)
-    }
-}
-
-#[cfg(not(target_os = "none"))]
-fn x25519_host(secret: &[u8; 32], public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, Error> {
-    if !canonical_x25519(public) {
-        return Err(Error::Key);
-    }
-    let shared = StaticSecret::from(*secret).diffie_hellman(&PublicKey::from(*public));
-    reject_zero(Zeroizing::new(*shared.as_bytes()))
-}
-
-fn reject_zero(output: Zeroizing<[u8; 32]>) -> Result<Zeroizing<[u8; 32]>, Error> {
-    if bool::from(output.ct_eq(&[0; 32])) {
-        return Err(Error::Key);
-    }
-    Ok(output)
-}
-
-pub struct PairingSecret {
-    secret: Zeroizing<[u8; 32]>,
-    public: [u8; 32],
-}
+pub struct PairingSecret(StaticSecret);
 
 impl PairingSecret {
     pub fn generate(entropy: &mut NetworkEntropy<impl TryCryptoRng>) -> Result<Self, Error> {
-        let secret = entropy.key()?;
-        let public = wrap_public_live(&secret, entropy)?;
-        Ok(Self { secret, public })
+        Ok(Self(StaticSecret::from(*entropy.key()?)))
     }
 
     pub fn public_key(&self) -> [u8; 32] {
-        self.public
+        PublicKey::from(&self.0).to_bytes()
     }
 
-    #[cfg(not(target_os = "none"))]
+    /// Consume the ephemeral secret so one attempt can derive only one DH value.
     pub fn agree(self, public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, Error> {
-        x25519_host(&self.secret, public)
+        agree(&self.0, public)
     }
+}
 
-    pub fn agree_live(
-        self,
-        public: &[u8; 32],
-        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
-    ) -> Result<Zeroizing<[u8; 32]>, Error> {
-        x25519_live(&self.secret, public, entropy)
+fn x25519_agree(secret: &[u8; 32], public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, Error> {
+    agree(&StaticSecret::from(*secret), public)
+}
+
+fn agree(secret: &StaticSecret, public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, Error> {
+    if !canonical_x25519(public) {
+        return Err(Error::Key);
     }
+    let shared = secret.diffie_hellman(&PublicKey::from(*public));
+    if bool::from(shared.as_bytes().ct_eq(&[0; 32])) {
+        return Err(Error::Key);
+    }
+    Ok(Zeroizing::new(*shared.as_bytes()))
 }
 
 pub struct RecordSeal {

@@ -130,7 +130,9 @@ pub fn public_key<P: PublicKeyPort>(
         return Err(SignError::Key);
     }
     let mut blinding = Blinding::new();
-    entropy.blind(&mut blinding).map_err(|_| SignError::Entropy)?;
+    entropy
+        .blind(&mut blinding)
+        .map_err(|_| SignError::Entropy)?;
     let _scrub = Scrub::<P>(PhantomData);
     public_below::<P>(secret, &mut blinding)
 }
@@ -226,8 +228,8 @@ impl Nonces {
             value: Zeroizing::new([1; 32]),
             drawn: false,
         };
-        nonces.rekey(&[&[0], secret, &reduced]);
-        nonces.rekey(&[&[1], secret, &reduced]);
+        nonces.rekey([&[0], secret, &reduced]);
+        nonces.rekey([&[1], secret, &reduced]);
         nonces
     }
 
@@ -235,14 +237,14 @@ impl Nonces {
     /// refuses those and draws again.
     pub fn draw(&mut self, candidate: &mut [u8; 32]) {
         if self.drawn {
-            self.rekey(&[&[0]]);
+            self.rekey([&[0], &[], &[]]);
         }
         self.drawn = true;
         self.step();
         candidate.copy_from_slice(&*self.value);
     }
 
-    fn rekey(&mut self, data: &[&[u8]]) {
+    fn rekey(&mut self, data: [&[u8]; 3]) {
         let mut key = Zeroizing::new([0; 32]);
         mac(&self.key, &self.value, data, &mut key);
         self.key = key;
@@ -251,19 +253,21 @@ impl Nonces {
 
     fn step(&mut self) {
         let mut value = Zeroizing::new([0; 32]);
-        mac(&self.key, &self.value, &[], &mut value);
+        mac(&self.key, &self.value, [&[]; 3], &mut value);
         self.value = value;
     }
 }
 
 #[cfg(target_os = "none")]
-use crate::crypto::nonce_mac as mac;
+fn mac(key: &[u8; 32], value: &[u8; 32], data: [&[u8]; 3], out: &mut [u8; 32]) {
+    crate::crypto::hmac_parts(key, [&value[..], data[0], data[1], data[2]], out);
+}
 
 /// HMAC-SHA-256 of `value ‖ data`. The `hmac` crate leaves its padded key on
 /// the stack; this one's are wiped, and its frame ends before the next MAC.
 #[cfg(not(target_os = "none"))]
 #[inline(never)]
-fn mac(key: &[u8; 32], value: &[u8; 32], data: &[&[u8]], out: &mut [u8; 32]) {
+fn mac(key: &[u8; 32], value: &[u8; 32], data: [&[u8]; 3], out: &mut [u8; 32]) {
     let mut pad = Zeroizing::new([0x36; 64]);
     pad.iter_mut().zip(key).for_each(|(pad, key)| *pad ^= key);
     let mut hash = Sha256::new();

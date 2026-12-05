@@ -2,8 +2,6 @@
 //! its start, enforce the commitment order, and send its MAC only after the
 //! reader approves all three groups. The Hub never holds the keys here.
 use zeroize::Zeroizing;
-#[cfg(target_os = "none")]
-use crate::crypto::{NetworkEntropy, TryCryptoRng};
 
 use crate::{
     Encoder,
@@ -117,7 +115,6 @@ impl CommittedShare {
         start: &[u8],
         peer_share: &Hash,
         output: &'a mut [u8],
-        #[cfg(target_os = "none")] entropy: &mut NetworkEntropy<impl TryCryptoRng>,
     ) -> Result<(Comparison, &'a [u8], Hash), Error> {
         if sha256(start) != self.start {
             return Err(Error::Mismatch);
@@ -131,11 +128,7 @@ impl CommittedShare {
         }
         let transcript = transcript(start, &self.commitment, a, b, output)?;
         codec.validate(Form::Transcript, transcript)?;
-        #[cfg(not(target_os = "none"))]
-        let shared = self.secret.agree(peer_share)?;
-        #[cfg(target_os = "none")]
-        let shared = self.secret.agree_live(peer_share, entropy)?;
-        let comparison = Comparison::from_shared(&shared, transcript)?;
+        let comparison = Comparison::new(self.secret, peer_share, transcript)?;
         Ok((comparison, transcript, self.public))
     }
 }
@@ -147,12 +140,8 @@ pub struct Comparison {
 }
 
 impl Comparison {
-#[cfg(not(target_os = "none"))]
     pub fn new(secret: PairingSecret, peer_share: &Hash, transcript: &[u8]) -> Result<Self, Error> {
-        Self::from_shared(&*secret.agree(peer_share)?, transcript)
-    }
-
-    fn from_shared(shared: &[u8; 32], transcript: &[u8]) -> Result<Self, Error> {
+        let shared = secret.agree(peer_share)?;
         let transcript = sha256(transcript);
         let mut scratch = [0; 40];
         let mut out = Encoder::new(&mut scratch);
@@ -160,7 +149,7 @@ impl Comparison {
         out.uint(Form::SasInfo as u64)?;
         out.bytes(&transcript)?;
         let mut sas = Zeroizing::new([0; 5]);
-        hkdf_sha256(None, shared, out.finish(), &mut *sas)?;
+        hkdf_sha256(None, &*shared, out.finish(), &mut *sas)?;
         let mut keys = Zeroizing::new([[0; 32]; 2]);
         for role in [Role::Inviter, Role::Joiner] {
             let mut out = Encoder::new(&mut scratch);
@@ -168,7 +157,7 @@ impl Comparison {
             out.uint(Form::ConfirmationInfo as u64)?;
             out.uint(role as u64)?;
             out.bytes(&transcript)?;
-            hkdf_sha256(None, shared, out.finish(), &mut keys[role.index()])?;
+            hkdf_sha256(None, &*shared, out.finish(), &mut keys[role.index()])?;
         }
         Ok(Self {
             digits: sas_digits(&sas),
@@ -379,10 +368,7 @@ impl<'a> EnrollmentWrap<'a> {
         Ok(Self(super::codec().decode(Form::Wrap, bytes)?))
     }
 
-    pub fn open(
-        self, secret: &[u8; 32],
-        #[cfg(target_os = "none")] entropy: &mut NetworkEntropy<impl TryCryptoRng>,
-    ) -> Result<super::credentials::CollectionKeys, Error> {
+    pub fn open(self, secret: &[u8; 32]) -> Result<super::credentials::CollectionKeys, Error> {
         use crate::wire::Name;
         let header = self.0.field(0)?.encoded();
         let mut info = [0; 160];
@@ -401,10 +387,7 @@ impl<'a> EnrollmentWrap<'a> {
             .try_into()
             .map_err(|_| Error::Bounds)?;
         let tag = tag.try_into().map_err(|_| Error::Bounds)?;
-        crate::crypto::open_wrap(
-            #[cfg(target_os = "none")] entropy,
-            secret, peer, info, header, tag, &mut payload[..],
-        )?;
+        crate::crypto::open_wrap(secret, peer, info, header, tag, &mut payload[..])?;
         let plain = super::codec().decode(Form::WrapPayload, &payload[..])?;
         let key = |field| {
             let bytes = plain

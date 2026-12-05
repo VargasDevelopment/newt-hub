@@ -2,9 +2,7 @@
 //! HPKE labels and the KEM context are shared by the host and SDK backends.
 use zeroize::{Zeroize, Zeroizing};
 
-#[cfg(not(target_os = "none"))]
-use super::x25519_host;
-use super::{Error, NetworkEntropy, TryCryptoRng, X25519_BASE, hmac_parts, x25519_live};
+use super::{Error, NetworkEntropy, TryCryptoRng, hmac_parts, wrap_public, x25519_agree};
 use crate::canonical_x25519;
 
 const PREFIX: &[u8] = b"HPKE-v1";
@@ -69,8 +67,7 @@ fn schedule(
     )
 }
 
-/// Draw the RFC 9180 GenerateKeyPair seed once. Blinding draws in the SDK
-/// port cannot affect the derived key, encapsulation or ciphertext.
+/// Draw the RFC 9180 GenerateKeyPair seed once.
 pub fn seal_wrap(
     entropy: &mut NetworkEntropy<impl TryCryptoRng>,
     recipient: &[u8; 32],
@@ -85,11 +82,8 @@ pub fn seal_wrap(
     let result = (|| {
         let prk = extract(&[], KEM, b"dkp_prk", &seed[..]);
         let secret: Secret = expand(&prk, KEM, b"sk", &[]);
-        let encapsulation = *x25519_live(&secret, &X25519_BASE, entropy)?;
-        let dh = x25519_live(&secret, recipient, entropy).map_err(|error| match error {
-            Error::Key => Error::Seal,
-            error => error,
-        })?;
+        let encapsulation = wrap_public(&secret);
+        let dh = x25519_agree(&secret, recipient).map_err(|_| Error::Seal)?;
         let (key, nonce) = schedule(&dh, &encapsulation, recipient, info);
         let mut tag = [0; 16];
         if !gcm(true, &key, &nonce, aad, buffer, &mut tag) {
@@ -104,7 +98,6 @@ pub fn seal_wrap(
 }
 
 pub fn open_wrap(
-    #[cfg(target_os = "none")] entropy: &mut NetworkEntropy<impl TryCryptoRng>,
     recipient_secret: &[u8; 32],
     encapsulation: &[u8; 32],
     info: &[u8],
@@ -115,16 +108,10 @@ pub fn open_wrap(
     if !canonical_x25519(encapsulation) {
         return Err(Error::Key);
     }
-    #[cfg(target_os = "none")]
-    let mut multiply = |peer: &[u8; 32]| x25519_live(recipient_secret, peer, entropy);
-    #[cfg(not(target_os = "none"))]
-    let multiply = |peer| x25519_host(recipient_secret, peer);
     let result = (|| {
-        let recipient = multiply(&X25519_BASE)?;
-        let dh = multiply(encapsulation).map_err(|error| match error {
-            Error::Key => Error::Authentication,
-            error => error,
-        })?;
+        let recipient = wrap_public(recipient_secret);
+        let dh =
+            x25519_agree(recipient_secret, encapsulation).map_err(|_| Error::Authentication)?;
         let (key, nonce) = schedule(&dh, encapsulation, &recipient, info);
         let mut saved = *tag;
         if !gcm(false, &key, &nonce, aad, buffer, &mut saved) {

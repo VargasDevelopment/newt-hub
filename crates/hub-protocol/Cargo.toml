@@ -24,6 +24,7 @@ test-faults = ["host-verify"]
 [dependencies]
 aes-gcm-siv = { version = "=0.12.1", optional = true, default-features = false, features = ["aes", "zeroize"] }
 rand_core = { version = "=0.10.1", optional = true, default-features = false }
+x25519-dalek = { version = "=3.0.0", optional = true, default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "=1.9.1", optional = true, default-features = false }
 subtle = { version = "=2.6.1", optional = true, default-features = false }
 # Pin the shared cipher dependencies and enable zeroization across both paths.
@@ -34,7 +35,6 @@ polyval = { version = "=0.7.3", optional = true, default-features = false }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 p256 = { version = "=0.14.0", optional = true, default-features = false, features = ["ecdsa"] }
-x25519-dalek = { version = "=3.0.0", optional = true, default-features = false, features = ["static_secrets", "zeroize"] }
 sha2 = { version = "=0.11.1", optional = true, default-features = false, features = ["zeroize"] }
 hmac = { version = "=0.13.0", optional = true, default-features = false, features = ["zeroize"] }
 hkdf = { version = "=0.13.0", optional = true, default-features = false }
