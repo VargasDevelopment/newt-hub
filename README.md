@@ -114,3 +114,6 @@ cargo run --locked -p newt-hub-server --example dev-seed -- \
 ```
 
 The server tests run `tools/dev-tls.sh` and so need the `openssl` CLI.
+
+The private managed profile has separate [founder deployment](docs/FOUNDER-DEPLOY.md)
+and [operator instructions](docs/HUB-OPERATIONS.md).

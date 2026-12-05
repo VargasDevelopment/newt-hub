@@ -68,6 +68,8 @@ fn tls_pair() -> Tls {
         "tools/dev-tls.sh needs the openssl CLI"
     );
     let config = Config {
+        control_directory: None,
+        trusted_proxy: None,
         origin: format!("https://{HOST}"),
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.0.join(format!("{HOST}.pem")),
@@ -506,7 +508,7 @@ fn a_loopback_reader_gets_the_whole_response() {
             let address = listener.local_addr().unwrap();
             let deadlines = every(Duration::from_secs(5));
             let app = big_app(deadlines);
-            tokio::spawn(accept(listener, tls.acceptor.clone(), app, deadlines));
+            tokio::spawn(accept(listener, tls.acceptor.clone(), app, deadlines, None));
 
             let socket = TcpSocket::new_v4().unwrap();
             socket.set_recv_buffer_size(BUFFER).unwrap();

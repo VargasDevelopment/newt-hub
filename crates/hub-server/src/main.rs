@@ -4,6 +4,23 @@ use newt_hub_server::{Config, Instance};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "control") {
+        args.next();
+        let (Some(command), Some(directory), None) = (args.next(), args.next(), args.next()) else {
+            eprintln!("usage: newt-hub control COMMAND DIRECTORY");
+            return ExitCode::from(2);
+        };
+        return match newt_hub_server::control(directory.as_ref(), &command) {
+            Ok(mode) => {
+                println!("{mode}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("newt-hub control: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let add = args.peek().is_some_and(|arg| arg == "add-a-newt");
     if add {
         args.next();
@@ -36,11 +53,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    eprintln!(
-        "newt-hub: serving {} on {}",
-        config.origin,
-        instance.address()
-    );
+    eprintln!("newt-hub: serving on {}", instance.address());
     instance.wait();
     eprintln!("newt-hub: the accept loop stopped");
     ExitCode::FAILURE

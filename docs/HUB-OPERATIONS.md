@@ -1,0 +1,164 @@
+# Founder-stage operations
+
+Use the dedicated Railway project and environment. Substitution examples use
+`hub.example.com`. The Lead may pause enrollment, suspend sync, and use
+verified rollback and synthetic restore procedures. The Lead may prepare and
+verify an offline live copy. The founder owns first deployment,
+security-incident reopening, stage promotions, physical acceptance,
+reader-facing copy, account/DNS/billing settings and custody of offline keys.
+
+## Pause or suspend
+
+In the linked project use the following local commands via Railway SSH.
+
+```sh
+railway ssh --service hub-server -- newt-hub control status /data/control
+railway ssh --service hub-server -- newt-hub control pause-enrollment /data/control
+railway ssh --service hub-server -- newt-hub control suspend-sync /data/control
+```
+
+`pause-enrollment` blocks private invite issuance and both setup redemptions
+while leaving existing sync and signed reconciliation available. From closed,
+it stays closed. `suspend-sync` blocks all service operations. Both wait for
+an operation already inside the worker's fence to finish. The mode lives
+outside the database and survives deploys and replacement of the DB.
+Missing, unreadable or invalid mode keeps the managed service closed.
+
+Verify `status` after changes and confirm a probe sees the expected behavior.
+A fenced, well-formed POST gets 503 and a `fenced` event. If the command or the
+expected fence cannot be verified, keep the service offline using Railway
+deployment controls. `resume-sync` allows existing sync with setup still
+paused. `open` also allows private setup. After a security incident the
+founder authorizes either reopening command.
+
+## Probe, logs and spending
+
+```sh
+cargo run --locked -p newt-hub-server --example synthetic-probe -- \
+  tls https://hub.example.com /path/to/approved-edge-ca.pem
+cargo run --locked -p newt-hub-server --example synthetic-probe -- \
+  sync https://hub.example.com /path/to/approved-edge-ca.pem
+```
+
+Use a separately verified CA PEM for the endpoint under test. The probe
+requires TLS 1.2 with hostname verification and only that CA set, with no
+redirects. The TLS mode expects the origin's 400 on an empty challenge. The
+sync mode writes one encrypted synthetic position and verifies its signed
+read-back using only the deterministic one-reader `dev-seed` collection. Use it on the disposable synthetic dataset
+before founder use, or on an isolated authorized staging run. The single
+private-enrollment store cannot host both populations. In the live founder
+dataset, use the TLS probe and aggregate sync outcomes. When the switch is
+closed, confirm the 503 and the application `fenced` event separately.
+
+Run the probe after a deployment, TLS change or recovery and during the
+Lead's routine checks. Hand off exceptions to the backup operator in the
+existing private channel. Confirm each UTC day has a `backup_ok` and a matching
+object; page the Lead for a missing copy or failure. Check both services'
+CPU, RAM and egress and the SQLite volume's disk usage. Review workspace
+month-to-date and projected compute against the $5 credit and $10 hard cap,
+including the connector's share. Check disk at 50% and 75% and investigate
+persistent CPU/RAM spikes, more 503s or rising egress. Route built-in alerts
+where available and use the existing Lead check for metrics without a Hobby
+alert. Review R2 account storage and Class A usage alongside N2; investigate
+at 5 GB or 500,000 Class A operations. Avoid capacity decisions from the
+synthetic run alone.
+
+The app logs only timestamp, route class, result, duration, buffered request
+and prepared response byte counts, event and verified client IP. Byte counts
+are null when unavailable. Queue saturation reports `overloaded`. Rate-limit
+blocks at Cloudflare never enter the app. It trusts the configured forwarding
+header only when the socket peer matches a DNS address of the connector in
+the isolated Railway environment. A fresh lookup covers connector redeploys.
+Use protected-field canaries during staging and confirm this peer match in
+Railway before sending founder data.
+
+## Rollback
+
+Suspend sync and verify it stopped. Save the current deployment ID and
+capture a verified database-only copy if the storage is readable. Select
+the previous known-good, control-aware deployment in Railway and roll back
+the app image with the current compatible configuration. Preserve the
+volume and the current database. If the earlier image cannot read the schema
+or honor the fence, keep service offline and prepare a forward correction.
+Verify the mode, HTTPS and DB startup. Test with synthetic data, then
+restore only the authorized service mode. Escalate if any recovery evidence
+is uncertain.
+
+## Backup and offline restore
+
+The server container checks every 15 minutes for the current UTC day's
+snapshot once the database contains an enrollment. It uses SQLite's online backup API via `.backup`, confirms
+`quick_check`, encrypts to the offline age recipient, and creates the object only when
+that key is absent. A retry after loss of the local completion stamp preserves
+the day's existing copy. It uploads one independent object
+per UTC day per dataset under `backups/<dataset>/YYYY-MM-DD.sqlite.age`.
+The 64 MiB limit per object bounds the two daily streams to about 4 GiB
+over 30 days. Watch growth well before the per-object limit. The Railway
+volume, operator mode, TLS keys and any future suppression ledger are outside
+the backup boundary. Keep Railway volume snapshots disabled. A volume restore
+would roll back the maintenance mode together with the database.
+
+On a trusted restoration workstation, use scoped read-only S3 credentials
+in the environment for the download
+and the founder's independently held decryption identity. The restored
+database goes in a restricted directory. Use the key corresponding to the
+snapshot, including after rotation.
+
+```sh
+umask 077
+export HUB_ORIGIN=https://hub.example.com
+deploy/backup.sh drill backups/synthetic/YYYY-MM-DD.sqlite.age \
+  /path/to/age-identity /private/drill/new-hub.sqlite
+```
+
+The drill verifies age authentication, SQLite integrity, Hub application ID
+and origin binding before publishing a new output file. Confirm that the
+object came from the expected deployment and backup run. A wrong key, wrong
+origin, corrupt input or existing destination fails. Measure elapsed time
+and check the snapshot date. Keep controlled temporary artifacts only for
+the drill. Keep the decryption identity off Railway.
+
+Use the following offline procedure to install an already verified synthetic
+copy. For a live incident, the Lead can use step 1 to keep the original
+service offline and the drill above to prepare a copy for the founder.
+
+1. Suspend sync. On Railway SSH create `/data/control/offline` and run
+   `sync -f /data/control`. Redeploy the same known-good image. It starts
+   only the maintenance shell container. SSH into the new deployment
+   instance and verify `test -f /run/hub/offline` and a `closed` mode.
+   Preserve the existing files and WAL as evidence outside the served
+   path. Check available volume space before making copies.
+2. Get the private deployment **instance** ID from Railway and transfer the
+   candidate using `scp <candidate> <instance-id>@ssh.railway.com:/data/control/verified.sqlite`
+   with the registered SSH key. Verify the candidate's SHA-256 from both
+   ends. Run as the Hub operator on Railway. The path to restore is
+   `/data/synthetic/hub.sqlite`. Check that `HUB_DATASET` is `synthetic`
+   before continuing.
+3. Save a pre-restore copy if readable. With the app offline, run these
+   commands for the synthetic dataset. The SQLite backup API handles the
+   WAL.
+
+   ```sh
+   test "${HUB_DATASET:-}" = synthetic &&
+     test -f /run/hub/offline &&
+     test "$(newt-hub control status /data/control)" = closed &&
+     sqlite3 -batch -bail /data/synthetic/hub.sqlite \
+       'PRAGMA synchronous=FULL;' '.restore /data/control/verified.sqlite' \
+       'PRAGMA integrity_check;'
+   ```
+
+   Require `ok`. Remove the transferred candidate after verification. For a
+   fresh synthetic seed, use the same procedure with a new local
+   `dev-seed --readers 1` DB bound to the target HTTPS origin.
+4. In a synthetic drill, remove `/data/control/offline`, sync the directory
+   and redeploy. Verify closed mode on boot, run `resume-sync`, then run the
+   signed probe and verify the expected synthetic position. Suspend if either
+   check fails.
+5. Keep restored live data closed. Live reopening requires the independently
+   retained suppression evidence in [SPEC-REF-1](PROTOCOL.md#spec-ref-1--storage-and-supervised-restore),
+   which this deployment profile does not provide. The founder decides the
+   next step, such as a fresh live dataset and re-enrollment.
+
+[Railway SSH and file transfers](https://docs.railway.com/cli/ssh) ·
+[Railway logging](https://docs.railway.com/observability/logs) ·
+[Cloudflare R2 limits](https://developers.cloudflare.com/r2/platform/limits/)

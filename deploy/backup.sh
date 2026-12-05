@@ -1,0 +1,107 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+# At most one object per UTC day per dataset. Bound the two prefixes to
+# under 4 GiB at 30 days, before any delayed lifecycle cleanup.
+max_snapshot_bytes=$((64 * 1024 * 1024))
+
+backup_log() {
+    printf '{"timestamp_unix_ms":%s,"event":"%s"}\n' "$(date +%s%3N)" "$1"
+}
+
+# Each object is a complete age-encrypted snapshot, so R2 can expire it
+# independently. The only decryption identity lives with the founder.
+r2_object() {
+    local object=$1
+    shift
+    [[ ${HUB_R2_ACCOUNT:-} =~ ^[0-9a-f]{32}$ &&
+       ${HUB_R2_BUCKET:-} =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ &&
+       ${HUB_R2_ACCESS_KEY_ID:-} =~ ^[[:alnum:]]+$ &&
+       ${HUB_R2_SECRET_ACCESS_KEY:-} =~ ^[[:alnum:]]+$ ]] || return 1
+    # Supply the signing key over stdin, never through argv or curl output.
+    printf 'user = "%s:%s"\n' "$HUB_R2_ACCESS_KEY_ID" "$HUB_R2_SECRET_ACCESS_KEY" |
+        curl --disable --config - --silent --fail --proto '=https' --noproxy '*' \
+            --connect-timeout 10 --max-time 300 --aws-sigv4 'aws:amz:auto:s3' "$@" \
+            "https://$HUB_R2_ACCOUNT.r2.cloudflarestorage.com/$HUB_R2_BUCKET/$object"
+}
+
+snapshot() (
+    set -e
+    local database="$1" object="$2" checksum status
+    [[ -s "$database" ]] || exit 1
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    cd "$work"
+    sqlite3 -batch -bail -readonly -cmd '.timeout 5000' "$database" '.backup snapshot.sqlite'
+    [[ $(sqlite3 -batch -bail -readonly snapshot.sqlite 'PRAGMA quick_check;') == ok ]] || exit 1
+    [[ $(stat -c %s snapshot.sqlite) -lt $max_snapshot_bytes ]] || exit 1
+    age -r "${HUB_BACKUP_RECIPIENT:?}" -o snapshot.age snapshot.sqlite
+    [[ $(stat -c %s snapshot.age) -le $max_snapshot_bytes ]] || exit 1
+    checksum=$(sha256sum snapshot.age)
+    # Protect the day's copy even when the local completion stamp is lost.
+    if status=$(r2_object "$object" --header "x-amz-content-sha256: ${checksum%% *}" \
+        --header 'If-None-Match: *' --upload-file snapshot.age --output /dev/null \
+        --write-out '%{http_code}'); then
+        [[ $status == 200 ]]
+    else
+        [[ $status == 412 ]]
+    fi
+)
+
+restore() (
+    set -e
+    local object="$1" identity="$2" output="$3"
+    [[ $object =~ ^backups/(live|synthetic)/[0-9]{4}-[0-9]{2}-[0-9]{2}[.]sqlite[.]age$ ]] || exit 1
+    work=$(mktemp -d -- "$(dirname -- "$output")/.restore.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    r2_object "$object" --max-filesize "$max_snapshot_bytes" --output "$work/snapshot.age"
+    age -d -i "$identity" -o "$work/hub.sqlite" "$work/snapshot.age"
+    [[ $(sqlite3 -batch -bail -readonly "$work/hub.sqlite" 'PRAGMA integrity_check;') == ok &&
+       $(sqlite3 -batch -bail -readonly "$work/hub.sqlite" 'PRAGMA application_id;') == 1313363266 &&
+       $(sqlite3 -batch -bail -readonly "$work/hub.sqlite" 'SELECT origin FROM hub;') == "${HUB_ORIGIN:?}" ]] || exit 1
+    # Refuse to overwrite any existing file. Publish only after authentication
+    # and all SQLite checks pass.
+    ln -T -- "$work/hub.sqlite" "$output"
+)
+
+daily() (
+    set -e
+    local directory="/data/$HUB_DATASET" today populated
+    exec 9>"$directory/backup.lock"
+    flock -n 9
+    today=$(date -u +%F)
+    if [[ -f "$directory/backup-day" && $(cat "$directory/backup-day") == "$today" ]]; then
+        exit 0
+    fi
+    populated=$(sqlite3 -batch -bail -readonly -cmd '.timeout 5000' \
+        "$directory/hub.sqlite" 'SELECT EXISTS (SELECT 1 FROM collections);')
+    [[ $populated == 1 ]] || exit 0
+    snapshot "$directory/hub.sqlite" "backups/$HUB_DATASET/$today.sqlite.age"
+    printf '%s\n' "$today" > "$directory/backup-day"
+    backup_log backup_ok
+)
+
+case "${1:-}" in
+    schedule|once)
+        case "${HUB_DATASET:-}" in live|synthetic) ;; *) exit 2 ;; esac
+        if [[ $1 == once ]]; then
+            trap 'backup_log backup_failed' ERR
+            (daily) 2>/dev/null
+            exit
+        fi
+        while :; do
+            # Use a separate shell so errexit stays active inside daily.
+            if [[ -s "/data/$HUB_DATASET/hub.sqlite" ]]; then
+                "$0" once || true
+            fi
+            sleep 900
+        done
+        ;;
+    drill)
+        [[ $# == 4 ]] || exit 2
+        trap 'backup_log restore_drill_failed' ERR
+        (restore "$2" "$3" "$4") 2>/dev/null
+        backup_log restore_drill_ok
+        ;;
+    *) echo 'usage: backup.sh once | schedule | drill OBJECT AGE_IDENTITY NEW_OUTPUT' >&2; exit 2 ;;
+esac

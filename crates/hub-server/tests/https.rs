@@ -42,6 +42,8 @@ struct Provisioned {
 /// with its own device grant, then start the instance on loopback.
 fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
     Config {
+        control_directory: None,
+        trusted_proxy: None,
         origin: origin.into(),
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.join(format!("{host}.pem")),
@@ -509,4 +511,79 @@ fn a_first_file_claims_one_empty_collection_across_concurrent_https_requests() {
     newt_hub_server::add_a_newt(&config, &join).unwrap();
     let text = std::fs::read_to_string(join).unwrap();
     assert_eq!(text.lines().nth(1), Some("join"));
+}
+
+#[test]
+fn local_control_fences_setup_and_sync_on_a_running_hub() {
+    use std::{fs, process::Command};
+
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HUB_A.1]);
+    let mut config = config(&dir.0, HUB_A);
+    let control_dir = dir.0.join("control");
+    fs::create_dir(&control_dir).unwrap();
+    config.control_directory = Some(control_dir.clone());
+    let (collection, grant) = provision(&config.database, HUB_A.0, |hub| {
+        let collection = hub.install_collection(&fixture("genesis")).unwrap();
+        (collection, hub.issue_grant(collection, A).unwrap())
+    });
+    let instance = Instance::start(&config).unwrap();
+    let mut net = Https::new(instance.address(), HUB_A.1, &dir.0.join("ca.pem"));
+    let challenge = [0x81, 0x50].into_iter().chain(grant).collect::<Vec<_>>();
+    let post = |net: &mut Https, op, bytes: &[u8]| {
+        net.send(op, &["application/cbor"], bytes.to_vec())
+            .unwrap()
+            .0
+    };
+    let command = |command, expected: &[u8]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_newt-hub"))
+            .args(["control", command])
+            .arg(&control_dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected);
+    };
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(post(&mut net, "challenge", &challenge), unavailable);
+    command("pause-enrollment", b"closed\n");
+    assert_eq!(post(&mut net, "challenge", &challenge), unavailable);
+
+    command("open", b"open\n");
+    let invite = dir.0.join("newt-sync.txt");
+    assert!(newt_hub_server::add_a_newt(&config, &invite).is_ok());
+    assert_eq!(post(&mut net, "challenge", &challenge), StatusCode::OK);
+    assert_eq!(post(&mut net, "setup/first", &[]), StatusCode::BAD_REQUEST);
+
+    command("pause-enrollment", b"sync-only\n");
+    assert_eq!(post(&mut net, "setup/first", &[]), unavailable);
+    assert_eq!(post(&mut net, "setup/join", &[]), unavailable);
+    assert!(newt_hub_server::add_a_newt(&config, &dir.0.join("second")).is_err());
+    assert!(!dir.0.join("second").exists());
+    assert_eq!(post(&mut net, "challenge", &challenge), StatusCode::OK);
+    let reader = Client::new(HUB_A.0, &ca_trust(HUB_A.1), grant, collection, Key::new(2)).unwrap();
+    assert_eq!(
+        reader.call(
+            &mut net,
+            Operation::RecordRead,
+            &client::record_read(&[5; 16])
+        ),
+        Ok(vec![0xf6])
+    );
+
+    command("suspend-sync", b"closed\n");
+    assert_eq!(post(&mut net, "record/read", &[]), unavailable);
+    command("resume-sync", b"sync-only\n");
+    assert_eq!(post(&mut net, "challenge", &challenge), StatusCode::OK);
+    fs::write(control_dir.join("mode"), b"open\ninvalid").unwrap();
+    assert_eq!(post(&mut net, "challenge", &challenge), unavailable);
+    drop(instance);
+    let restarted = Instance::start(&config).unwrap();
+    let mut net = Https::new(restarted.address(), HUB_A.1, &dir.0.join("ca.pem"));
+    assert_eq!(
+        net.send("challenge", &["application/cbor"], challenge)
+            .unwrap()
+            .0,
+        unavailable
+    );
 }

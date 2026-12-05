@@ -13,6 +13,15 @@ use crate::{Config, SystemEntropy, serve, sqlite::SqliteStorage};
 /// Write the setup file on the Hub, independently of the network listener.
 /// Its private access mode is set before any credential bytes are written.
 pub fn add_a_newt(config: &Config, destination: &Path) -> Result<(), String> {
+    crate::control::guarded(
+        config.control_directory.as_deref(),
+        crate::control::Mode::Open,
+        || write_invite(config, destination),
+    )
+    .ok_or_else(|| "Setup is paused.".to_string())?
+}
+
+fn write_invite(config: &Config, destination: &Path) -> Result<(), String> {
     if !hub::valid_origin(&config.origin) {
         return Err("Use a canonical HTTPS origin.".into());
     }
