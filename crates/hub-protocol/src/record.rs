@@ -49,7 +49,7 @@ impl FileDigest {
         self.0.update(bytes);
     }
 
-    pub fn finish(self) -> Hash {
+    pub fn finish(mut self) -> Hash {
         self.0.finish()
     }
 }

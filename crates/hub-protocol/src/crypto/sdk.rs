@@ -27,10 +27,12 @@ impl Sha256 {
         assert!(unsafe { nb_hub_sha_update(self, input.as_ptr(), input.len()) } == 0);
     }
 
-    pub(crate) fn finish(mut self) -> [u8; 32] {
+    pub(crate) fn finish(&mut self) -> [u8; 32] {
         let mut output = [0; 32];
-        // SAFETY: this is the sole context owner and the output is 32 bytes.
-        assert!(unsafe { nb_hub_sha_finish(&mut self, output.as_mut_ptr()) } == 0);
+        // Finish in the original owner. Moving a partially filled SDK context
+        // can leave an unwiped copy of a short input, including entropy.
+        // SAFETY: exclusive context and disjoint fixed 32-byte output.
+        assert!(unsafe { nb_hub_sha_finish(self, output.as_mut_ptr()) } == 0);
         output
     }
 }

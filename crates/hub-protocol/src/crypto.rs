@@ -17,8 +17,8 @@ impl FileHash {
     pub(crate) fn update(&mut self, bytes: &[u8]) {
         self.0.update(bytes);
     }
-    pub(crate) fn finish(self) -> [u8; 32] {
-        self.0.finalize().into()
+    pub(crate) fn finish(&mut self) -> [u8; 32] {
+        self.0.finalize_reset().into()
     }
 }
 
