@@ -99,6 +99,7 @@ pub struct Instance {
     runtime: Option<Runtime>,
     accept: Option<tokio::task::JoinHandle<()>>,
     worker: Option<thread::JoinHandle<()>>,
+    worker_stopped: Option<oneshot::Receiver<()>>,
 }
 
 impl Instance {
@@ -117,29 +118,47 @@ impl Instance {
         let listener = runtime
             .block_on(TcpListener::bind(config.bind))
             .map_err(StartError::Io)?;
-        let address = listener.local_addr().map_err(StartError::Io)?;
         let storage =
             SqliteStorage::open(&config.database, &config.origin).map_err(StartError::Database)?;
         let hub =
             Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?;
-        let (queue, worker) =
+        let (queue, worker, worker_stopped) =
             worker(hub, config.control_directory.clone()).map_err(StartError::Io)?;
-        let routes = Routes {
-            queue,
-            body: config.deadlines.body,
-        };
-        let accept = runtime.spawn(accept(
+        Self::spawn(
+            runtime,
             listener,
             acceptor,
-            app(routes),
+            queue,
+            worker,
+            worker_stopped,
             config.deadlines,
             config.trusted_proxy.clone(),
-        ));
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        runtime: Runtime,
+        listener: TcpListener,
+        acceptor: TlsAcceptor,
+        queue: mpsc::Sender<Job>,
+        worker: thread::JoinHandle<()>,
+        worker_stopped: oneshot::Receiver<()>,
+        deadlines: Deadlines,
+        trusted_proxy: Option<(String, HeaderName)>,
+    ) -> Result<Self, StartError> {
+        let address = listener.local_addr().map_err(StartError::Io)?;
+        let routes = Routes {
+            queue,
+            body: deadlines.body,
+        };
+        let accept = runtime.spawn(accept(listener, acceptor, app(routes), deadlines, trusted_proxy));
         Ok(Self {
             address,
             runtime: Some(runtime),
             accept: Some(accept),
             worker: Some(worker),
+            worker_stopped: Some(worker_stopped),
         })
     }
 
@@ -147,10 +166,21 @@ impl Instance {
         self.address
     }
 
-    /// Serve until the process stops. Returns only if the accept loop panicked.
+    /// Serve until the process stops. Returns if the accept loop or SQLite
+    /// worker stops so the supervisor can restart the service.
     pub fn wait(mut self) {
-        if let (Some(runtime), Some(accept)) = (&self.runtime, self.accept.take()) {
-            let _ = runtime.block_on(accept);
+        if let (Some(runtime), Some(mut accept), Some(mut worker_stopped)) =
+            (&self.runtime, self.accept.take(), self.worker_stopped.take())
+        {
+            let _ = runtime.block_on(std::future::poll_fn(|cx| {
+                if Pin::new(&mut accept).poll(cx).is_ready()
+                    || Pin::new(&mut worker_stopped).poll(cx).is_ready()
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }));
         }
     }
 }
@@ -193,26 +223,47 @@ pub(crate) fn tls(config: &Config) -> Result<(ServerConfig, hub::Hash), StartErr
 fn worker(
     mut hub: Hub<SqliteStorage, SystemEntropy>,
     control_directory: Option<PathBuf>,
-) -> io::Result<(mpsc::Sender<Job>, thread::JoinHandle<()>)> {
+) -> io::Result<(
+    mpsc::Sender<Job>,
+    thread::JoinHandle<()>,
+    oneshot::Receiver<()>,
+)> {
+    start_worker(move |operation, body| {
+        let required = match operation {
+            Operation::SetupFirst | Operation::SetupJoin => control::Mode::Open,
+            _ => control::Mode::SyncOnly,
+        };
+        control::guarded(control_directory.as_deref(), required, || {
+            match SystemTime::now().duration_since(UNIX_EPOCH) {
+                Ok(now) => hub.handle(operation, body, now.as_secs()),
+                Err(_) => Err(hub::Error::Storage),
+            }
+        })
+    })
+}
+
+fn start_worker<F>(
+    mut handle: F,
+) -> io::Result<(
+    mpsc::Sender<Job>,
+    thread::JoinHandle<()>,
+    oneshot::Receiver<()>,
+)>
+where
+    F: FnMut(Operation, &Bytes) -> Option<hub::Result<Vec<u8>>> + Send + 'static,
+{
     let (queue, mut jobs) = mpsc::channel::<Job>(MAX_QUEUED);
+    let (alive, stopped) = oneshot::channel::<()>();
     let worker = thread::Builder::new()
         .name("newt-hub-sqlite".into())
         .spawn(move || {
+            let _alive = alive;
             while let Some(job) = jobs.blocking_recv() {
-                let required = match job.operation {
-                    Operation::SetupFirst | Operation::SetupJoin => control::Mode::Open,
-                    _ => control::Mode::SyncOnly,
-                };
-                let result = control::guarded(control_directory.as_deref(), required, || {
-                    match SystemTime::now().duration_since(UNIX_EPOCH) {
-                        Ok(now) => hub.handle(job.operation, &job.body, now.as_secs()),
-                        Err(_) => Err(hub::Error::Storage),
-                    }
-                });
+                let result = handle(job.operation, &job.body);
                 let _ = job.reply.send(result);
             }
         })?;
-    Ok((queue, worker))
+    Ok((queue, worker, stopped))
 }
 
 fn app(routes: Routes) -> Router {

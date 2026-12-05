@@ -519,3 +519,65 @@ fn a_loopback_reader_gets_the_whole_response() {
             assert_eq!(body(&seen).len(), BIG);
         });
 }
+
+// A worker thread panic stops Instance::wait promptly and closes the listener
+// instead of leaving the accept loop alive serving 503 forever.
+#[test]
+fn a_worker_panic_stops_instance_wait() {
+    let tls = tls_pair();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime
+        .block_on(TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
+        .unwrap();
+    let (queue, worker, worker_stopped) =
+        start_worker(|_, _| panic!("synthetic worker failure")).unwrap();
+    let instance = Instance::spawn(
+        runtime,
+        listener,
+        tls.acceptor.clone(),
+        queue,
+        worker,
+        worker_stopped,
+        every(Duration::from_secs(5)),
+        None,
+    )
+    .unwrap();
+    let address = instance.address();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        instance.wait();
+        let _ = done_tx.send(());
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            timeout(Duration::from_secs(2), async {
+                let tcp = TcpStream::connect(address).await.unwrap();
+                let mut stream = tls.connect(tcp).await;
+                let request = b"POST /v1/challenge HTTP/1.1\r\nHost: hub.example.com\r\n\
+                    Content-Type: application/cbor\r\nContent-Length: 1\r\n\r\n\xf6";
+                write_all(&mut stream, request).await;
+                let _ = until_closed(&mut stream, Duration::ZERO).await;
+            })
+            .await
+            .expect("worker panic request must finish within 2s");
+        });
+
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    done_rx
+        .recv_timeout(remaining)
+        .expect("Instance::wait must return after a worker panic");
+    waiter.join().unwrap();
+    assert!(
+        std::net::TcpStream::connect(address).is_err(),
+        "listener must close once Instance::wait stops"
+    );
+}

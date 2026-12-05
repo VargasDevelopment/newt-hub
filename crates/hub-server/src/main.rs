@@ -2,7 +2,25 @@ use std::process::ExitCode;
 
 use newt_hub_server::{Config, Instance};
 
+fn panic_notice(info: &std::panic::PanicHookInfo<'_>) -> String {
+    match info.location() {
+        Some(at) => format!("newt-hub: panic at {}:{}:{}", at.file(), at.line(), at.column()),
+        None => "newt-hub: panic".into(),
+    }
+}
+
+fn install_panic_hook() {
+    // Log only the panic location (never raw panic payloads) and abort so
+    // start-hub.sh and Railway restart the service instead of serving 503s.
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{}", panic_notice(info));
+        std::process::abort();
+    }));
+}
+
 fn main() -> ExitCode {
+    install_panic_hook();
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().is_some_and(|arg| arg == "control") {
         args.next();
@@ -55,6 +73,31 @@ fn main() -> ExitCode {
     };
     eprintln!("newt-hub: serving on {}", instance.address());
     instance.wait();
-    eprintln!("newt-hub: the accept loop stopped");
+    eprintln!("newt-hub: service loop stopped");
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install_panic_hook;
+
+    #[test]
+    #[ignore = "child process of production_panic_hook_aborts_and_omits_payload"]
+    fn panic_hook_child() {
+        install_panic_hook();
+        panic!("sensitive-request-payload");
+    }
+
+    #[test]
+    fn production_panic_hook_aborts_and_omits_payload() {
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args(["--ignored", "--exact", "tests::panic_hook_child", "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "hook must terminate nonzero");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("newt-hub: panic at "), "{stderr}");
+        assert!(!stderr.contains("sensitive-request-payload"), "{stderr}");
+    }
 }
