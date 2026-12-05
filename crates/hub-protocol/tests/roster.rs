@@ -184,6 +184,15 @@ fn authority_signs_kinds_one_to_six_and_recovery_signs_only_kind_seven() {
             "{kind}"
         );
     }
+    let legal = fixture("signer-2-authority");
+    let retiring = fixture("signer-2-retiring");
+    assert_eq!(&legal[..legal.len() - 64], &retiring[..retiring.len() - 64]);
+    assert!(newt_hub_protocol::verify::HostPort::verify(
+        &support::hub::Key::new(1).public(),
+        &sha256(&retiring[2..retiring.len() - 66]),
+        retiring[retiring.len() - 64..].try_into().unwrap(),
+    ).unwrap());
+    assert_eq!(provision.advance(&retiring).err(), Some(Error::Signature));
     // Kind 4 is signed by the recovery key it provisions. Kind 7 is signed by
     // the parent authority.
     for (parent, legal, forged) in [
