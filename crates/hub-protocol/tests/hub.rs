@@ -1382,6 +1382,30 @@ fn removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps() {
     assert_eq!(client::open_position(&roster, &next_key, &book, &live).unwrap().locator, locator);
     assert!(client::open_position(&roster, &[2; 32], &book, &live).is_err());
 
+    // The firmware uses the same manifest with only its adopted head table.
+    use newt_hub_protocol::{client::Read, roster::SignedSuccessor};
+    let read = |bytes| {
+        let Read::Record(envelope) = Read::decode(P256::HOST, bytes, &collection, &book).unwrap()
+            else { panic!("expected the migrated envelope") };
+        envelope
+    };
+    let rotation = SignedSuccessor::decode(P256::HOST, &signed).unwrap();
+    let row = |version| match version {
+        1 => Some(at.head),
+        2 => Some(next.head),
+        _ => None,
+    };
+    let proof = read(&live).verify_migration(&next, &rotation, row).unwrap();
+    let admitted = read(&live).admit_migration(&proof).unwrap();
+    assert_eq!(admitted.open(&next_key, &mut [0; newt_hub_protocol::wire::RECORD_BUCKET]).unwrap(), locator);
+    assert!(read(&live).verify_migration(&next, &rotation, |_| None).is_err(), "unadopted rotation");
+    let omission = SignedSuccessor::decode(P256::HOST, &omission).unwrap();
+    assert!(read(&live).verify_migration(&next, &omission, row).is_err(), "another manifest");
+    let mut damaged = live.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(read(&damaged).verify_migration(&next, &rotation, row).is_err(), "another envelope");
+    assert!(read(&damaged).admit_migration(&proof).is_err(), "reused proof");
+
     // The retired device still has its old service key and may obtain a new
     // setup file. It must not regain even relay access with the old identity.
     assert_eq!(

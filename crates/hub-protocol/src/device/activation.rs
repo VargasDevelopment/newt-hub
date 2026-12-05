@@ -850,6 +850,29 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         }
     }
 
+    /// Reseal an active identity with keys verified against a durable
+    /// rotation. A torn save retains the previous sealed credentials.
+    pub fn adopt_epoch(
+        &mut self,
+        radio: &mut impl Radio,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        keys: super::pairing::EpochKeys,
+    ) -> Outcome {
+        let status = match self.known() {
+            Ok(status @ Status::Active { .. }) => status,
+            Ok(_) => return Refusal::Status.into(),
+            Err(refusal) => return refusal.into(),
+        };
+        if let Some(refusal) = self.gate(radio) {
+            return refusal.into();
+        }
+        self.seal_and_commit(status, |key, sealed, output, plain| {
+            reseal((status, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
+                keys.apply(credentials).then_some(()).ok_or(Refusal::Attempt)
+            })
+        })
+    }
+
     /// Replace the endpoint trust with an approved descriptor.
     pub fn replace_trust(
         &mut self,

@@ -121,7 +121,7 @@ impl<'a> SignedSuccessor<'a> {
         self.body()?.field(0)?.view(Form::Core).field(2)?.bytes()
     }
 
-    fn body(&self) -> core::result::Result<View<'a>, crate::Error> {
+    pub(crate) fn body(&self) -> core::result::Result<View<'a>, crate::Error> {
         Ok(self.0.field(0)?.view(Form::SignedBody))
     }
 }

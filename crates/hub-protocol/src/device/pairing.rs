@@ -404,6 +404,62 @@ impl<'a> EnrollmentWrap<'a> {
     }
 }
 
+/// Replacement keys opened from a surviving device's committed wrap.
+pub struct EpochKeys {
+    previous: crate::roster::Checkpoint,
+    checkpoint: crate::roster::Checkpoint,
+    device: crate::record::Id,
+    keys: super::credentials::CollectionKeys,
+}
+
+impl EpochKeys {
+    pub fn verify(
+        roster: &crate::roster::VerifiedRoster,
+        credentials: &super::credentials::DeviceCredentials,
+        wrap: &[u8],
+    ) -> Result<Self, Error> {
+        let previous = credentials.checkpoint;
+        let checkpoint = roster.checkpoint();
+        if checkpoint.collection != previous.collection
+            || previous.epoch.checked_add(1) != Some(checkpoint.epoch)
+            || checkpoint.version <= previous.version
+        {
+            return Err(Error::Mismatch);
+        }
+        let keys = EnrollmentWrap::verify(roster, roster, &credentials.device, wrap)?
+            .open(&credentials.secrets.wrap)?;
+        if !Self::replaces(credentials, &keys) {
+            return Err(Error::Mismatch);
+        }
+        Ok(Self { previous, checkpoint, device: credentials.device, keys })
+    }
+
+    pub fn checkpoint(&self) -> crate::roster::Checkpoint {
+        self.checkpoint
+    }
+
+    fn replaces(
+        credentials: &super::credentials::DeviceCredentials,
+        new: &super::credentials::CollectionKeys,
+    ) -> bool {
+        use subtle::ConstantTimeEq;
+        credentials.keys.as_ref().is_some_and(|old| {
+            bool::from(old.id.ct_eq(&new.id[..]) & !old.content.ct_eq(&new.content[..]))
+        })
+    }
+
+    pub(super) fn apply(self, credentials: &mut super::credentials::DeviceCredentials) -> bool {
+        if credentials.checkpoint != self.previous || credentials.device != self.device
+            || !Self::replaces(credentials, &self.keys)
+        {
+            return false;
+        }
+        credentials.keys = Some(self.keys);
+        credentials.checkpoint = self.checkpoint;
+        true
+    }
+}
+
 /// The two purpose-separated key possession signatures in step 9 or 10.
 pub struct Possession {
     pub signing: [u8; 64],

@@ -2046,3 +2046,96 @@ fn an_expired_pending_enrollment_can_be_restarted_with_a_new_grant() {
     assert_eq!(device.pin_joining(&mut radio_off(), &mut random, &joiner.grant, checkpoint(1), ATTEMPT),
         Outcome::Refused(Refusal::Attempt));
 }
+
+#[cfg(feature = "host-verify")]
+#[test]
+fn an_epoch_wrap_reseals_only_the_surviving_identity_and_survives_cuts() {
+    use newt_hub_protocol::{
+        crypto::{sha256, wrap_public},
+        device::pairing::EpochKeys,
+        hub::client::Signer,
+        roster::{MAX_ROTATION_WRAP, P256, VerifiedRoster, signed_successor},
+    };
+    use epoch_fixture::{Key, cbor, member};
+    let mut credentials = credentials(Trust::Pin([8; 32]));
+    let public = wrap_public(&credentials.secrets.wrap);
+    let public: String = public.iter().map(|byte| format!("{byte:02x}")).collect();
+    let authority = Key::new(11);
+    let first = member(credentials.device, 1, &authority, &Key::new(12), &public);
+    let retired = [9; 16];
+    let other_wrap: String = wrap_public(&[9; 32]).iter().map(|byte| format!("{byte:02x}")).collect();
+    let other = member(retired, 2, &Key::new(13), &Key::new(14), &other_wrap);
+    let genesis = cbor(|out| {
+        out.array(4)?;
+        out.uint(1)?;
+        out.uint(1)?;
+        out.uint(1)?;
+        out.raw(&first)
+    });
+    let collection = sha256(&genesis);
+    let root = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap();
+    let mut random = entropy();
+    let signed = |body: &[u8]| {
+        let mut buffer = [0; 4096];
+        let signature = authority.sign_prehash(&sha256(body));
+        signed_successor(body, &signature, &mut buffer).unwrap().to_vec()
+    };
+    let mut body = [0; 4096];
+    let mut add_wrap = [0; MAX_ROTATION_WRAP];
+    let old = keys();
+    let add = root.add_device(&other, &mut random, &old.id, &old.content, &mut body, &mut add_wrap).unwrap();
+    let parent = root.advance(&signed(add.body)).unwrap();
+    let manifest = [0x82, 0x18, 24, 0x80];
+    let new_key = [42; 32];
+    let mut wraps = [[0; MAX_ROTATION_WRAP]; 1];
+    let rotation = parent.remove_device(&retired, &manifest, &mut random, &old.id, &new_key, &mut body, &mut wraps).unwrap();
+    let roster = parent.advance(&signed(rotation.body)).unwrap();
+    let wrap = rotation.issued().next().unwrap();
+    credentials.checkpoint = root.checkpoint();
+    credentials.keys = Some(old);
+    let mut wrong = wrap.to_vec();
+    *wrong.last_mut().unwrap() ^= 1;
+    assert!(EpochKeys::verify(&roster, &credentials, &wrong).is_err(), "wrong commitment");
+    credentials.device = retired;
+    assert!(EpochKeys::verify(&roster, &credentials, wrap).is_err(), "retired recipient");
+    credentials.device = [4; 16];
+    credentials.keys.as_mut().unwrap().content = Zeroizing::new(new_key);
+    assert!(EpochKeys::verify(&roster, &credentials, wrap).is_err(), "reused content key");
+    credentials.keys = Some(keys());
+    credentials.keys.as_mut().unwrap().id[0] ^= 1;
+    assert!(EpochKeys::verify(&roster, &credentials, wrap).is_err(), "changed ID key");
+    credentials.keys = Some(keys());
+
+    let disk = Shared::default();
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.begin_bootstrap(&mut radio_off(), &mut random, &credentials), Outcome::Saved);
+    assert_eq!(device.activate_bootstrap(&mut radio_off(), &mut random, &credentials.grant, &collection), Outcome::Saved);
+    drop(device);
+
+    let prepare = || EpochKeys::verify(&roster, &credentials, wrap).unwrap();
+    let key = disk.borrow().key;
+    let mut device = armed(&disk, Fault::CutLost);
+    assert_eq!(device.adopt_epoch(&mut Wifi { on: true }, &mut random, prepare()), Outcome::Refused(Refusal::RadioOn));
+    assert_eq!(device.adopt_epoch(&mut radio_off(), &mut random, prepare()), Outcome::Unconfirmed);
+    drop(device);
+
+    let mut device = armed(&disk, Fault::CutLanded);
+    assert_eq!(device.open().unwrap().checkpoint, root.checkpoint());
+    assert_eq!(device.adopt_epoch(&mut radio_off(), &mut random, prepare()), Outcome::Unconfirmed);
+    drop(device);
+    let mut device = armed(&disk, Fault::None);
+    let restored = device.open().unwrap();
+    assert_eq!(restored.checkpoint, roster.checkpoint());
+    assert_eq!(restored.device, credentials.device);
+    assert_eq!(restored.grant, credentials.grant);
+    let restored_keys = restored.keys.unwrap();
+    assert_eq!(*restored_keys.id, *keys().id);
+    assert_eq!(*restored_keys.content, new_key);
+    assert_eq!(disk.borrow().key, key);
+    assert_eq!(device.adopt_epoch(&mut radio_off(), &mut random, prepare()), Outcome::Refused(Refusal::Attempt));
+}
+
+#[cfg(feature = "host-verify")]
+#[allow(dead_code)]
+#[path = "support/hub.rs"]
+mod epoch_fixture;

@@ -274,6 +274,10 @@ pub enum Request<'a> {
     RosterRead {
         after: Option<&'a Hash>,
     },
+    WrapRead {
+        head: &'a Hash,
+        device: &'a Id,
+    },
     RecordRead {
         book: &'a Id,
     },
@@ -289,6 +293,7 @@ impl Request<'_> {
         match self {
             Self::SetupReconcile => Operation::SetupReconcile,
             Self::RosterRead { .. } => Operation::RosterRead,
+            Self::WrapRead { .. } => Operation::WrapRead,
             Self::RecordRead { .. } => Operation::RecordRead,
             Self::RecordCas { .. } => Operation::RecordCas,
         }
@@ -316,6 +321,7 @@ impl Request<'_> {
                     None => out.null(),
                 }
             }
+            Self::WrapRead { head, device } => pairing::write_wrap_read(out, head, device),
             Self::RecordRead { book } => {
                 out.array(1)?;
                 out.bytes(book)
@@ -487,8 +493,7 @@ pub fn drop_proof(p256: P256, reply: &[u8]) -> Result<DropProof<'_>> {
 }
 
 /// A record/read reply for one collection and book. A migrated record decodes
-/// like any other, but `Envelope::admit` refuses it: a device has no manifest
-/// to check it against, so it never opens one.
+/// like any other. Opening it requires the adopted rotation's manifest.
 pub enum Read<'a> {
     Absent,
     Record(Envelope<'a>),
@@ -593,6 +598,74 @@ impl<'a> Envelope<'a> {
         })
     }
 
+    /// The parent the manifest-carrying successor must extend.
+    pub fn migration_parent(&self) -> Result<Option<Writer>> {
+        let Cites::Migration(binding) = self.cites()? else { return Ok(None) };
+        Ok(Some(Writer {
+            version: binding.field(0)?.uint()?,
+            head: fixed(binding.field(1)?)?,
+        }))
+    }
+
+    /// Check a migration against the exact successor this device previously
+    /// authenticated and adopted. `adopted` supplies only durable table rows.
+    pub fn verify_migration(
+        &self,
+        head: &Checkpoint,
+        successor: &SignedSuccessor<'_>,
+        mut adopted: impl FnMut(u64) -> Option<Hash>,
+    ) -> Result<MigrationProof> {
+        let epoch = self.current(head)?;
+        let Cites::Migration(binding) = self.cites()? else { return Err(Error::Refused) };
+        let parent = self.migration_parent()?.ok_or(Error::Refused)?;
+        let version = binding.field(2)?.uint()?;
+        let body = successor.body()?;
+        let core = body.field(0)?.view(Form::Core);
+        let target = successor.head()?;
+        if adopted(parent.version) != Some(parent.head)
+            || parent.version.checked_add(1) != Some(version)
+            || adopted(version) != Some(target)
+            || version > head.version
+            || core.field(2)?.bytes()? != head.collection
+            || core.field(3)?.bytes()? != parent.head
+            || core.field(4)?.uint()? != 2
+            || core.field(5)?.uint()? != version
+            || core.field(6)?.uint()? != epoch
+            || binding.field(3)?.bytes()? != sha256(core.encoded())
+        {
+            return Err(Error::Refused);
+        }
+        let book = self.header.field(3)?;
+        let revision = self.revision()?.checked_sub(1).ok_or(Error::Refused)?;
+        let from = self.predecessor()?.ok_or(Error::Refused)?;
+        let digest = self.digest();
+        let manifest = body.field(2)?.view(Form::RotationManifest);
+        for row in manifest.named(Name::Rows)?.items()? {
+            let row = row?.view(Form::ManifestRow);
+            let source = row.named(Name::Source)?.view(Form::InventoryRow);
+            if source.named(Name::Id)?.bytes()? == book.bytes()? {
+                if source.named(Name::Revision)?.uint()? != u64::from(revision)
+                    || source.named(Name::Digest)?.bytes()? != from
+                    || row.named(Name::Replacement)?.bytes()? != digest
+                {
+                    return Err(Error::Refused);
+                }
+                return Ok(MigrationProof { writer: Checkpoint {
+                    collection: head.collection, version, head: target, epoch,
+                }, digest });
+            }
+        }
+        Err(Error::Refused)
+    }
+
+    /// Open only the exact envelope the checked manifest authorized.
+    pub fn admit_migration(self, proof: &MigrationProof) -> Result<Admitted<'a>> {
+        if self.digest() != proof.digest {
+            return Err(Error::Refused);
+        }
+        Ok(Admitted { envelope: self, writer: proof.writer })
+    }
+
     /// The epoch, if it is the head's.
     pub(crate) fn current(&self, head: &Checkpoint) -> Result<u64> {
         match self.epoch()? {
@@ -640,6 +713,22 @@ pub struct Writer {
 pub enum Cites<'a> {
     Writer(Writer),
     Migration(View<'a>),
+}
+
+/// A manifest entry tied to its exact replacement envelope.
+pub struct MigrationProof {
+    writer: Checkpoint,
+    digest: Hash,
+}
+
+impl MigrationProof {
+    pub fn writer(&self) -> Checkpoint {
+        self.writer
+    }
+
+    pub fn digest(&self) -> &Hash {
+        &self.digest
+    }
 }
 
 /// A live ordinary record by an adopted writer.

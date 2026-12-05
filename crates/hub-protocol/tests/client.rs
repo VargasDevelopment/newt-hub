@@ -225,6 +225,7 @@ fn both_clients_write_the_bytes_the_host_client_always_wrote() {
                 Request::SetupReconcile => vec![0x80],
                 Request::RecordRead { book } => host::record_read(book),
                 Request::RosterRead { after } => host::roster_read(after),
+                Request::WrapRead { head, device } => host::wrap_read(head, device),
                 Request::RecordCas { base, envelope } => host::record_cas(base, envelope).unwrap(),
             };
             client.call(&mut sent, request.operation(), &bytes).unwrap();
