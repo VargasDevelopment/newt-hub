@@ -1744,3 +1744,224 @@ fn a_first_file_cannot_claim_a_collection_initialized_in_the_meantime() {
         Err(newt_hub_protocol::hub::Error::Refused)
     );
 }
+
+#[test]
+fn transfer_to_an_unactivated_joiner_is_refused() {
+    let (cast, _) = Cast::new();
+    let mut net = Net::new(ORIGIN);
+    let collection = sha256(&cast.genesis);
+    let main_grant = [8; 16];
+    let mut token = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(true));
+    redeem(&mut net, true, &token, main_grant, &cast.genesis).unwrap();
+    let client_a = Client::new(ORIGIN, &cast.trust, main_grant, collection, Key::new(2)).unwrap();
+
+    // B redeems a join invite, which then expires before A's add lands.
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    redeem(&mut net, false, &token, ATTEMPT, &cast.b).unwrap();
+    net.now += RELAY_TTL;
+
+    // A's delayed add lands through setup_joins without activating B's grant.
+    let add = fixture("first-add");
+    let added_head = sha256(
+        codec()
+            .decode(Form::SignedSuccessor, &add)
+            .unwrap()
+            .field(0)
+            .unwrap()
+            .encoded(),
+    );
+    let commit_b = client::roster_commit(&add, &[fixture("first-wrap")]).unwrap();
+    assert_eq!(
+        client_a.mutate(&mut net, Operation::RosterCommit, &commit_b),
+        Ok(Outcome::Committed(added_head))
+    );
+
+    // Transferring authority A -> unactivated B must be refused so A keeps authority.
+    let transfer = fixture("transfer");
+    let transfer_commit = client::roster_commit(
+        &transfer,
+        &[fixture("transfer-wrap-a"), fixture("transfer-wrap-z")],
+    )
+    .unwrap();
+    assert_eq!(
+        client_a.mutate(&mut net, Operation::RosterCommit, &transfer_commit),
+        Err(client::Error::Refused)
+    );
+    assert_eq!(
+        client_a
+            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .unwrap(),
+        chain(&cast.genesis, &[&add])
+    );
+    assert_eq!(
+        client_a.call(&mut net, Operation::PairingPending, &[0x80]),
+        Ok(vec![0xf6])
+    );
+}
+
+#[test]
+fn transfer_to_an_active_joiner_succeeds() {
+    let (cast, mut roster) = Cast::new();
+    let mut net = Net::new(ORIGIN);
+    let collection = sha256(&cast.genesis);
+    let main_grant = [8; 16];
+    let mut token = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(true));
+    redeem(&mut net, true, &token, main_grant, &cast.genesis).unwrap();
+    let client_a = Client::new(ORIGIN, &cast.trust, main_grant, collection, Key::new(2)).unwrap();
+
+    // Pair and activate B through the real setup flow so B holds an active device grant.
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    redeem(&mut net, false, &token, ATTEMPT, &cast.b).unwrap();
+    let client_b = Client::new(ORIGIN, &cast.trust, ATTEMPT, collection, Key::new(4)).unwrap();
+    let (mut a, hello, mut b) = cast.readers(&roster, 1);
+    put(&mut net, &client_a, 1, &hello);
+    for step in 1..=10 {
+        let joiner_reads = step % 2 == 1;
+        let client = if joiner_reads { &client_b } else { &client_a };
+        let message = get(&mut net, client, step);
+        let mut reply = if joiner_reads {
+            b.receive(step, &message, net.now)
+        } else {
+            a.receive(step, &message, net.now)
+        }
+        .unwrap();
+        if step == 6 {
+            assert_eq!(a.digits(), b.digits());
+            assert_eq!(b.confirm(net.now), Ok(None));
+            reply = Some(a.confirm(net.now).unwrap());
+        }
+        if let Some(reply) = reply {
+            put(&mut net, client, step + 1, &reply);
+        }
+    }
+    let evidence = get(&mut net, &client_a, 11);
+    approve(
+        &mut roster,
+        &cast.endpoint(),
+        &evidence,
+        &mut fresh(9),
+        &ID_KEY,
+        &CONTENT_KEY,
+        &cast.keys[0],
+    )
+    .unwrap();
+    let package = roster.retry().unwrap().unwrap().clone();
+    let after_add = roster
+        .verified()
+        .unwrap()
+        .advance(&package.successor)
+        .unwrap();
+    let add_commit = client::roster_commit(&package.successor, &package.wraps).unwrap();
+    assert_eq!(
+        client_a.mutate(&mut net, Operation::RosterCommit, &add_commit),
+        Ok(Outcome::Committed(after_add.checkpoint().head))
+    );
+    assert!(
+        client_b
+            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .is_ok()
+    );
+
+    // Build and commit authority transfer A -> active B.
+    let genesis_view = codec().decode(Form::Genesis, &cast.genesis).unwrap();
+    let a_row = codec()
+        .decode(Form::Device, genesis_view.field(2).unwrap().encoded())
+        .unwrap();
+    let a_wrap_pub = a_row.field(4).unwrap().bytes().unwrap().to_vec();
+    let b_row = codec().decode(Form::Device, &cast.b).unwrap();
+    let b_wrap_pub = b_row.field(4).unwrap().bytes().unwrap().to_vec();
+    let a_member = cbor(|out| {
+        out.array(5)?;
+        out.bytes(&A)?;
+        out.uint(2)?;
+        out.bytes(&Key::new(1).public())?;
+        out.bytes(&Key::new(2).public())?;
+        out.bytes(&a_wrap_pub)
+    });
+    let b_authority = cbor(|out| {
+        out.array(5)?;
+        out.bytes(&B)?;
+        out.uint(1)?;
+        out.bytes(&Key::new(3).public())?;
+        out.bytes(&Key::new(4).public())?;
+        out.bytes(&b_wrap_pub)
+    });
+    let at = after_add.checkpoint();
+    let core = cbor(|out| {
+        out.array(10)?;
+        out.uint(Form::Core as u64)?;
+        out.uint(1)?;
+        out.uint(1)?;
+        out.bytes(&collection)?;
+        out.bytes(&at.head)?;
+        out.uint(3)?;
+        out.uint(at.version + 1)?;
+        out.uint(at.epoch)?;
+        out.array(2)?;
+        out.raw(&a_member)?;
+        out.raw(&b_authority)?;
+        out.null()
+    });
+    let core_hash = sha256(&core);
+    let sample = codec().decode(Form::Wrap, &package.wraps[0]).unwrap();
+    let sample_enc = sample.field(1).unwrap().bytes().unwrap();
+    let sample_sealed = sample.field(2).unwrap().bytes().unwrap();
+    let make_wrap = |recipient: &Id, role: u64, wrap_key: &[u8]| {
+        cbor(|out| {
+            out.array(4)?;
+            out.uint(Form::Wrap as u64)?;
+            out.array(9)?;
+            out.uint(Form::WrapHeader as u64)?;
+            out.bytes(&core_hash)?;
+            out.uint(at.version + 1)?;
+            out.uint(at.epoch)?;
+            out.bytes(&collection)?;
+            out.uint(1)?;
+            out.bytes(recipient)?;
+            out.uint(role)?;
+            out.bytes(wrap_key)?;
+            out.bytes(sample_enc)?;
+            out.bytes(sample_sealed)
+        })
+    };
+    let wrap_a = make_wrap(&A, 2, &a_wrap_pub);
+    let wrap_b = make_wrap(&B, 1, &b_wrap_pub);
+    let body = cbor(|out| {
+        out.array(4)?;
+        out.uint(Form::SignedBody as u64)?;
+        out.raw(&core)?;
+        out.array(2)?;
+        out.array(3)?;
+        out.bytes(&A)?;
+        out.uint(at.version + 1)?;
+        out.bytes(&sha256(&wrap_a))?;
+        out.array(3)?;
+        out.bytes(&B)?;
+        out.uint(at.version + 1)?;
+        out.bytes(&sha256(&wrap_b))?;
+        out.null()
+    });
+    let sig = Key::new(1).sign_prehash(&sha256(&body));
+    let mut signed_buf = [0; 4096];
+    let signed = signed_successor(&body, &sig, &mut signed_buf)
+        .unwrap()
+        .to_vec();
+    let after_transfer = after_add.advance(&signed).unwrap();
+    let transfer_commit = client::roster_commit(&signed, &[wrap_a, wrap_b]).unwrap();
+    assert_eq!(
+        client_a.mutate(&mut net, Operation::RosterCommit, &transfer_commit),
+        Ok(Outcome::Committed(after_transfer.checkpoint().head))
+    );
+
+    // B is now authority and A is an ordinary member.
+    assert_eq!(
+        client_b.call(&mut net, Operation::PairingPending, &[0x80]),
+        Ok(vec![0xf6])
+    );
+    assert_eq!(
+        client_a.call(&mut net, Operation::PairingPending, &[0x80]),
+        Err(client::Error::Refused)
+    );
+}

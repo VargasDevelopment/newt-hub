@@ -314,9 +314,13 @@ fn script<S: Storage>(store: &mut S) -> Vec<String> {
         tx.save_grant([1; 16], device)?;
         tx.save_grant([2; 16], pairing)?;
         Ok(format!(
-            "{:?} {:?}",
+            "{:?} {:?} {} {} {} {}",
             tx.grant(&[1; 16])?,
-            tx.grant(&[2; 16])?
+            tx.grant(&[2; 16])?,
+            tx.has_device_grant(&c1, &[1; 16], &[4; 65])?,
+            tx.has_device_grant(&c1, &[2; 16], &[4; 65])?,
+            tx.has_device_grant(&c1, &[1; 16], &[5; 65])?,
+            tx.has_device_grant(&c2, &[1; 16], &[4; 65])?,
         ))
     }));
     step(store.transaction(|tx| tx.save_grant([1; 16], pairing).map(|()| String::new())));

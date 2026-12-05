@@ -119,6 +119,14 @@ pub trait Transaction {
     fn collection(&mut self, id: &Hash) -> Result<Option<Collection>>;
     fn save_collection(&mut self, id: Hash, value: Collection) -> Result<()>;
     fn grant(&mut self, id: &Id) -> Result<Option<Grant>>;
+    /// Whether `collection` currently holds an active device grant for
+    /// `device` bound to `service_key` (not a pairing grant).
+    fn has_device_grant(
+        &mut self,
+        collection: &Hash,
+        device: &Id,
+        service_key: &[u8; 65],
+    ) -> Result<bool>;
     /// Refuse an ID that was ever issued.
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()>;
     fn challenge(&mut self, grant: &Id) -> Result<Option<Challenge>>;
@@ -256,6 +264,19 @@ impl Transaction for MemoryStorage {
 
     fn grant(&mut self, id: &Id) -> Result<Option<Grant>> {
         Ok(self.grants.get(id).copied())
+    }
+
+    fn has_device_grant(
+        &mut self,
+        collection: &Hash,
+        device: &Id,
+        service_key: &[u8; 65],
+    ) -> Result<bool> {
+        Ok(self.grants.values().any(|grant| {
+            grant.collection == *collection
+                && grant.scope == Scope::Device(*device)
+                && grant.service_key == *service_key
+        }))
     }
 
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()> {

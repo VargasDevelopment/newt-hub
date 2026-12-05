@@ -722,6 +722,7 @@ fn roster_retries_reconcile_after_receipts_expire_and_a_transfer() {
     let added = state(&genesis, &["first-add"]).head;
     let transferred = state(&genesis, &["first-add", "transfer"]).head;
     assert_eq!(commit(&mut net, "first-add"), Ok(Outcome::Committed(added)));
+    let _b = net.device(collection, B, 4);
     net.lose_replies = 4;
     assert_eq!(commit(&mut net, "transfer"), Err(client::Error::Pending));
     net.now += 24 * 60 * 60;

@@ -542,6 +542,22 @@ impl Transaction for SqliteTx<'_> {
             .transpose()
     }
 
+    fn has_device_grant(
+        &mut self,
+        collection: &Hash,
+        device: &Id,
+        service_key: &[u8; 65],
+    ) -> Result<bool> {
+        self.0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM grants
+                 WHERE collection = ?1 AND scope = ?2 AND service_key = ?3 AND expires IS NULL)",
+                params![collection, device, service_key],
+                |row| row.get(0),
+            )
+            .map_err(storage)
+    }
+
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()> {
         let (scope, expires) = match grant.scope {
             Scope::Device(device) => (device, None),

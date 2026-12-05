@@ -167,6 +167,10 @@ CONTROLS = (
      "                        && tx.retired(&self.scope, device)?",
      "if head.device_service(device).is_none() && tx.retired(&self.scope, device)?",
      "authority_transfer_to_a_retired_device_is_refused"),
+    ("pairing", SERVICE,
+     "if is_authority && !tx.has_device_grant(&self.scope, device, &service_key)? {",
+     "if false && is_authority && !tx.has_device_grant(&self.scope, device, &service_key)? {",
+     "transfer_to_an_unactivated_joiner_is_refused"),
 )
 
 SERVER_CONTROLS = (

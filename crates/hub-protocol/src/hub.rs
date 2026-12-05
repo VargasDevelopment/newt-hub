@@ -538,12 +538,14 @@ impl Context<'_> {
                     .verify_issued(wraps.iter().copied())
                     .map_err(|_| Error::Refused)?;
                 for device in state.device_ids() {
-                    let is_authority = state
-                        .device_service(device)
-                        .is_some_and(|(_, authority)| authority);
+                    let (service_key, is_authority) =
+                        state.device_service(device).ok_or(Error::Storage)?;
                     if (is_authority || head.device_service(device).is_none())
                         && tx.retired(&self.scope, device)?
                     {
+                        return Err(Error::Refused);
+                    }
+                    if is_authority && !tx.has_device_grant(&self.scope, device, &service_key)? {
                         return Err(Error::Refused);
                     }
                 }
