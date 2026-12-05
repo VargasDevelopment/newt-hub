@@ -1353,6 +1353,7 @@ fn a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced() {
     let inventory = cutover::began(&service, &sha256(&begin), intent, &reply).unwrap();
     let observed = cutover::Source { book, revision: 1, digest: source };
     assert!(inventory.covers(&[observed]).unwrap());
+    assert_eq!(inventory.evidence(&observed).unwrap(), Some((0, None)));
     assert!(!inventory.covers(&[cutover::Source { revision: 2, ..observed }]).unwrap());
     assert!(!inventory.covers(&[cutover::Source { digest: [7; 32], ..observed }]).unwrap());
     assert!(!inventory.covers(&[cutover::Source { book: [7; 16], ..observed }]).unwrap());
@@ -1446,6 +1447,14 @@ fn removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps() {
         envelope
     };
     let rotation = SignedSuccessor::decode(P256::HOST, &signed).unwrap();
+    let carried = newt_hub_protocol::client::cutover::carried_sources(&rotation, &next).unwrap()
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(carried, [newt_hub_protocol::client::cutover::Source {
+        book, revision: 2, digest: replacement_digest,
+    }]);
+    assert!(newt_hub_protocol::client::cutover::carried_sources(
+        &rotation, &Checkpoint { head: [7; 32], ..next },
+    ).is_err(), "the manifest must belong to the adopted head");
     let row = |version| match version {
         1 => Some(at.head),
         2 => Some(next.head),
@@ -1509,6 +1518,48 @@ fn removal_package(parent: &VerifiedRoster, manifest: &[u8], key: &Hash) -> (Vec
     let next = parent.advance(&signed).unwrap().checkpoint();
     let wraps = removal.issued().map(<[u8]>::to_vec).collect();
     (signed, wraps, next)
+}
+
+#[test]
+fn a_saved_removal_retry_requires_the_exact_intent_parent_signer_and_wraps() {
+    use newt_hub_protocol::client::cutover;
+    let genesis = fixture("genesis");
+    let add = fixture("first-add");
+    let collection = sha256(&genesis);
+    let parent = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap().advance(&add).unwrap();
+    let at = parent.checkpoint();
+    let core = sha256(parent.remove_core(&B, &mut [0; 2048]).unwrap());
+    let (_, intent) = removal_intent(at, &core, &Key::new(1));
+    let manifest = cbor(|out| {
+        out.array(2)?;
+        out.uint(Form::RotationManifest as u64)?;
+        out.array(0)
+    });
+    let (signed, wraps, next) = removal_package(&parent, &manifest, &[0x70; 32]);
+    let encode = |signed: &[u8], wrap: &[u8]| {
+        let mut buffer = [0; 4096];
+        cutover::commit(P256::HOST, &intent, signed, [wrap].into_iter(), &mut buffer)
+            .unwrap().request().to_vec()
+    };
+    let request = encode(&signed, &wraps[0]);
+    let saved = || cutover::SavedCommit::decode(P256::HOST, &request).unwrap();
+    let mut held = parent.clone();
+    let verified = saved().verify(&mut held, &intent, &core).unwrap();
+    assert_eq!(verified.head(), &next.head);
+    assert_eq!(verified.body(&mut [0; 4096]).unwrap().request(), request);
+    assert!(saved().verify(&mut held, &intent, &core).is_err(), "replay after adoption");
+    assert!(saved().verify(&mut parent.clone(), &[0; 32], &core).is_err(), "different intent");
+    assert!(saved().verify(&mut parent.clone(), &intent, &[0; 32]).is_err(), "different target core");
+    let mut bad_signer = signed.clone();
+    let end = bad_signer.len();
+    bad_signer[end - 1] ^= 1;
+    let mut bad_wrap = wraps[0].clone();
+    let end = bad_wrap.len();
+    bad_wrap[end - 1] ^= 1;
+    for request in [encode(&bad_signer, &wraps[0]), encode(&signed, &bad_wrap)] {
+        assert!(cutover::SavedCommit::decode(P256::HOST, &request).unwrap()
+            .verify(&mut parent.clone(), &intent, &core).is_err());
+    }
 }
 
 #[test]

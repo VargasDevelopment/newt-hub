@@ -26,6 +26,14 @@ MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
 CLIENT = "crates/hub-protocol/src/client.rs"
 
 CONTROLS = (
+    ("hub", "crates/hub-protocol/src/client/cutover.rs",
+     "signed.head()? != adopted.head || ", "", MIGRATION),
+    ("hub", "crates/hub-protocol/src/client/cutover.rs",
+     "&self.intent != intent || sha256(self.core()?.encoded()) != *core",
+     "sha256(self.core()?.encoded()) != *core", "a_saved_removal_retry_requires_the_exact_intent_parent_signer_and_wraps"),
+    ("hub", "crates/hub-protocol/src/client/cutover.rs",
+     "&self.intent != intent || sha256(self.core()?.encoded()) != *core",
+     "&self.intent != intent", "a_saved_removal_retry_requires_the_exact_intent_parent_signer_and_wraps"),
     ("client", CLIENT, "ecdsa::sign::<P>(secret, digest, entropy)",
      "ecdsa::sign::<P>(secret, &[0; 32], entropy)",
      "a_body_is_served_once_and_its_receipt_answers_only_it"),

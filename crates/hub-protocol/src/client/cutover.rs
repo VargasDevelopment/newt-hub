@@ -3,7 +3,7 @@ use super::{Body, Error, Hash, Id, Operation, Outcome, Read, Result, Service, ar
 use crate::{
     Decoder, Encoder,
     crypto::sha256,
-    roster::{Checkpoint, P256},
+    roster::{Checkpoint, P256, SignedSuccessor, VerifiedRoster},
     wire::{Form, MAX_DEVICES, Name, View},
 };
 use zeroize::Zeroize;
@@ -97,20 +97,25 @@ impl<'a> Inventory<'a> {
     /// staging anything. A higher revision still needs source authentication.
     pub fn covers(&self, observed: &[Source]) -> Result<bool> {
         for old in observed {
-            let mut found = false;
-            for source in self.sources()? {
-                let source = source?;
-                if source.book == old.book {
-                    found = source.revision > old.revision
-                        || (source.revision == old.revision && source.digest == old.digest);
-                    break;
-                }
-            }
-            if !found {
-                return Ok(false);
-            }
+            if self.evidence(old)?.is_none() { return Ok(false); }
         }
         Ok(true)
+    }
+
+    /// Match a durable observation against its frozen row. A one-step
+    /// advance must name the exact predecessor when the envelope opens.
+    pub fn evidence(&self, old: &Source) -> Result<Option<(usize, Option<Hash>)>> {
+        for (index, source) in self.sources()?.enumerate() {
+            let source = source?;
+            if source.book != old.book { continue; }
+            return Ok(match source.revision.checked_sub(old.revision) {
+                Some(0) if source.digest == old.digest => Some((index, None)),
+                Some(1) => Some((index, Some(old.digest))),
+                Some(2..) => Some((index, None)),
+                _ => None,
+            });
+        }
+        Ok(None)
     }
 }
 
@@ -122,6 +127,30 @@ pub fn replacement(out: &mut Encoder<'_>, source: &Source, digest: &Hash) -> Res
     out.bytes(digest)?;
     out.null()?;
     Ok(())
+}
+
+/// The prior rotation's live replacements are durable observations even
+/// when this Newt has never synced the individual books.
+pub fn carried_sources<'a>(
+    signed: &SignedSuccessor<'a>, adopted: &Checkpoint,
+) -> Result<impl Iterator<Item = Result<Source>> + 'a> {
+    let body = signed.body()?;
+    let core = body.field(0)?.view(Form::Core);
+    if signed.head()? != adopted.head || core.field(2)?.bytes()? != adopted.collection
+        || core.field(4)?.uint()? != 2 || core.field(5)?.uint()? != adopted.version
+        || core.field(6)?.uint()? != adopted.epoch
+    {
+        return Err(Error::Refused);
+    }
+    Ok(body.field(2)?.view(Form::RotationManifest).named(Name::Rows)?.items()?.map(|row| {
+        let row = row?.view(Form::ManifestRow);
+        let before = Source::read(row.named(Name::Source)?.view(Form::InventoryRow))?;
+        Ok(Source {
+            revision: before.revision.checked_add(1).ok_or(Error::Refused)?,
+            digest: fixed(row.named(Name::Replacement)?)?,
+            ..before
+        })
+    }))
 }
 
 pub fn began<'a>(
@@ -199,22 +228,73 @@ pub fn commit<'a>(
     })
 }
 
-/// The previously saved commit request, without the per-attempt challenge.
-pub fn saved_commit<'a>(
-    p256: P256, request: &[u8], output: &'a mut [u8],
-) -> Result<(Body<'a>, Hash)> {
-    let mut input = Decoder::new(request);
-    array(&mut input, 3)?;
-    let _: [u8; 32] = *input.fixed()?;
-    let signed = p256.codec().take(Form::SignedSuccessor, &mut input)?;
-    let head = sha256(signed.field(0)?.encoded());
-    let count = input.array(MAX_DEVICES + 1)?;
-    for _ in 0..count {
-        p256.codec().take(Form::Wrap, &mut input)?;
+/// The persisted request, before it has been checked against the held roster.
+pub struct SavedCommit<'a> {
+    request: &'a [u8],
+    intent: Hash,
+    signed: View<'a>,
+    wraps: [&'a [u8]; MAX_DEVICES + 1],
+    count: usize,
+}
+
+impl<'a> SavedCommit<'a> {
+    pub fn decode(p256: P256, request: &'a [u8]) -> Result<Self> {
+        let mut input = Decoder::new(request);
+        array(&mut input, 3)?;
+        let intent = *input.fixed()?;
+        let signed = p256.codec().take(Form::SignedSuccessor, &mut input)?;
+        let count = input.array(MAX_DEVICES + 1)?;
+        let mut wraps = [&[][..]; MAX_DEVICES + 1];
+        for wrap in &mut wraps[..count] {
+            *wrap = p256.codec().take(Form::Wrap, &mut input)?.encoded();
+        }
+        end(&input)?;
+        Ok(Self { request, intent, signed, wraps, count })
     }
-    end(&input)?;
-    let body = Body::write(Operation::CutoverCommit, output, |out| out.raw(request))?;
-    Ok((body, head))
+
+    fn core(&self) -> Result<View<'a>> {
+        Ok(self.signed.field(0)?.view(Form::SignedBody).field(0)?.view(Form::Core))
+    }
+
+    /// The claimed rotation checkpoint. For clearing a completed attempt the
+    /// caller must compare this to the exact durable, adopted checkpoint.
+    pub fn checkpoint(&self) -> Result<Checkpoint> {
+        let core = self.core()?;
+        if core.field(4)?.uint()? != 2 { return Err(Error::Refused); }
+        Ok(Checkpoint {
+            collection: fixed(core.field(2)?)?,
+            version: core.field(5)?.uint()?,
+            epoch: core.field(6)?.uint()?,
+            head: sha256(self.signed.field(0)?.encoded()),
+        })
+    }
+
+    /// Authenticate a retry against the same intent, current authority and
+    /// exact child of the locally verified parent. Keep the original bytes.
+    pub fn verify(
+        self, parent: &mut VerifiedRoster, intent: &Hash, core: &Hash,
+    ) -> Result<VerifiedCommit<'a>> {
+        let at = self.checkpoint()?;
+        if &self.intent != intent || sha256(self.core()?.encoded()) != *core {
+            return Err(Error::Refused);
+        }
+        parent.advance_in_place(self.signed.encoded()).map_err(|_| Error::Refused)?;
+        parent.verify_issued(self.wraps[..self.count].iter().copied()).map_err(|_| Error::Refused)?;
+        Ok(VerifiedCommit { request: self.request, at })
+    }
+}
+
+pub struct VerifiedCommit<'a> {
+    request: &'a [u8],
+    at: Checkpoint,
+}
+
+impl VerifiedCommit<'_> {
+    pub fn head(&self) -> &Hash { &self.at.head }
+
+    pub fn body<'b>(&self, output: &'b mut [u8]) -> Result<Body<'b>> {
+        Body::write(Operation::CutoverCommit, output, |out| out.raw(self.request))
+    }
 }
 
 pub(crate) fn write_commit<'a>(
