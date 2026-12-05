@@ -41,33 +41,34 @@ impl<P: RadioPort> RadioEntropy<P> {
     /// The first draw is only compared against: it never becomes output, so
     /// a source stuck from the start cannot give even one value.
     pub fn open(mut port: P) -> Result<NetworkEntropy<Self>, Error> {
-        let block = draw(&mut port).map_err(|_| Error::Entropy)?;
+        let mut block = Zeroizing::new([0; BLOCK]);
+        draw(&mut port, &mut block).map_err(|_| Error::Entropy)?;
         let last = sha256(&*block);
         Ok(NetworkEntropy::from_ready_source(Self { port, last }))
     }
 
-    fn fresh(&mut self) -> Result<Zeroizing<[u8; BLOCK]>, Refused> {
-        let block = draw(&mut self.port)?;
-        let digest = sha256(&*block);
+    fn fresh(&mut self, block: &mut [u8; BLOCK]) -> Result<(), Refused> {
+        draw(&mut self.port, block)?;
+        let digest = sha256(block);
         if digest == self.last {
             return Err(Refused);
         }
         self.last = digest;
-        Ok(block)
+        Ok(())
     }
 }
 
 /// The radio must still be up after the draw, or it may have run without one.
-fn draw(port: &mut impl RadioPort) -> Result<Zeroizing<[u8; BLOCK]>, Refused> {
-    let mut block = Zeroizing::new([0; BLOCK]);
+fn draw(port: &mut impl RadioPort, block: &mut [u8; BLOCK]) -> Result<(), Refused> {
     if !port.up() {
         return Err(Refused);
     }
-    port.draw(&mut block);
+    block.fill(0);
+    port.draw(block);
     if !port.up() || *block == [0; BLOCK] {
         return Err(Refused);
     }
-    Ok(block)
+    Ok(())
 }
 
 impl<P: RadioPort> TryRng for RadioEntropy<P> {
@@ -86,8 +87,11 @@ impl<P: RadioPort> TryRng for RadioEntropy<P> {
     }
 
     fn try_fill_bytes(&mut self, output: &mut [u8]) -> Result<(), Refused> {
+        // One wiped owner for every draw. Returning a populated block by
+        // value could leave another copy on the stack.
+        let mut block = Zeroizing::new([0; BLOCK]);
         for part in output.chunks_mut(BLOCK) {
-            let block = self.fresh()?;
+            self.fresh(&mut block)?;
             part.copy_from_slice(&block[..part.len()]);
         }
         Ok(())
