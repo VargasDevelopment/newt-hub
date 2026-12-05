@@ -25,7 +25,7 @@ printf '%s\n' "$HUB_TLS_CERT_PEM" > /run/hub/cert.pem
 printf '%s\n' "$HUB_TLS_KEY_PEM" > /run/hub/key.pem
 unset HUB_TLS_CERT_PEM HUB_TLS_KEY_PEM
 
-/usr/local/bin/backup.sh schedule &
+env -u HUB_LOG_DEVICE_KEY /usr/local/bin/backup.sh schedule &
 backup_pid=$!
 # Only backup.sh gets R2 write credentials. The HTTP process needs TLS and SQLite.
 unset HUB_R2_ACCESS_KEY_ID HUB_R2_SECRET_ACCESS_KEY

@@ -3,6 +3,8 @@ services:
     image: ${HUB_IMAGE:-newt-hub:local}
     build: .
     restart: unless-stopped
+    environment:
+      - HUB_LOG_DEVICE_KEY
     entrypoint: ["/usr/local/bin/newt-hub"]
     command:
       - --origin

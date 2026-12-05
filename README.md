@@ -54,6 +54,12 @@ the container's copy. The setup file is a short-lived credential. Complete
 setup before issuing another file. For details, see the
 [reader enrollment contract](docs/PROTOCOL.md).
 
+The server writes structured operation logs to stdout. Device attribution is
+off by default. To opt in, pass a dedicated random 32-byte hex key to the
+container as `HUB_LOG_DEVICE_KEY`. Keep the key outside source control and
+choose access controls and retention for your own log sink. Docker can also
+discard container logs with the `none` logging driver.
+
 The [managed deployment](docs/FOUNDER-DEPLOY.md) has its own Railway,
 Cloudflare, and backup configuration.
 
