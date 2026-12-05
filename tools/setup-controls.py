@@ -21,7 +21,31 @@ ENROLLS = "readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared
 NO_ENROLLMENT = "expired_files_and_cancelled_attempts_leave_no_enrollment"
 ONE_CONFIRMATION = "one_newt_choosing_same_does_not_release_the_other_confirmation"
 
+EPOCH = "an_epoch_wrap_reseals_only_the_surviving_identity_and_survives_cuts"
+MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
+CLIENT = "crates/hub-protocol/src/client.rs"
+
 CONTROLS = (
+    ("device", COMPARISON, "old.id.ct_eq(&new.id[..]) & !old.content.ct_eq(&new.content[..])",
+     "!old.content.ct_eq(&new.content[..])", EPOCH),
+    ("device", COMPARISON, "old.id.ct_eq(&new.id[..]) & !old.content.ct_eq(&new.content[..])",
+     "old.id.ct_eq(&new.id[..])", EPOCH),
+    ("device", COMPARISON, "EnrollmentWrap::verify(roster, roster, &credentials.device, wrap)?",
+     "EnrollmentWrap(super::codec().decode(Form::Wrap, wrap)?)", EPOCH),
+    ("device", ACTIVATION,
+     """        if let Some(refusal) = self.gate(radio) {
+            return refusal.into();
+        }
+        self.seal_and_commit(status, |key, sealed, output, plain| {
+            reseal((status, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
+                keys.apply""",
+     """        let _ = radio;
+        self.seal_and_commit(status, |key, sealed, output, plain| {
+            reseal((status, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
+                keys.apply""", EPOCH),
+    ("hub", CLIENT, "            || adopted(version) != Some(target)\n", "", MIGRATION),
+    ("hub", CLIENT, "if self.digest() != proof.digest {", "if false && self.digest() != proof.digest {", MIGRATION),
+
     ("device", ACTIVATION,
      "| ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {\n                (KeyChange(()), self.journal.commit_forget(&[VERSION, OFF]))",
      "| ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {\n                (KeyChange(()), self.journal.commit_off(&[VERSION, OFF]))",

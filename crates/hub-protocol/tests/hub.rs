@@ -1401,6 +1401,9 @@ fn removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps() {
     assert!(read(&live).verify_migration(&next, &rotation, |_| None).is_err(), "unadopted rotation");
     let omission = SignedSuccessor::decode(P256::HOST, &omission).unwrap();
     assert!(read(&live).verify_migration(&next, &omission, row).is_err(), "another manifest");
+    let (sibling, _, _) = removal_package(&parent, &manifest, &[0x83; 32]);
+    let sibling = SignedSuccessor::decode(P256::HOST, &sibling).unwrap();
+    assert!(read(&live).verify_migration(&next, &sibling, row).is_err(), "another rotation");
     let mut damaged = live.clone();
     *damaged.last_mut().unwrap() ^= 1;
     assert!(read(&damaged).verify_migration(&next, &rotation, row).is_err(), "another envelope");

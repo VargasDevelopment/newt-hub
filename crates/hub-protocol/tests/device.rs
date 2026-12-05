@@ -2096,6 +2096,13 @@ fn an_epoch_wrap_reseals_only_the_surviving_identity_and_survives_cuts() {
     let mut wrong = wrap.to_vec();
     *wrong.last_mut().unwrap() ^= 1;
     assert!(EpochKeys::verify(&roster, &credentials, &wrong).is_err(), "wrong commitment");
+    let mut other_body = [0; 4096];
+    let mut other_wraps = [[0; MAX_ROTATION_WRAP]; 1];
+    let alternate = parent.remove_device(
+        &retired, &manifest, &mut random, &keys().id, &new_key, &mut other_body, &mut other_wraps,
+    ).unwrap();
+    assert!(EpochKeys::verify(&roster, &credentials, alternate.issued().next().unwrap()).is_err(),
+        "another wrap with valid ciphertext");
     credentials.device = retired;
     assert!(EpochKeys::verify(&roster, &credentials, wrap).is_err(), "retired recipient");
     credentials.device = [4; 16];
