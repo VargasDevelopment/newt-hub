@@ -1317,11 +1317,16 @@ fn a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced() {
         .advance(&add).unwrap();
     let at = parent.checkpoint();
     let book = [8; 16];
-    let original = envelope(at, book, 1, None, 0);
-    let source = sha256(&original);
-    let send = client::record_cas(None, &original).unwrap();
-    assert_eq!(member.mutate(&mut net, Operation::RecordCas, &send),
-        Ok(Outcome::Committed(sha256(&original))));
+    let mut original = Vec::new();
+    let mut digests = [[0; 32]; 4];
+    for (index, digest) in digests.iter_mut().enumerate() {
+        let base = (index != 0).then_some(index as u32);
+        let predecessor = base.map(|_| sha256(&original));
+        original = envelope(at, book, index as u32 + 1, predecessor, 0);
+        *digest = sha256(&original);
+        let send = client::record_cas(base, &original).unwrap();
+        assert_eq!(member.mutate(&mut net, Operation::RecordCas, &send), Ok(Outcome::Committed(*digest)));
+    }
 
     let mut bytes = [0; 108];
     let core = sha256(parent.remove_core(&B, &mut [0; 2048]).unwrap());
@@ -1351,12 +1356,19 @@ fn a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced() {
     let reply = main.call(&mut net, Operation::CutoverBegin, &begin).unwrap();
     let service = newt_hub_protocol::client::Service { origin: ORIGIN, grant: &grant, collection: &collection };
     let inventory = cutover::began(&service, &sha256(&begin), intent, &reply).unwrap();
-    let observed = cutover::Source { book, revision: 1, digest: source };
+    let observed = cutover::Source { book, revision: 4, digest: digests[3] };
     assert!(inventory.covers(&[observed]).unwrap());
     assert_eq!(inventory.evidence(&observed).unwrap(), Some((0, None)));
-    assert!(!inventory.covers(&[cutover::Source { revision: 2, ..observed }]).unwrap());
+    assert!(!inventory.covers(&[cutover::Source { revision: 5, ..observed }]).unwrap());
     assert!(!inventory.covers(&[cutover::Source { digest: [7; 32], ..observed }]).unwrap());
     assert!(!inventory.covers(&[cutover::Source { book: [7; 16], ..observed }]).unwrap());
+    let mut held = [[[0; 36]; 4]];
+    let previous = cutover::Source { revision: 2, digest: digests[1], ..observed };
+    inventory.observe(&previous, &mut held).unwrap();
+    assert!(inventory.observe(&cutover::Source { digest: [7; 32], ..previous }, &mut held).is_err(),
+        "a known conflict survives a higher frozen revision");
+    inventory.observe(&cutover::Source { revision: 3, digest: digests[2], ..observed }, &mut held).unwrap();
+    assert_eq!(cutover::held_predecessor(&held[0], &observed), Some(digests[2]));
     assert!(net.store(|tx| tx.retired(&collection, &B)));
 }
 
@@ -1449,9 +1461,10 @@ fn removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps() {
     let rotation = SignedSuccessor::decode(P256::HOST, &signed).unwrap();
     let carried = newt_hub_protocol::client::cutover::carried_sources(&rotation, &next).unwrap()
         .collect::<Result<Vec<_>, _>>().unwrap();
-    assert_eq!(carried, [newt_hub_protocol::client::cutover::Source {
-        book, revision: 2, digest: replacement_digest,
-    }]);
+    assert_eq!(carried, [[
+        newt_hub_protocol::client::cutover::Source { book, revision: 1, digest: source },
+        newt_hub_protocol::client::cutover::Source { book, revision: 2, digest: replacement_digest },
+    ]]);
     assert!(newt_hub_protocol::client::cutover::carried_sources(
         &rotation, &Checkpoint { head: [7; 32], ..next },
     ).is_err(), "the manifest must belong to the adopted head");

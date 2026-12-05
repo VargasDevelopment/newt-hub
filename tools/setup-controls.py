@@ -27,6 +27,9 @@ CLIENT = "crates/hub-protocol/src/client.rs"
 
 CONTROLS = (
     ("hub", "crates/hub-protocol/src/client/cutover.rs",
+     "return if digest == old.digest { Ok(()) } else { Err(Error::Refused) };", "return Ok(());",
+     "a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced"),
+    ("hub", "crates/hub-protocol/src/client/cutover.rs",
      "signed.head()? != adopted.head || ", "", MIGRATION),
     ("hub", "crates/hub-protocol/src/client/cutover.rs",
      "&self.intent != intent || sha256(self.core()?.encoded()) != *core",

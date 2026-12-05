@@ -84,6 +84,10 @@ pub(crate) fn write_begin(
 /// needs the Newt's durable observations and authenticated source envelopes.
 pub struct Inventory<'a>(View<'a>);
 
+/// Two signed observations (source and replacement) plus the card's settled
+/// observation and any still-held authenticated offer, per frozen source.
+pub type HeldObservations = [[u8; 36]; 4];
+
 impl<'a> Inventory<'a> {
     pub fn sources(&self) -> Result<impl Iterator<Item = Result<Source>> + 'a> {
         Ok(self
@@ -117,6 +121,36 @@ impl<'a> Inventory<'a> {
         }
         Ok(None)
     }
+
+    /// A later frozen record cannot erase a conflict already seen between
+    /// two authenticated versions.
+    pub fn observe(&self, old: &Source, held: &mut [HeldObservations]) -> Result<()> {
+        let (index, _) = self.evidence(old)?.ok_or(Error::Refused)?;
+        if old.revision == 0 { return Err(Error::Refused); }
+        let observed = held.get_mut(index).ok_or(Error::Refused)?;
+        let revision = old.revision.to_le_bytes();
+        for slot in observed {
+            let (seen, digest) = slot.split_first_chunk_mut::<4>().ok_or(Error::Refused)?;
+            if *seen == revision {
+                return if digest == old.digest { Ok(()) } else { Err(Error::Refused) };
+            }
+            if *seen == [0; 4] {
+                *seen = revision;
+                digest.copy_from_slice(&old.digest);
+                return Ok(());
+            }
+        }
+        Err(Error::Refused)
+    }
+}
+
+pub fn held_predecessor(held: &HeldObservations, source: &Source) -> Option<Hash> {
+    let revision = source.revision.checked_sub(1)?.to_le_bytes();
+    if revision == [0; 4] { return None; }
+    held.iter().find_map(|item| {
+        let (seen, digest) = item.split_first_chunk::<4>()?;
+        (*seen == revision).then(|| digest.try_into().unwrap())
+    })
 }
 
 /// Encode one replacement row. A replacement always names the complete
@@ -133,7 +167,7 @@ pub fn replacement(out: &mut Encoder<'_>, source: &Source, digest: &Hash) -> Res
 /// when this Newt has never synced the individual books.
 pub fn carried_sources<'a>(
     signed: &SignedSuccessor<'a>, adopted: &Checkpoint,
-) -> Result<impl Iterator<Item = Result<Source>> + 'a> {
+) -> Result<impl Iterator<Item = Result<[Source; 2]>> + 'a> {
     let body = signed.body()?;
     let core = body.field(0)?.view(Form::Core);
     if signed.head()? != adopted.head || core.field(2)?.bytes()? != adopted.collection
@@ -145,11 +179,11 @@ pub fn carried_sources<'a>(
     Ok(body.field(2)?.view(Form::RotationManifest).named(Name::Rows)?.items()?.map(|row| {
         let row = row?.view(Form::ManifestRow);
         let before = Source::read(row.named(Name::Source)?.view(Form::InventoryRow))?;
-        Ok(Source {
+        Ok([before, Source {
             revision: before.revision.checked_add(1).ok_or(Error::Refused)?,
             digest: fixed(row.named(Name::Replacement)?)?,
             ..before
-        })
+        }])
     }))
 }
 
