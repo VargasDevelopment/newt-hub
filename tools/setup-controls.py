@@ -149,13 +149,26 @@ CONTROLS = (
     ("hub", CUTOVER, "if !already && head.device_service(&device).is_none() {",
      "if false && !already && head.device_service(&device).is_none() {",
      "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
+    ("hub", CUTOVER, "if let Some((_, true)) = head.device_service(&device) {",
+     "if false && matches!(head.device_service(&device), Some((_, true))) {",
+     "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
+    ("hub", SERVICE, "if head.device_service(device).is_none() && tx.retired(&self.scope, device)? {",
+     "if tx.retired(&self.scope, device)? {",
+     "retiring_a_device_allows_honest_add_and_authority_transfer_while_keeping_it_denied"),
+    ("hub", SERVICE, "if head.device_service(device).is_none() && tx.retired(&self.scope, device)? {",
+     "if false && head.device_service(device).is_none() && tx.retired(&self.scope, device)? {",
+     "readding_a_dropped_retired_device_is_still_refused"),
 )
 
 SERVER_CONTROLS = (
-    ("crates/hub-server/src/control.rs",
+    ("--lib", "crates/hub-server/src/control.rs",
      "    let lock = open_directory(directory)?;\n    lock.lock()?;\n    let result = retire_locked",
      "    let lock = open_directory(directory)?;\n    let result = retire_locked",
      "control::tests::retire_waits_for_the_active_operation"),
+    ("--test=sqlite", "crates/hub-server/src/sqlite.rs",
+     "if version != SCHEMA_VERSION {",
+     "if false && version != SCHEMA_VERSION {",
+     "refused_retire_leaves_v4_and_current_databases_byte_identical"),
 )
 
 
@@ -191,7 +204,7 @@ def check(work, test_binary, source_path, guard, replacement, test):
         path.write_text(original)
 
 
-def check_server(work, source_path, guard, replacement, test):
+def check_server(work, target_arg, source_path, guard, replacement, test):
     path = work / source_path
     original = path.read_text()
     if original.count(guard) != 1:
@@ -200,7 +213,7 @@ def check_server(work, source_path, guard, replacement, test):
     try:
         command = [
             "cargo", "test", "--offline", "--locked", "-p", "newt-hub-server",
-            "--lib", test, "--", "--exact",
+            target_arg, test, "--", "--exact",
         ]
         result = subprocess.run(
             command, cwd=work, env=cargo_env(),

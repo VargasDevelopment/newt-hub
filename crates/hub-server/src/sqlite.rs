@@ -112,6 +112,9 @@ pub enum OpenError {
     Sqlite(rusqlite::Error),
     /// Neither empty nor a Hub database of this schema; left unchanged.
     Foreign,
+    /// A Hub database whose schema version does not match the current version
+    /// on a non-migrating open; left unchanged.
+    SchemaVersion(i64),
     /// A Hub database for another origin. Challenges, grants and receipts
     /// are bound to the origin they were issued under.
     Origin(String),
@@ -125,6 +128,10 @@ impl fmt::Display for OpenError {
             Self::Io(error) => write!(f, "{error}"),
             Self::Sqlite(error) => write!(f, "{error}"),
             Self::Foreign => f.write_str("not an empty or Newt Hub database; left unchanged"),
+            Self::SchemaVersion(version) => write!(
+                f,
+                "database schema version {version} is not the current version ({SCHEMA_VERSION}); left unchanged"
+            ),
             Self::Origin(bound) => write!(f, "the database belongs to {bound}"),
             Self::Durability => f.write_str("WAL with synchronous=FULL is unavailable"),
         }
@@ -157,25 +164,17 @@ fn kind(connection: &Connection) -> rusqlite::Result<Kind> {
     })
 }
 
-/// Refuse any file but an empty one (when `allow_create` is true) or a Hub
-/// database matching `expected_origin` (when given), without changing it.
-/// Returns `(is_new, origin)`.
-fn check(
-    connection: &Connection,
-    expected_origin: Option<&str>,
-    allow_create: bool,
-) -> std::result::Result<(bool, String), OpenError> {
+/// Refuse any file but an empty one or this origin's Hub database, without
+/// changing it. True when the file is empty and needs its schema.
+fn check(connection: &Connection, origin: &str) -> std::result::Result<bool, OpenError> {
     match kind(connection)? {
-        Kind::Empty if allow_create => Ok((
-            true,
-            expected_origin.ok_or(OpenError::Foreign)?.to_owned(),
-        )),
-        Kind::Empty | Kind::Foreign => Err(OpenError::Foreign),
+        Kind::Empty => Ok(true),
+        Kind::Foreign => Err(OpenError::Foreign),
         Kind::Hub => {
             let bound: String =
                 connection.query_row("SELECT origin FROM hub", [], |row| row.get(0))?;
-            if expected_origin.is_none_or(|origin| bound == origin) {
-                Ok((false, bound))
+            if bound == origin {
+                Ok(false)
             } else {
                 Err(OpenError::Origin(bound))
             }
@@ -191,33 +190,12 @@ impl SqliteStorage {
     /// both are read back. A second connection, such as local provisioning,
     /// waits for the writer.
     pub fn open(path: &Path, origin: &str) -> std::result::Result<Self, OpenError> {
-        Self::open_inner(path, Some(origin), true).map(|(storage, _)| storage)
-    }
-
-    /// Open an existing Hub database without creating or initializing a file.
-    /// Returns the storage and the origin stored in the database.
-    pub fn open_existing(path: &Path) -> std::result::Result<(Self, String), OpenError> {
-        Self::open_inner(path, None, false)
-    }
-
-    fn open_inner(
-        path: &Path,
-        expected_origin: Option<&str>,
-        allow_create: bool,
-    ) -> std::result::Result<(Self, String), OpenError> {
         // The bundled SQLite reads any name starting with `file:` as a URI
         // that can name another file. An absolute path never does.
         let path = std::path::absolute(path).map_err(OpenError::Io)?;
-        let mut connection = if allow_create {
-            Connection::open(path)?
-        } else {
-            Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?
-        };
+        let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        check(&connection, expected_origin, allow_create)?;
+        check(&connection, origin)?;
         let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         let synchronous: i64 =
@@ -229,11 +207,11 @@ impl SqliteStorage {
         // Check again under the write lock: another process may have
         // initialized the file since.
         let setup = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (new, origin) = check(&setup, expected_origin, allow_create)?;
+        let new = check(&setup, origin)?;
         let version = setup.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
         if new {
             setup.execute_batch(SCHEMA)?;
-            setup.execute("INSERT INTO hub (origin) VALUES (?1)", [origin.as_str()])?;
+            setup.execute("INSERT INTO hub (origin) VALUES (?1)", [origin])?;
             setup.pragma_update(None, "application_id", APPLICATION_ID)?;
         }
         if version < 3 {
@@ -247,6 +225,36 @@ impl SqliteStorage {
             setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         setup.commit()?;
+        Ok(Self { connection })
+    }
+
+    /// Open an existing Hub database at the exact current schema version
+    /// without creating, initializing, migrating or changing its journal mode.
+    /// Returns the storage and the origin stored in the database.
+    pub fn open_existing(path: &Path) -> std::result::Result<(Self, String), OpenError> {
+        let path = std::path::absolute(path).map_err(OpenError::Io)?;
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let read = |pragma| connection.pragma_query_value(None, pragma, |row| row.get::<_, i64>(0));
+        let app_id = read("application_id")?;
+        let version = read("user_version")?;
+        if app_id != APPLICATION_ID {
+            return Err(OpenError::Foreign);
+        }
+        if version != SCHEMA_VERSION {
+            return Err(OpenError::SchemaVersion(version));
+        }
+        let origin: String =
+            connection.query_row("SELECT origin FROM hub", [], |row| row.get(0))?;
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        let synchronous: i64 =
+            connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        if synchronous != 2 {
+            return Err(OpenError::Durability);
+        }
         Ok((Self { connection }, origin))
     }
 

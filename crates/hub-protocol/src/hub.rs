@@ -538,7 +538,7 @@ impl Context<'_> {
                     .verify_issued(wraps.iter().copied())
                     .map_err(|_| Error::Refused)?;
                 for device in state.device_ids() {
-                    if tx.retired(&self.scope, device)? {
+                    if head.device_service(device).is_none() && tx.retired(&self.scope, device)? {
                         return Err(Error::Refused);
                     }
                 }

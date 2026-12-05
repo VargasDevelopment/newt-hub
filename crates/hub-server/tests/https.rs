@@ -666,6 +666,13 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     let bad_device = run_control(&["retire", &collection_hex, &"bb".repeat(16), db_path, control_path]);
     assert!(!bad_device.status.success());
     assert!(String::from_utf8_lossy(&bad_device.stderr).contains("unknown device"));
+    let a_hex = hex(&A);
+    let authority = run_control(&["retire", &collection_hex, &a_hex, db_path, control_path]);
+    assert!(!authority.status.success());
+    assert!(
+        String::from_utf8_lossy(&authority.stderr)
+            .contains("refusing to retire the collection authority")
+    );
 
     // Retire B inside the control fence; second run (uppercase hex) is idempotent.
     let first = run_control(&["retire", &collection_hex, &b_hex, db_path, control_path]);

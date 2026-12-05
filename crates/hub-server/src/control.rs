@@ -142,6 +142,10 @@ fn retire_locked(database: &Path, collection: Hash, device: Id) -> io::Result<&'
         Err(RetireError::UnknownDevice) => {
             Err(io::Error::new(io::ErrorKind::NotFound, "unknown device"))
         }
+        Err(RetireError::Authority) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to retire the collection authority",
+        )),
         Err(RetireError::Storage) => Err(io::Error::other("storage error")),
     }
 }

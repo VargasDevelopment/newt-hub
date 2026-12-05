@@ -15,6 +15,7 @@ use crate::{roster::Checkpoint, wire::View};
 pub enum RetireError {
     UnknownCollection,
     UnknownDevice,
+    Authority,
     Storage,
 }
 
@@ -26,29 +27,39 @@ fn retire(tx: &mut impl Transaction, collection: Hash, device: Id) -> Result<()>
 }
 
 impl<S: Storage, E: Entropy> Hub<S, E> {
-    /// Local operator only. Retire one device of one collection without
-    /// starting a cutover fence. Idempotent when the device is already
-    /// retired; refuses unknown collections or devices.
+    /// Local operator only. Retire one non-authority device of one collection
+    /// without starting a cutover fence. Validates the collection and device
+    /// before any write and rolls back on every refusal; idempotent when the
+    /// device is already retired.
     pub fn retire_device(
         &mut self,
         collection: Hash,
         device: Id,
     ) -> core::result::Result<bool, RetireError> {
-        self.storage
-            .transaction(|tx| {
-                let Some(stored) = tx.collection(&collection)? else {
-                    return Ok(Err(RetireError::UnknownCollection));
-                };
-                let chain = verify_chain(&collection, &stored)?;
-                let head = chain.last().ok_or(Error::Storage)?;
-                let already = tx.retired(&collection, &device)?;
-                if !already && head.device_service(&device).is_none() {
-                    return Ok(Err(RetireError::UnknownDevice));
-                }
-                retire(tx, collection, device)?;
-                Ok(Ok(!already))
-            })
-            .map_err(|_| RetireError::Storage)?
+        let mut refusal = None;
+        let result = self.storage.transaction(|tx| {
+            let Some(stored) = tx.collection(&collection)? else {
+                refusal = Some(RetireError::UnknownCollection);
+                return Err(Error::Refused);
+            };
+            let chain = verify_chain(&collection, &stored)?;
+            let head = chain.last().ok_or(Error::Storage)?;
+            if let Some((_, true)) = head.device_service(&device) {
+                refusal = Some(RetireError::Authority);
+                return Err(Error::Refused);
+            }
+            let already = tx.retired(&collection, &device)?;
+            if !already && head.device_service(&device).is_none() {
+                refusal = Some(RetireError::UnknownDevice);
+                return Err(Error::Refused);
+            }
+            retire(tx, collection, device)?;
+            Ok(!already)
+        });
+        match result {
+            Ok(changed) => Ok(changed),
+            Err(_) => Err(refusal.unwrap_or(RetireError::Storage)),
+        }
     }
 }
 

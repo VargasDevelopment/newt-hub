@@ -49,20 +49,43 @@ railway ssh --service hub-server -- \
 
 The command acquires the exclusive control-directory lock (waiting for any
 in-flight worker operation to finish and fencing concurrent requests while it
-commits), checks that the collection and device exist in the database, and
-records the device in `retired_devices`. It leaves the control mode unchanged,
-refuses unknown collections or devices without creating a database file, and is
-idempotent if run again for the same device.
+commits), requires the database to be at the current schema version (never
+creating or migrating it), checks that the collection and device exist in the
+database and that the device is not the collection's main (authority) device,
+and records the device in `retired_devices`. It leaves the control mode
+unchanged, refuses unknown collections, unknown devices or the collection
+authority without modifying the database, and is idempotent if run again for
+the same non-authority device.
 
 Once it prints `retired`, the Hub refuses that device's grant (HTTP 403) on
 both `/v1/challenge` and signed calls (including any challenge issued before
 retirement), and refuses re-enrollment under the same device ID. Other devices
-in the collection keep syncing because no cutover fence is started (a cutover
-fence can only be cleared by `cutover/commit`, which would strand the
-collection if an unreadable record blocks commit). Retiring the grant stops Hub
-access only; it does not rotate the collection's content key. To rotate the
-key—or if the retired device was the main Newt—follow up with full removal or
-Forget and fresh setup on the remaining readers.
+in the collection keep syncing—and honest adds or authority handovers still
+succeed—because no cutover fence is started (a cutover fence can only be
+cleared by `cutover/commit`, which would strand the collection if an unreadable
+record blocks commit). Retiring the grant stops Hub access only; it does not
+rotate the collection's content key.
+
+**Stolen main (authority) device or full key rotation:** `control retire`
+refuses to retire the collection authority (`refusing to retire the collection
+authority`), and reader Forget alone cannot re-bootstrap a new collection while
+the old collection remains in the private single-collection Hub database.
+Recover by moving the collection to a fresh server dataset:
+
+1. Run `newt-hub control suspend-sync /data/control` and verify `status` is
+   `closed` so the stolen main device is cut off immediately.
+2. Enter offline maintenance (`/data/control/offline`, `sync -f /data/control`,
+   redeploy, wait for the previous deployment to show `REMOVED`, confirm
+   `/run/hub/offline` and `closed`).
+3. Preserve `/data/live/hub.sqlite` outside the served path via SQLite
+   `.backup` as evidence, then remove `/data/live/hub.sqlite` and any `-wal` or
+   `-shm` sidecars so the server starts with a fresh, empty database.
+4. Remove `/data/control/offline`, sync `/data/control`, redeploy, and verify
+   `closed` mode and an empty database (`0` collections).
+5. With founder authorization, run `newt-hub control open /data/control`,
+   Forget the old collection on each remaining honest reader, re-enroll them
+   with fresh `add-a-newt` setup files starting with the new main Newt, and
+   then run `newt-hub control pause-enrollment /data/control`.
 
 ## Probe, logs and spending
 

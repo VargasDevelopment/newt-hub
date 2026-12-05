@@ -536,3 +536,74 @@ fn a_v4_database_backfills_pending_join_into_setup_joins() {
         })
         .unwrap();
 }
+
+#[test]
+fn refused_retire_leaves_v4_and_current_databases_byte_identical() {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let dir = Scratch::new();
+    let control_dir = dir.0.join("control");
+    fs::create_dir(&control_dir).unwrap();
+
+    // Case 1: a v4 database must be refused without migrating or changing bytes.
+    let v4_path = dir.0.join("v4.sqlite");
+    drop(SqliteStorage::open(&v4_path, ORIGIN).unwrap());
+    let conn = rusqlite::Connection::open(&v4_path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE setup_joins; PRAGMA user_version = 4; PRAGMA journal_mode = DELETE;",
+    )
+    .unwrap();
+    drop(conn);
+    assert!(!dir.0.join("v4.sqlite-wal").exists());
+    let v4_before = fs::read(&v4_path).unwrap();
+    let err = newt_hub_server::retire(&control_dir, &v4_path, &"11".repeat(32), &"22".repeat(16))
+        .unwrap_err();
+    assert!(err.to_string().contains("schema version 4"), "{err}");
+    assert_eq!(fs::read(&v4_path).unwrap(), v4_before);
+    assert!(!dir.0.join("v4.sqlite-wal").exists());
+    let version: i64 = rusqlite::Connection::open(&v4_path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+
+    // Case 2: on a current v5 database, unknown collection, unknown device and
+    // authority refusals roll back and leave the file byte-identical.
+    let v5_path = dir.0.join("v5.sqlite");
+    let genesis = support::fixture("genesis");
+    let collection = support::provision(&v5_path, ORIGIN, |hub| {
+        hub.install_collection(&genesis).unwrap()
+    });
+    // Close cleanly in DELETE mode so no WAL exists and any accidental journal
+    // mode change or write immediately changes the bytes of v5.sqlite.
+    let conn = rusqlite::Connection::open(&v5_path).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+    drop(conn);
+    assert!(!dir.0.join("v5.sqlite-wal").exists());
+    let v5_before = fs::read(&v5_path).unwrap();
+    let collection_hex = hex(&collection);
+
+    let err_col =
+        newt_hub_server::retire(&control_dir, &v5_path, &"aa".repeat(32), &"01".repeat(16))
+            .unwrap_err();
+    assert_eq!(err_col.kind(), io::ErrorKind::NotFound);
+    assert_eq!(fs::read(&v5_path).unwrap(), v5_before);
+
+    let err_dev =
+        newt_hub_server::retire(&control_dir, &v5_path, &collection_hex, &"bb".repeat(16))
+            .unwrap_err();
+    assert_eq!(err_dev.kind(), io::ErrorKind::NotFound);
+    assert_eq!(fs::read(&v5_path).unwrap(), v5_before);
+
+    let err_auth =
+        newt_hub_server::retire(&control_dir, &v5_path, &collection_hex, &"01".repeat(16))
+            .unwrap_err();
+    assert_eq!(err_auth.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        err_auth
+            .to_string()
+            .contains("refusing to retire the collection authority"),
+        "{err_auth}"
+    );
+    assert_eq!(fs::read(&v5_path).unwrap(), v5_before);
+    assert!(!dir.0.join("v5.sqlite-wal").exists());
+}
