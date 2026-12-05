@@ -54,7 +54,10 @@ restore() (
     [[ $object =~ ^backups/(live|synthetic)/[0-9]{4}-[0-9]{2}-[0-9]{2}[.]sqlite[.]age$ ]] || exit 1
     work=$(mktemp -d -- "$(dirname -- "$output")/.restore.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
-    r2_object "$object" --max-filesize "$max_snapshot_bytes" --output "$work/snapshot.age"
+    # R2 rejects a signed GET without this header. Newer curl adds it itself;
+    # bookworm's curl 7.88, used by the Hub image, does not.
+    r2_object "$object" --header 'x-amz-content-sha256: UNSIGNED-PAYLOAD' \
+        --max-filesize "$max_snapshot_bytes" --output "$work/snapshot.age"
     age -d -i "$identity" -o "$work/hub.sqlite" "$work/snapshot.age"
     [[ $(sqlite3 -batch -bail -readonly "$work/hub.sqlite" 'PRAGMA integrity_check;') == ok &&
        $(sqlite3 -batch -bail -readonly "$work/hub.sqlite" 'PRAGMA application_id;') == 1313363266 &&

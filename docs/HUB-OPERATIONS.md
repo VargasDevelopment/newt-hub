@@ -105,10 +105,9 @@ would roll back the maintenance mode together with the database.
 
 On a trusted restoration workstation, use scoped read-only S3 credentials
 in the environment for the download
-and the founder's independently held decryption identity. The download
-needs a curl that adds `x-amz-content-sha256` to SigV4 requests. curl
-8.18 does. Debian bookworm's curl 7.88.1, as in the Hub image, does not,
-and R2 answers 400, so do not run the drill inside that image. The restored
+and the founder's independently held decryption identity. The script
+sends the `x-amz-content-sha256` header that R2 requires, so the drill
+also works with bookworm's curl 7.88.1 in the Hub image. The restored
 database goes in a restricted directory. Use the key corresponding to the
 snapshot, including after rotation.
 

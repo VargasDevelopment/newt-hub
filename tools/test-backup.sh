@@ -45,6 +45,8 @@ if [[ -v upload ]]; then
     cp "$upload" "$TEST_R2_OBJECT"
     printf 200
 else
+    # Like R2, reject a signed download without the content hash header.
+    [[ -v checksum ]] || exit 22
     cp "$TEST_R2_OBJECT" "$output"
 fi
 CURL
