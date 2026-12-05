@@ -16,7 +16,13 @@ pub fn add_a_newt(config: &Config, destination: &Path) -> Result<(), String> {
     if !hub::valid_origin(&config.origin) {
         return Err("Use a canonical HTTPS origin.".into());
     }
-    let (_, pin) = serve::tls(config).map_err(|error| error.to_string())?;
+    // The official edge serves a managed certificate independently of the
+    // private listener. Only this exact origin uses the CA setup profile.
+    let pin = if config.origin == "https://hub.readnewt.com" {
+        None
+    } else {
+        Some(serve::tls(config).map_err(|error| error.to_string())?.1)
+    };
     let store =
         SqliteStorage::open(&config.database, &config.origin).map_err(|error| error.to_string())?;
     let mut hub =
@@ -43,7 +49,10 @@ pub fn add_a_newt(config: &Config, destination: &Path) -> Result<(), String> {
         .and_then(|first| {
             let purpose = if first { "first" } else { "join" };
             writeln!(file, "newt-sync 1\n{purpose}\n{}", config.origin)
-                .and_then(|()| hex_line(&mut file, &pin))
+                .and_then(|()| match pin {
+                    Some(pin) => hex_line(&mut file, &pin),
+                    None => writeln!(file, "ca"),
+                })
                 .and_then(|()| hex_line(&mut file, &token))
                 .and_then(|()| file.sync_all())
                 .map_err(|error| error.to_string())

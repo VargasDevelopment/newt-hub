@@ -438,6 +438,19 @@ fn failed_starts_leave_no_database() {
 }
 
 #[test]
+fn official_setup_file_names_the_ca_profile_instead_of_the_private_listener_pin() {
+    let dir = Scratch::new();
+    let config = config(&dir.0, ("https://hub.readnewt.com", "hub.readnewt.com"));
+    drop(newt_hub_server::sqlite::SqliteStorage::create(&config.database, &config.origin).unwrap());
+    let setup = dir.0.join("newt-sync.txt");
+    newt_hub_server::add_a_newt(&config, &setup).unwrap();
+    let text = std::fs::read_to_string(setup).unwrap();
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(&lines[..4], &["newt-sync 1", "first", "https://hub.readnewt.com", "ca"]);
+    assert_eq!(lines[4].len(), 64);
+}
+
+#[test]
 fn a_first_file_claims_one_empty_collection_across_concurrent_https_requests() {
     let dir = Scratch::new();
     certificates(&dir.0, &[HUB_A.1]);

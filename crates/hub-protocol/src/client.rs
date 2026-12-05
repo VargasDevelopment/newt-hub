@@ -152,7 +152,7 @@ impl Operation {
     }
 }
 
-/// A setup redemption sent only over independently pinned HTTPS. The ID
+/// A setup redemption sent only over authenticated HTTPS (a saved pin or qualified CA trust). The ID
 /// must come from fresh reader entropy and be saved before redemption.
 pub fn setup_request<'a>(
     invite: &Hash,
