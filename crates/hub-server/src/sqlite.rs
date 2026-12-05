@@ -13,7 +13,7 @@ use newt_hub_protocol::hub::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 // "NHUB": marks the file as a Hub database before anything changes it.
 const APPLICATION_ID: i64 = 0x4e48_5542;
 // Matches the core's per-collection receipt bound.
@@ -222,6 +222,14 @@ impl SqliteStorage {
         }
         if version < 5 {
             setup.execute_batch(SETUP_JOIN_HISTORY_SCHEMA)?;
+        }
+        if version < 6 {
+            // An existing fence has no begin challenge saved. Give it its
+            // intent digest as the identifier so it can also be abandoned.
+            setup.execute_batch(
+                "ALTER TABLE cutovers ADD COLUMN fence BLOB;
+                 UPDATE cutovers SET fence = intent;",
+            )?;
             setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         setup.commit()?;
@@ -761,15 +769,16 @@ impl Transaction for SqliteTx<'_> {
 
     fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>> {
         self.0.query_row(
-            "SELECT intent, core FROM cutovers WHERE collection = ?1", [collection],
-            |row| Ok(Cutover { intent: row.get(0)?, core: row.get(1)? }),
+            "SELECT intent, core, fence FROM cutovers WHERE collection = ?1", [collection],
+            |row| Ok(Cutover { intent: row.get(0)?, core: row.get(1)?, fence: row.get(2)? }),
         ).optional().map_err(storage)
     }
 
     fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()> {
         if let Some(row) = cutover {
             self.0.execute(
-                "INSERT INTO cutovers VALUES (?1, ?2, ?3)", params![collection, row.intent, row.core],
+                "INSERT INTO cutovers (collection, intent, core, fence) VALUES (?1, ?2, ?3, ?4)",
+                params![collection, row.intent, row.core, row.fence],
             ).map_err(storage)?;
         } else {
             self.0.execute("DELETE FROM staged_records WHERE collection = ?1", [collection]).map_err(storage)?;

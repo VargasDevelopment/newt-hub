@@ -8,7 +8,7 @@ use super::{
     storage::{Cutover, Record, Source},
     verify_chain,
 };
-use crate::{roster::Checkpoint, wire::View};
+use crate::{client::cutover::abort_digest, roster::Checkpoint, wire::View};
 
 /// Why an operator device retirement was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,15 +84,13 @@ impl Context<'_> {
             return Err(Error::Refused);
         }
         let core = fixed(intent.field(4)?)?;
-        let active = Cutover {
-            intent: digest,
-            core,
-        };
-        let target = match tx.cutover(&self.scope)? {
-            Some(saved) if self.collection.fenced && saved == active => None,
-            None if !self.collection.fenced => Some(
-                head.removal_target(&core, &mut [0; 2048])
-                    .ok_or(Error::Refused)?,
+        let (active, target) = match tx.cutover(&self.scope)? {
+            Some(saved) if self.collection.fenced && saved.intent == digest && saved.core == core => {
+                (saved, None)
+            }
+            None if !self.collection.fenced => (
+                Cutover { intent: digest, core, fence: self.challenge },
+                Some(head.removal_target(&core, &mut [0; 2048]).ok_or(Error::Refused)?),
             ),
             _ => return Err(Error::Refused),
         };
@@ -133,11 +131,39 @@ impl Context<'_> {
             }
         }
         let receipt = self.remember(tx, at.epoch, Some(digest))?;
-        encode(receipt.len() + inventory.len() + 1, |out| {
-            out.array(2)?;
+        encode(receipt.len() + inventory.len() + 35, |out| {
+            out.array(3)?;
             out.raw(&receipt)?;
-            out.raw(&inventory)
+            out.raw(&inventory)?;
+            out.bytes(&active.fence)
         })
+    }
+
+    pub(super) fn cutover_abort(
+        &self,
+        tx: &mut impl Transaction,
+        head: &VerifiedRoster,
+        intent: &Hash,
+        fence: &Hash,
+        signature: &[u8; 64],
+    ) -> Result<Vec<u8>> {
+        if !self.authority {
+            return Err(Error::Refused);
+        }
+        let epoch = head.checkpoint().epoch;
+        if let Some(receipt) = self.receipt(tx, &self.key, epoch)? {
+            return self.encode_receipt(&self.key, receipt);
+        }
+        let active = self.active_cutover(tx, intent)?;
+        let digest = abort_digest(intent, fence).map_err(|_| Error::Invalid)?;
+        if active.fence != *fence || !head.permits_cutover(&digest, signature).map_err(|_| Error::Refused)? {
+            return Err(Error::Refused);
+        }
+        let mut collection = self.collection.clone();
+        collection.fenced = false;
+        tx.save_collection(self.scope, collection)?;
+        tx.save_cutover(self.scope, None)?;
+        self.remember(tx, epoch, Some(*fence))
     }
 
     fn active_cutover(&self, tx: &mut impl Transaction, intent: &Hash) -> Result<Cutover> {

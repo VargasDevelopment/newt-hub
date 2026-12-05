@@ -82,16 +82,24 @@ pub(crate) fn write_begin(
 
 /// The frozen inventory for the exact signed intent. Completeness still
 /// needs the Newt's durable observations and authenticated source envelopes.
-pub struct Inventory<'a>(View<'a>);
+pub struct Inventory<'a> {
+    rows: View<'a>,
+    fence: Option<Hash>,
+}
 
 /// Two signed observations (source and replacement) plus the card's settled
 /// observation and any still-held authenticated offer, per frozen source.
 pub type HeldObservations = [[u8; 36]; 4];
 
 impl<'a> Inventory<'a> {
+    /// The unique fence instance, available on Hubs that support abort.
+    pub fn fence(&self) -> Option<Hash> {
+        self.fence
+    }
+
     pub fn sources(&self) -> Result<impl Iterator<Item = Result<Source>> + 'a> {
         Ok(self
-            .0
+            .rows
             .named(Name::Rows)?
             .items()?
             .map(|row| Source::read(row?.view(Form::InventoryRow))))
@@ -194,16 +202,42 @@ pub fn began<'a>(
     reply: &'a [u8],
 ) -> Result<Inventory<'a>> {
     let mut input = Decoder::new(reply);
-    array(&mut input, 2)?;
+    let count = input.array(3)?;
+    if !matches!(count, 2 | 3) {
+        return Err(Error::Invalid);
+    }
     let receipt = codec().take(Form::Receipt, &mut input)?;
     if service.outcome(receipt.encoded(), Operation::CutoverBegin, begin)?
         != Outcome::Committed(sha256(intent))
     {
         return Err(Error::Invalid);
     }
-    let inventory = codec().take(Form::Inventory, &mut input)?;
+    let rows = codec().take(Form::Inventory, &mut input)?;
+    let fence = if count == 3 { Some(*input.fixed()?) } else { None };
     end(&input)?;
-    Ok(Inventory(inventory))
+    Ok(Inventory { rows, fence })
+}
+
+/// Digest signed by the current roster authority to abandon one fence.
+pub fn abort_digest(intent: &Hash, fence: &Hash) -> Result<Hash> {
+    let mut bytes = [0; 71];
+    let mut out = Encoder::new(&mut bytes);
+    out.array(3)?;
+    out.uint(Operation::CutoverAbort as u64)?;
+    out.bytes(intent)?;
+    out.bytes(fence)?;
+    Ok(sha256(out.finish()))
+}
+
+pub fn abort<'a>(
+    intent: &Hash, fence: &Hash, signature: &[u8; 64], output: &'a mut [u8],
+) -> Result<Body<'a>> {
+    Body::write(Operation::CutoverAbort, output, |out| {
+        out.array(3)?;
+        out.bytes(intent)?;
+        out.bytes(fence)?;
+        out.bytes(signature)
+    })
 }
 
 pub fn stage<'a>(intent: &Hash, envelope: &[u8], output: &'a mut [u8]) -> Result<Body<'a>> {

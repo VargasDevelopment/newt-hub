@@ -240,10 +240,7 @@ fn worker(
         };
         control::guarded(control_directory.as_deref(), required, || {
             match SystemTime::now().duration_since(UNIX_EPOCH) {
-                Ok(now) if operation == Operation::Challenge => {
-                    challenges.issue(&mut hub, body, now.as_secs(), Instant::now())
-                }
-                Ok(now) => hub.handle(operation, body, now.as_secs()),
+                Ok(now) => challenges.handle(&mut hub, operation, body, now.as_secs(), Instant::now()),
                 Err(_) => Err(hub::Error::Storage),
             }
         })
@@ -509,7 +506,7 @@ async fn dispatch(
         Ok(Some(Err(hub::Error::Invalid))) => StatusCode::BAD_REQUEST.into_response(),
         Ok(Some(Err(hub::Error::Refused))) => StatusCode::FORBIDDEN.into_response(),
         Ok(Some(Err(hub::Error::Overloaded))) => {
-            metrics.event = Some(Event::Overloaded);
+            metrics.event = Some(Event::GrantRateLimited);
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
         Ok(None) => {

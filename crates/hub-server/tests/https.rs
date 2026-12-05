@@ -74,6 +74,35 @@ fn start(dir: &Path, hub: (&str, &str)) -> Provisioned {
     }
 }
 
+#[test]
+fn an_expired_pairing_grant_gets_403_at_challenge() {
+    use newt_hub_protocol::hub::storage::{Grant, Scope, Storage, Transaction};
+    use newt_hub_server::sqlite::SqliteStorage;
+
+    let dir = Scratch::new();
+    let (origin, host) = HUB_A;
+    certificates(&dir.0, &[host]);
+    let config = config(&dir.0, HUB_A);
+    let mut store = SqliteStorage::open(&config.database, origin).unwrap();
+    let grant = [0x35; 16];
+    store.transaction(|tx| {
+        tx.save_grant(grant, Grant {
+            collection: [0x36; 32],
+            service_key: [0; 65],
+            scope: Scope::Pairing { attempt: grant, expires: 1 },
+        })
+    }).unwrap();
+    drop(store);
+
+    let instance = Instance::start(&config).unwrap();
+    let mut net = Https::new(instance.address(), host, &dir.0.join("ca.pem"));
+    let body = [&[0x81, 0x50][..], &grant].concat();
+    assert_eq!(
+        net.send("challenge", &["application/cbor"], body).unwrap(),
+        (StatusCode::FORBIDDEN, Vec::new()),
+    );
+}
+
 // TEST-S4-01. The same client and transport code serves two independent
 // Hubs: A adds B with B's wrap, which B reads back from SQLite, writes a
 // position B reads back, and a grant for another

@@ -10,6 +10,7 @@ use newt_hub_protocol::hub::Operation;
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
     Overloaded,
+    GrantRateLimited,
     Fenced,
     Unavailable,
 }
@@ -18,6 +19,7 @@ impl Event {
     fn label(self) -> &'static str {
         match self {
             Self::Overloaded => "overloaded",
+            Self::GrantRateLimited => "grant_rate_limited",
             Self::Fenced => "fenced",
             Self::Unavailable => "unavailable",
         }

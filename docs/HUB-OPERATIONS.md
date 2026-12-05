@@ -36,8 +36,10 @@ founder authorizes either reopening command.
 The SQLite worker gives each grant a burst of 512 challenges and refills at
 four challenges per second. A sync normally needs a handful. The burst also
 covers reading and staging all 200 records in one cutover pass plus its
-control requests. A depleted bucket returns HTTP 503 with an `overloaded`
-event and preserves the outstanding nonce. Buckets start full after restart.
+control requests. A depleted bucket returns HTTP 503 with a `grant_rate_limited`
+event and preserves the outstanding nonce. An invalid signature against a live
+challenge also spends a token if available, without writing to the database.
+Buckets start full after restart.
 
 Challenge issuance checks the grant and refuses retired devices and expired
 pairing grants. Signed requests still require a fresh proof and full access
@@ -74,11 +76,14 @@ non-authority device.
 Once it prints `retired`, the Hub refuses that device's grant (HTTP 403) on
 both `/v1/challenge` and signed calls (including any challenge issued before
 retirement), and refuses re-enrollment under the same device ID. Other devices
-in the collection keep syncing—and honest adds or authority handovers still
-succeed—because no cutover fence is started (a cutover fence can only be
-cleared by `cutover/commit`, which would strand the collection if an unreadable
-record blocks commit). Retiring the grant stops Hub access only; it does not
-rotate the collection's content key.
+in the collection keep syncing and can still add devices or hand over
+authority. The operator command leaves the collection unfenced and keeps its
+current content key.
+
+If a protocol cutover is already fenced, the main Newt can sign
+`cutover/abort` before it signs the successor. Abort clears staging and
+resumes sync with the current key while keeping the target device retired.
+After the main Newt signs the successor, it must reconcile that exact commit.
 
 **Stolen main (authority) device or full key rotation:** `control retire`
 refuses to retire the collection authority (`refusing to retire the collection

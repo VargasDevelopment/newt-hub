@@ -69,6 +69,7 @@ pub struct Record {
 pub struct Cutover {
     pub intent: Hash,
     pub core: Hash,
+    pub fence: Hash,
 }
 
 pub use crate::client::cutover::Source;

@@ -1370,6 +1370,87 @@ fn only_the_main_newt_can_freeze_a_removal() {
 }
 
 #[test]
+fn abort_clears_only_its_fence_and_keeps_the_removed_device_retired() {
+    use newt_hub_protocol::client::{Service, cutover};
+
+    let genesis = fixture("genesis");
+    let add = fixture("first-add");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, vec![add.clone()], false);
+    let grant = net.hub.issue_grant(collection, A).unwrap();
+    let main = Client::new(ORIGIN, &ca(), grant, collection, Key::new(2)).unwrap();
+    let peer = net.device(collection, B, 4);
+    let service = Service { origin: ORIGIN, grant: &grant, collection: &collection };
+    let parent = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap()
+        .advance(&add).unwrap();
+    let at = parent.checkpoint();
+    let core = sha256(parent.remove_core(&B, &mut [0; 2048]).unwrap());
+    let inner = cutover::intent(&at, &core, &mut [0; 108]).unwrap().to_vec();
+    let intent = sha256(&inner);
+    let signature = Key::new(1).sign_prehash(&intent);
+    let begin = cutover::begin(&inner, &signature, &mut [0; 320])
+        .unwrap().request().to_vec();
+    let start = |net: &mut Net| {
+        let reply = main.call(net, Operation::CutoverBegin, &begin).unwrap();
+        cutover::began(&service, &sha256(&begin), &inner, &reply)
+            .unwrap().fence().unwrap()
+    };
+    let abort = |fence: Hash, signer: Key| {
+        let signature = signer.sign_prehash(&cutover::abort_digest(&intent, &fence).unwrap());
+        cutover::abort(&intent, &fence, &signature, &mut [0; 256])
+            .unwrap().request().to_vec()
+    };
+
+    let book = [8; 16];
+    let original = envelope(at, book, 1, None, 0);
+    let source = sha256(&original);
+    let put = client::record_cas(None, &original).unwrap();
+    assert_eq!(peer.mutate(&mut net, Operation::RecordCas, &put), Ok(Outcome::Committed(source)));
+    let fence = start(&mut net);
+    assert_eq!(start(&mut net), fence);
+
+    let target = Checkpoint { version: at.version + 1, epoch: at.epoch + 1, ..at };
+    let replacement = client::seal_position(
+        &mut fresh(503), &[0x79; 32], &Position {
+            book, revision: 2, predecessor: Some(source), locator: &vector("Locator", 0),
+            binding: Binding::Migration { parent: at, target, core },
+        },
+    ).unwrap();
+    let stage = client::cutover_stage(&intent, &replacement).unwrap();
+    assert!(main.mutate(&mut net, Operation::CutoverStage, &stage).is_ok());
+
+    // Even a valid service proof by main cannot substitute the roster signature.
+    let wrong = abort(fence, Key::new(3));
+    assert_eq!(main.mutate(&mut net, Operation::CutoverAbort, &wrong), Err(client::Error::Refused));
+    let edited = envelope(at, book, 2, Some(source), 0);
+    let write = client::record_cas(Some(1), &edited).unwrap();
+    assert_eq!(main.mutate(&mut net, Operation::RecordCas, &write), Err(client::Error::Refused));
+
+    let request = abort(fence, Key::new(1));
+    net.lose_replies = 1;
+    net.faulty = Some(Operation::CutoverAbort);
+    assert_eq!(main.mutate(&mut net, Operation::CutoverAbort, &request), Ok(Outcome::Committed(fence)));
+    assert_eq!(main.status(&mut net, Operation::CutoverAbort, &request), Ok(Outcome::Committed(fence)));
+    assert!(net.store(|tx| tx.cutover(&collection)).is_none());
+    assert!(net.store(|tx| tx.staged_record(&collection, &book)).is_none());
+    assert!(net.store(|tx| tx.retired(&collection, &B)));
+    assert_eq!(peer.call(&mut net, Operation::RosterList, &[0x80]), Err(client::Error::Refused));
+    let read = client::record_read(&book);
+    assert_eq!(main.call(&mut net, Operation::RecordRead, &read), Ok(original));
+    assert_eq!(main.mutate(&mut net, Operation::RecordCas, &write), Ok(Outcome::Committed(sha256(&edited))));
+
+    let later = start(&mut net);
+    assert_ne!(later, fence);
+    assert_eq!(main.mutate(&mut net, Operation::CutoverAbort, &request), Ok(Outcome::Committed(fence)));
+    assert!(net.store(|tx| tx.collection(&collection)).unwrap().fenced);
+    net.now += 24 * 60 * 60 + 1;
+    assert_eq!(main.mutate(&mut net, Operation::CutoverAbort, &request), Err(client::Error::Refused));
+    assert_eq!(start(&mut net), later);
+    let request = abort(later, Key::new(1));
+    assert_eq!(main.mutate(&mut net, Operation::CutoverAbort, &request), Ok(Outcome::Committed(later)));
+}
+
+#[test]
 fn a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced() {
     use newt_hub_protocol::client::cutover;
     let genesis = fixture("genesis");

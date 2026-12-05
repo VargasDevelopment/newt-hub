@@ -196,7 +196,7 @@ fn open_refuses_foreign_or_rebound_databases_unchanged() {
         "tagged",
         "PRAGMA application_id = 7; PRAGMA user_version = 1;",
     );
-    for (name, version) in [("older", 1), ("future", 6)] {
+    for (name, version) in [("older", 1), ("future", 7)] {
         setup(
             name,
             &format!(
@@ -453,7 +453,7 @@ fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
     frozen.successors.clear();
     let source = source.unwrap();
     let staged = staged.unwrap();
-    let cutover = Cutover { intent: [11; 32], core: [12; 32] };
+    let cutover = Cutover { intent: [11; 32], core: [12; 32], fence: [13; 32] };
     store.transaction(|tx| {
         tx.save_collection(COLLECTION, collection.unwrap())?;
         tx.save_record(COLLECTION, BOOK, source.clone())?;
@@ -468,9 +468,25 @@ fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
         assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
         assert!(tx.retired(&COLLECTION, &[7; 16])?);
         assert_eq!(tx.cutover(&COLLECTION)?, Some(cutover));
+        assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source.clone()));
+        assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged.clone()));
+        Ok(())
+    }).unwrap();
+    drop(store);
+
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch("ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 5;")
+        .unwrap();
+    drop(old);
+
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    store.transaction(|tx| {
+        assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
+        assert_eq!(tx.cutover(&COLLECTION)?, Some(Cutover { fence: cutover.intent, ..cutover }));
         assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source));
         assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged));
         tx.save_cutover(COLLECTION, None)?;
+        assert!(tx.retired(&COLLECTION, &[7; 16])?);
         assert!(tx.staged_record(&COLLECTION, &BOOK)?.is_none());
         Ok(())
     }).unwrap();
@@ -526,7 +542,7 @@ fn a_v4_database_backfills_pending_join_into_setup_joins() {
         .unwrap();
     drop(store);
     let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch("DROP TABLE setup_joins; PRAGMA user_version = 4;")
+    old.execute_batch("DROP TABLE setup_joins; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
         .unwrap();
     drop(old);
     let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
@@ -607,7 +623,7 @@ fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
     let v4_path = dir.0.join("v4.sqlite");
     drop(SqliteStorage::open(&v4_path, ORIGIN).unwrap());
     let conn = rusqlite::Connection::open(&v4_path).unwrap();
-    conn.execute_batch("DROP TABLE setup_joins; PRAGMA user_version = 4;")
+    conn.execute_batch("DROP TABLE setup_joins; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
         .unwrap();
     let v4_mode: String = conn
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
@@ -621,36 +637,36 @@ fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
     assert!(err.to_string().contains("schema version 4"), "{err}");
     assert_eq!(logical_snapshot(&v4_path), v4_before);
 
-    // Case 2: on a current v5 database in WAL mode, unknown collection,
+    // Case 2: on a current database in WAL mode, unknown collection,
     // unknown device and authority refusals roll back with no logical change.
-    let v5_path = dir.0.join("v5.sqlite");
+    let current_path = dir.0.join("current.sqlite");
     let genesis = support::fixture("genesis");
-    let collection = support::provision(&v5_path, ORIGIN, |hub| {
+    let collection = support::provision(&current_path, ORIGIN, |hub| {
         hub.install_collection(&genesis).unwrap()
     });
-    let v5_mode: String = rusqlite::Connection::open(&v5_path)
+    let current_mode: String = rusqlite::Connection::open(&current_path)
         .unwrap()
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .unwrap();
-    assert!(v5_mode.eq_ignore_ascii_case("wal"), "{v5_mode}");
-    let v5_before = logical_snapshot(&v5_path);
-    assert_eq!(v5_before.1, 5);
+    assert!(current_mode.eq_ignore_ascii_case("wal"), "{current_mode}");
+    let current_before = logical_snapshot(&current_path);
+    assert_eq!(current_before.1, 6);
     let collection_hex = hex(&collection);
 
     let err_col =
-        newt_hub_server::retire(&control_dir, &v5_path, &"aa".repeat(32), &"01".repeat(16))
+        newt_hub_server::retire(&control_dir, &current_path, &"aa".repeat(32), &"01".repeat(16))
             .unwrap_err();
     assert_eq!(err_col.kind(), io::ErrorKind::NotFound);
-    assert_eq!(logical_snapshot(&v5_path), v5_before);
+    assert_eq!(logical_snapshot(&current_path), current_before);
 
     let err_dev =
-        newt_hub_server::retire(&control_dir, &v5_path, &collection_hex, &"bb".repeat(16))
+        newt_hub_server::retire(&control_dir, &current_path, &collection_hex, &"bb".repeat(16))
             .unwrap_err();
     assert_eq!(err_dev.kind(), io::ErrorKind::NotFound);
-    assert_eq!(logical_snapshot(&v5_path), v5_before);
+    assert_eq!(logical_snapshot(&current_path), current_before);
 
     let err_auth =
-        newt_hub_server::retire(&control_dir, &v5_path, &collection_hex, &"01".repeat(16))
+        newt_hub_server::retire(&control_dir, &current_path, &collection_hex, &"01".repeat(16))
             .unwrap_err();
     assert_eq!(err_auth.kind(), io::ErrorKind::InvalidInput);
     assert!(
@@ -659,5 +675,5 @@ fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
             .contains("refusing to retire the collection authority"),
         "{err_auth}"
     );
-    assert_eq!(logical_snapshot(&v5_path), v5_before);
+    assert_eq!(logical_snapshot(&current_path), current_before);
 }

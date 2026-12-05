@@ -34,6 +34,7 @@ pub(super) enum Request<'a> {
     CutoverBegin(View<'a>, [u8; 64], usize),
     CutoverStage(Hash, View<'a>),
     CutoverCommit(Hash, &'a [u8], Vec<&'a [u8]>),
+    CutoverAbort(Hash, Hash, [u8; 64]),
     MutationStatus(u64, Hash),
 }
 
@@ -81,7 +82,7 @@ impl<'a> Request<'a> {
         let count = match operation {
             RosterList | PairingPending | SetupReconcile => 0,
             RosterCommit | WrapRead | RecordCas | CutoverStage | MutationStatus => 2,
-            Relay | CutoverCommit => 3,
+            Relay | CutoverCommit | CutoverAbort => 3,
             Challenge | SetupFirst | SetupJoin | CutoverBegin => return Err(Error::Invalid),
             _ => 1,
         };
@@ -105,6 +106,7 @@ impl<'a> Request<'a> {
                 Self::RosterCommit(successor, wraps)
             }
             CutoverStage => Self::CutoverStage(*input.fixed()?, codec().take(Form::Envelope, input)?),
+            CutoverAbort => Self::CutoverAbort(*input.fixed()?, *input.fixed()?, *input.fixed()?),
             CutoverCommit => {
                 let intent = *input.fixed()?;
                 let (successor, wraps) = package(input)?;
@@ -121,7 +123,7 @@ impl<'a> Request<'a> {
             ),
             MutationStatus => {
                 let original = input.uint()?;
-                if ![RosterCommit, RecordCas, CutoverBegin, CutoverStage, CutoverCommit]
+                if ![RosterCommit, RecordCas, CutoverBegin, CutoverStage, CutoverCommit, CutoverAbort]
                     .iter().any(|op| *op as u64 == original)
                 {
                     return Err(Error::Invalid);

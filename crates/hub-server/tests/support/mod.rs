@@ -155,8 +155,12 @@ pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new() -> Self {
+        Self::under(&std::env::temp_dir())
+    }
+
+    pub fn under(directory: &Path) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
+        let path = directory.join(format!(
             "newt-hub-server-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

@@ -114,9 +114,10 @@ pub enum Operation {
     PairingPending = 21,
     PairingCancel = 22,
     SetupReconcile = 23,
+    CutoverAbort = 24,
 }
 
-const ROUTES: [(Operation, &str); 17] = [
+const ROUTES: [(Operation, &str); 18] = [
     (Operation::Challenge, "challenge"),
     (Operation::Relay, "pairing/relay"),
     (Operation::RosterRead, "roster/read"),
@@ -134,6 +135,7 @@ const ROUTES: [(Operation, &str); 17] = [
     (Operation::PairingPending, "pairing/pending"),
     (Operation::PairingCancel, "pairing/cancel"),
     (Operation::SetupReconcile, "setup/reconcile"),
+    (Operation::CutoverAbort, "cutover/abort"),
 ];
 
 impl Operation {

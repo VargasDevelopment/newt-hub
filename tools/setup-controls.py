@@ -16,6 +16,7 @@ PAIRING = "crates/hub-protocol/src/hub/pairing.rs"
 COMPARISON = "crates/hub-protocol/src/device/pairing.rs"
 ACTIVATION = "crates/hub-protocol/src/device/activation.rs"
 CUTOVER = "crates/hub-protocol/src/hub/cutover.rs"
+ABORT = "abort_clears_only_its_fence_and_keeps_the_removed_device_retired"
 BOOTSTRAP = "a_bootstrap_stays_pending_across_cuts_and_cannot_be_enabled_by_a_flag"
 UNCERTAIN = "unconfirmed_bootstrap_writes_require_a_fresh_restore"
 JOINING = "joining_keeps_the_grant_across_cuts_and_cannot_become_pending_without_resealing"
@@ -28,15 +29,20 @@ MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
 CLIENT = "crates/hub-protocol/src/client.rs"
 
 CONTROLS = (
+    ("hub", CUTOVER, "|| !head.permits_cutover(&digest, signature).map_err(|_| Error::Refused)?",
+     "", ABORT),
+    ("hub", CUTOVER, "active.fence != *fence || ", "", ABORT),
+    ("hub", "crates/hub-protocol/src/hub/storage.rs", "self.cutovers.remove(&collection);",
+     "self.cutovers.remove(&collection); self.retired.retain(|(scope, _)| *scope != collection);", ABORT),
     ("hub", "crates/hub-protocol/src/hub/roster_cache.rs",
      "&& hit.get().successors == stored.successors", "",
      "a_published_successor_replaces_the_cached_roster"),
     ("hub", "crates/hub-protocol/src/hub/roster_cache.rs",
      "&& hit.get().successors == stored.successors", "",
      "a_changed_stored_signature_cannot_reuse_a_cached_roster"),
-    ("hub", SERVICE, "    match (access(tx, rosters, grant, now)?, request) {",
-     "    if matches!(request, Request::SetupReconcile) { return encode(34, |out| out.bytes(&grant.collection)); }\n"
-     "    match (access(tx, rosters, grant, now)?, request) {",
+    ("hub", SERVICE, "    match (access(tx, rosters, grant, now)?, signed.request) {",
+     "    if matches!(signed.request, Request::SetupReconcile) { return encode(34, |out| out.bytes(&grant.collection)); }\n"
+     "    match (access(tx, rosters, grant, now)?, signed.request) {",
      "a_challenge_and_valid_proof_do_not_authorize_a_grant_missing_from_the_roster"),
     ("hub", "crates/hub-protocol/src/client/cutover.rs",
      "return if digest == old.digest { Ok(()) } else { Err(Error::Refused) };", "return Ok(());",
@@ -184,6 +190,12 @@ CONTROLS = (
 )
 
 SERVER_CONTROLS = (
+    ("--lib", SERVICE, "failed_proof(signed.grant);", "let _ = failed_proof;",
+     "serve::tests::a_failed_proof_spends_a_grant_token_without_writing"),
+    ("--test=https", SERVICE,
+     "if matches!(grant.scope, Scope::Pairing { expires, .. } if expires <= now) {",
+     "if false && matches!(grant.scope, Scope::Pairing { expires, .. } if expires <= now) {",
+     "an_expired_pairing_grant_gets_403_at_challenge"),
     ("--lib", SERVICE, "if !admit(id) {", "if !admit(id) && false {",
      "serve::tests::challenge_limit_preserves_the_live_nonce_and_other_grants"),
     ("--lib", "crates/hub-server/src/control.rs",

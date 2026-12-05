@@ -155,6 +155,18 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
 
     /// Serve one routed POST body at trusted server time `now` (seconds).
     pub fn handle(&mut self, operation: Operation, body: &[u8], now: u64) -> Result<Vec<u8>> {
+        self.handle_with_failed_proof(operation, body, now, |_| {})
+    }
+
+    /// Report an invalid proof against a live challenge so the transport can
+    /// charge its in-memory grant budget without writing to storage.
+    pub fn handle_with_failed_proof(
+        &mut self,
+        operation: Operation,
+        body: &[u8],
+        now: u64,
+        failed_proof: impl FnOnce(Id),
+    ) -> Result<Vec<u8>> {
         if body.len() > MAX_BODY {
             return Err(Error::Invalid);
         }
@@ -183,6 +195,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 &request,
             )?;
             if !p256_prehash(&grant.service_key, &sha256(&proof), &signed.signature) {
+                failed_proof(signed.grant);
                 return Err(Error::Refused);
             }
             tx.save_challenge(signed.grant, None)?;
@@ -192,7 +205,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 request,
             };
             // A refusal after a valid proof still commits the consumed challenge.
-            match serve(tx, rosters, origin, now, key, &grant, signed.request) {
+            match serve(tx, rosters, origin, now, key, &grant, signed) {
                 Err(Error::Refused) => Ok(Err(Error::Refused)),
                 result => result.map(Ok),
             }
@@ -319,9 +332,9 @@ fn serve(
     now: u64,
     key: ReceiptKey,
     grant: &Grant,
-    request: Request<'_>,
+    signed: Signed<'_>,
 ) -> Result<Vec<u8>> {
-    match (access(tx, rosters, grant, now)?, request) {
+    match (access(tx, rosters, grant, now)?, signed.request) {
         (_, Request::SetupReconcile) => encode(34, |out| out.bytes(&grant.collection)),
         (
             Access::Pairing(granted),
@@ -378,6 +391,7 @@ fn serve(
             key,
             scope: grant.collection,
             service_key: grant.service_key,
+            challenge: signed.challenge,
             device,
             authority,
             collection: &collection,
@@ -455,6 +469,7 @@ struct Context<'a> {
     key: ReceiptKey,
     scope: Hash,
     service_key: [u8; 65],
+    challenge: Hash,
     device: Id,
     authority: bool,
     collection: &'a Collection,
@@ -620,6 +635,8 @@ impl Context<'_> {
                 self.cutover_begin(tx, head, intent, &signature, max_sources),
             Request::CutoverStage(intent, envelope) => self.cutover_stage(tx, current, &intent, envelope),
             Request::CutoverCommit(intent, signed, wraps) => self.cutover_commit(tx, head, &intent, signed, wraps),
+            Request::CutoverAbort(intent, fence, signature) =>
+                self.cutover_abort(tx, head, &intent, &fence, &signature),
             Request::RecordCas(base, envelope) => {
                 self.record_cas(tx, current.epoch, base, envelope)
             }
