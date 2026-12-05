@@ -1124,6 +1124,19 @@ fn private_confirmation_authorizes_forget_but_never_setup_over_a_live_key() {
 }
 
 #[test]
+fn private_forget_supersedes_a_newer_outer_record() {
+    let disk = Shared::default();
+    drop(active(&disk));
+    disk.borrow_mut().outer_newer = true;
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.status(), Status::Newer);
+    let report = device.forget(&mut radio_off(), ForgetRole::AcknowledgedPrivateForget).unwrap();
+    assert!(report.verified());
+    assert_eq!(armed(&disk, Fault::None).status(), Status::Off);
+    assert!(disk.borrow().key.is_none());
+}
+
+#[test]
 fn forget_then_a_fresh_join_clears_an_orphaned_pending_enrollment() {
     let disk = Shared::default();
     let mut device = pending(&disk);

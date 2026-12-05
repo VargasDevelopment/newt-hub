@@ -1381,6 +1381,38 @@ fn removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps() {
     let roster = DurableRoster::install(&dir.0, &collection, &genesis, &[&add, &signed]).unwrap();
     assert_eq!(client::open_position(&roster, &next_key, &book, &live).unwrap().locator, locator);
     assert!(client::open_position(&roster, &[2; 32], &book, &live).is_err());
+
+    // The retired device still has its old service key and may obtain a new
+    // setup file. It must not regain even relay access with the old identity.
+    assert_eq!(
+        b.call(&mut net, Operation::RecordRead, &client::record_read(&book)),
+        Err(client::Error::Refused)
+    );
+    let descriptor = |device: &Id, signing, service, wrap: &[u8; 32]| {
+        cbor(|out| {
+            out.array(5)?;
+            out.bytes(device)?;
+            out.uint(2)?;
+            out.bytes(&Key::new(signing).public())?;
+            out.bytes(&Key::new(service).public())?;
+            out.bytes(&newt_hub_protocol::crypto::wrap_public(wrap))
+        })
+    };
+    let mut token = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    let mut redeem = |descriptor: &[u8]| {
+        let mut request = [0; 512];
+        let bytes = newt_hub_protocol::client::setup_request(&token, &[17; 16], descriptor, &mut request).unwrap();
+        net.hub.handle(Operation::SetupJoin, bytes, net.now)
+    };
+    let old_wrap = hex(B_WRAP).try_into().unwrap();
+    assert_eq!(redeem(&descriptor(&B, 3, 4, &old_wrap)), Err(Error::Refused));
+    assert!(redeem(&descriptor(&X, 9, 10, &[33; 32])).is_ok());
+    // A fresh identity has only the temporary relay grant until both Newts
+    // actually compare numbers and approve a signed add.
+    let stored = net.store(|tx| tx.grant(&[17; 16])).unwrap();
+    assert!(matches!(stored.scope, Scope::Pairing { .. }));
+    assert_eq!(stored.service_key, Key::new(10).public());
 }
 
 fn removal_intent(at: Checkpoint, core: &Hash, key: &Key) -> (Vec<u8>, Hash) {
