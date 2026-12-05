@@ -53,7 +53,9 @@ qualified firmware build that supports this profile.
    leaf key on `hub-server`, and only the public CA PEM on `hub-tunnel`.
    Cloudflare's edge certificate is independent. For origin CA rotation,
    trust both roots in the connector before replacing the origin leaf, then
-   remove the old root. Check both hops after rotation.
+   remove the old root. Check both hops after rotation. The CA key needs
+   no second copy. If it is lost, create a new CA with the same profile,
+   issue a new leaf, and rotate to it the same way.
 5. In Cloudflare **Networking → Tunnels**, create a remotely managed
    Cloudflared tunnel and copy its connector token directly to the sealed
    Railway variable. In **Published application routes**, add the approved
