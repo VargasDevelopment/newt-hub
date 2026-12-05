@@ -26,6 +26,15 @@ MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
 CLIENT = "crates/hub-protocol/src/client.rs"
 
 CONTROLS = (
+    ("device", "crates/hub-protocol/src/device/seal.rs",
+     "fields.field(1)?.bytes()? != intent || fields.field(2)?.bytes()? != core",
+     "fields.field(2)?.bytes()? != core", "a_cutover_key_reopens_only_for_the_exact_saved_intent"),
+    ("device", "crates/hub-protocol/src/device/seal.rs",
+     "fields.field(1)?.bytes()? != intent || fields.field(2)?.bytes()? != core",
+     "fields.field(1)?.bytes()? != intent", "a_cutover_key_reopens_only_for_the_exact_saved_intent"),
+    ("hub", CUTOVER, "sources.len() > max_sources", "sources.len() > super::MAX_RECORDS",
+     "a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced"),
+
     ("device", COMPARISON, "old.id.ct_eq(&new.id[..]) & !old.content.ct_eq(&new.content[..])",
      "!old.content.ct_eq(&new.content[..])", EPOCH),
     ("device", COMPARISON, "old.id.ct_eq(&new.id[..]) & !old.content.ct_eq(&new.content[..])",

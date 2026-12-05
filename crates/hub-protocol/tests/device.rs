@@ -2047,6 +2047,30 @@ fn an_expired_pending_enrollment_can_be_restarted_with_a_new_grant() {
         Outcome::Refused(Refusal::Attempt));
 }
 
+#[test]
+fn a_cutover_key_reopens_only_for_the_exact_saved_intent() {
+    let nvs_key = [1; 32];
+    let collection = [2; 32];
+    let intent = [3; 32];
+    let core = [4; 32];
+    let key = [5; 32];
+    let mut record = [0; seal::CUTOVER_RECORD];
+    seal::seal_cutover_key(&mut entropy(), &nvs_key, &collection, &intent, &core, &key, &mut record).unwrap();
+    let mut opened = record;
+    assert_eq!(*seal::open_cutover_key(&nvs_key, &collection, &intent, &core, &mut opened).unwrap(), key);
+    assert!(!opened.windows(key.len()).any(|bytes| bytes == key));
+    for (nvs, hub, intent_hash, core_hash) in [
+        ([9; 32], collection, intent, core),
+        (nvs_key, [9; 32], intent, core),
+        (nvs_key, collection, [9; 32], core),
+        (nvs_key, collection, intent, [9; 32]),
+    ] {
+        assert!(seal::open_cutover_key(&nvs, &hub, &intent_hash, &core_hash, &mut record.clone()).is_err());
+    }
+    record[seal::CUTOVER_RECORD - 1] ^= 1;
+    assert!(seal::open_cutover_key(&nvs_key, &collection, &intent, &core, &mut record).is_err());
+}
+
 #[cfg(feature = "host-verify")]
 #[test]
 fn an_epoch_wrap_reseals_only_the_surviving_identity_and_survives_cuts() {

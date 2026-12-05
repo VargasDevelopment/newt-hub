@@ -62,6 +62,24 @@ impl VerifiedRoster {
         Ok(out.finish())
     }
 
+    /// Return the exact core digest and a conservative admission bound for
+    /// the device's body buffer. Each row reserves its widest v1 revision.
+    pub fn removal_capacity(
+        &self, removed: &Id, max_body: usize, work: &mut [u8],
+    ) -> Result<([u8; 32], u8)> {
+        let core = self.remove_core(removed, work)?;
+        let recipients = self.device_count - 1 + usize::from(self.recovery.is_some());
+        // One commitment array head and at most 54 bytes per commitment.
+        // The bounded successor version uses at most two CBOR bytes.
+        let commitments = 1 + recipients * (1 + 17 + 2 + 34);
+        // The manifest tag, outer array and widest permitted list head.
+        let fixed = BODY_HEAD.len() + core.len() + commitments + 5;
+        let room = max_body.checked_sub(fixed).ok_or(SPACE)?;
+        let row = 1 + (1 + 17 + 5 + 34) + 34 + 1;
+        let max = (room / row).min(crate::wire::MAX_ROTATION_ROWS) as u8;
+        Ok((sha256(core), max))
+    }
+
     /// Build the body and wraps for the successor. The caller must verify
     /// the sealed staged records against the manifest before signing.
     pub fn remove_device<'a>(

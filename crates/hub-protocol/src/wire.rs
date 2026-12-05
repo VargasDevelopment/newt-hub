@@ -30,6 +30,7 @@ pub const MAX_SUCCESSORS: u64 = 64;
 /// The longest origin: `https://`, a 253-byte host and a port.
 pub const MAX_ORIGIN: usize = 267;
 pub const MAX_DEVICES: usize = 8;
+pub const MAX_ROTATION_ROWS: usize = 200;
 /// The plaintext size of every record.
 pub const RECORD_BUCKET: usize = 512;
 
@@ -40,7 +41,7 @@ impl Bounds for V1Bounds {
         let (name, max) = match form {
             Core => (Name::Devices, MAX_DEVICES),
             SignedBody => (Name::Commitments, MAX_DEVICES + 1),
-            RotationManifest | Inventory => (Name::Rows, 200),
+            RotationManifest | Inventory => (Name::Rows, MAX_ROTATION_ROWS),
             LocalSealedRecord => (Name::Sealed, 874),
             Locator if form.position(Name::Href) == Some(field) => (Name::Href, 384),
             Locator => (Name::Quote, 82),

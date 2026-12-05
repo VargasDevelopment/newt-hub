@@ -84,6 +84,11 @@ Use at most 1 KiB AAD and document the limit of 2^32 fresh seals per content key
 
 Keep the key and live set on add. On rotation the Hub MUST verify signed intent, fence writes and enrollment, deny identified service grants and freeze source book IDs, revisions and digests. The authority or authorized recovery client MUST check this inventory against durable observations and authenticate available sources under the old epoch. A Hub listing alone cannot establish completeness.
 
+A device with a smaller staging capacity may append its maximum inventory
+row count to the cutover-begin request. The service proof binds that value.
+The Hub checks the limit inside the transaction before fencing or retiring
+any device. The two-field request uses the full profile limit.
+
 Persist the sealed new content key in the staging journal and verify its durability before the first staged seal. Stream one record at a time into bounded durable staging. On resume, use the saved key and rebuild any staged record that fails authentication under that key while staging is still unsigned. Before signing, verify each staged replacement opens under the same new key issued in the wraps. Seal the original locator at the next revision with the migration binding in SPEC-RECORD-2. The rotation manifest is signed as part of the successor body. It lists every frozen source and its exact replacement digest or drop, plus any verified drop for a known missing source. Keep signed migration edges available within the supported chain bound.
 
 The Hub MUST verify the exact frozen inventory, signed manifest coverage, valid drops and matching staged replacements before atomically activating the new roster, wraps and live set under the same fence. Persist staged work and the exact signed successor with its wraps before publication. After signing, retry only saved work. Manual resume MUST keep the same fence. An unknown outcome keeps writes and enrollment fenced, with offline reading available. Use the same bounded implementation for empty, single and multiple record sets. Pairing may occur before or after any sync outside the cutover fence.

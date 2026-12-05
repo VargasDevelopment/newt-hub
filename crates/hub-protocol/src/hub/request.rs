@@ -31,7 +31,7 @@ pub(super) enum Request<'a> {
     RosterList,
     RecordRead(Id),
     RecordCas(Option<u32>, View<'a>),
-    CutoverBegin(View<'a>, [u8; 64]),
+    CutoverBegin(View<'a>, [u8; 64], usize),
     CutoverStage(Hash, View<'a>),
     CutoverCommit(Hash, &'a [u8], Vec<&'a [u8]>),
     MutationStatus(u64, Hash),
@@ -61,11 +61,28 @@ impl<'a> Signed<'a> {
 impl<'a> Request<'a> {
     fn decode(operation: Operation, input: &mut Decoder<'a>) -> Result<Self> {
         use Operation::*;
+        if operation == CutoverBegin {
+            let count = input.array(3)?;
+            if !matches!(count, 2 | 3) {
+                return Err(Error::Invalid);
+            }
+            let intent = codec().take(Form::CutoverIntent, input)?;
+            let signature = *input.fixed()?;
+            let max_sources = if count == 3 {
+                usize::try_from(input.uint()?).map_err(|_| Error::Invalid)?
+            } else {
+                super::MAX_RECORDS
+            };
+            if max_sources > super::MAX_RECORDS {
+                return Err(Error::Invalid);
+            }
+            return Ok(Self::CutoverBegin(intent, signature, max_sources));
+        }
         let count = match operation {
             RosterList | PairingPending | SetupReconcile => 0,
-            RosterCommit | WrapRead | RecordCas | CutoverBegin | CutoverStage | MutationStatus => 2,
+            RosterCommit | WrapRead | RecordCas | CutoverStage | MutationStatus => 2,
             Relay | CutoverCommit => 3,
-            Challenge | SetupFirst | SetupJoin => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin | CutoverBegin => return Err(Error::Invalid),
             _ => 1,
         };
         array(input, count)?;
@@ -87,7 +104,6 @@ impl<'a> Request<'a> {
                 let (successor, wraps) = package(input)?;
                 Self::RosterCommit(successor, wraps)
             }
-            CutoverBegin => Self::CutoverBegin(codec().take(Form::CutoverIntent, input)?, *input.fixed()?),
             CutoverStage => Self::CutoverStage(*input.fixed()?, codec().take(Form::Envelope, input)?),
             CutoverCommit => {
                 let intent = *input.fixed()?;
@@ -112,7 +128,7 @@ impl<'a> Request<'a> {
                 }
                 Self::MutationStatus(original, *input.fixed()?)
             }
-            Challenge | SetupFirst | SetupJoin => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin | CutoverBegin => return Err(Error::Invalid),
         })
     }
 }

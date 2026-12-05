@@ -32,7 +32,7 @@ pub const MAX_BODY: usize = 64 * 1024;
 pub const CHALLENGE_TTL: u64 = 60;
 pub const RELAY_TTL: u64 = 10 * 60;
 const RECEIPT_TTL: u64 = 24 * 60 * 60;
-const MAX_RECORDS: usize = 200;
+const MAX_RECORDS: usize = crate::wire::MAX_ROTATION_ROWS;
 use crate::client::pairing::LAST_STEP as RELAY_STEPS;
 pub use crate::client::pairing::MAX_MESSAGE as MAX_RELAY_MESSAGE;
 
@@ -559,7 +559,8 @@ impl Context<'_> {
                 }
                 self.remember(tx, current.epoch, Some(next.head))
             }
-            Request::CutoverBegin(intent, signature) => self.cutover_begin(tx, head, intent, &signature),
+            Request::CutoverBegin(intent, signature, max_sources) =>
+                self.cutover_begin(tx, head, intent, &signature, max_sources),
             Request::CutoverStage(intent, envelope) => self.cutover_stage(tx, current, &intent, envelope),
             Request::CutoverCommit(intent, signed, wraps) => self.cutover_commit(tx, head, &intent, signed, wraps),
             Request::RecordCas(base, envelope) => {

@@ -1304,6 +1304,62 @@ fn only_the_main_newt_can_freeze_a_removal() {
 }
 
 #[test]
+fn a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced() {
+    use newt_hub_protocol::client::cutover;
+    let genesis = fixture("genesis");
+    let add = fixture("first-add");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, vec![add.clone()], false);
+    let grant = net.hub.issue_grant(collection, A).unwrap();
+    let main = Client::new(ORIGIN, &ca(), grant, collection, Key::new(2)).unwrap();
+    let member = net.device(collection, B, 4);
+    let parent = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap()
+        .advance(&add).unwrap();
+    let at = parent.checkpoint();
+    let book = [8; 16];
+    let original = envelope(at, book, 1, None, 0);
+    let source = sha256(&original);
+    let send = client::record_cas(None, &original).unwrap();
+    assert_eq!(member.mutate(&mut net, Operation::RecordCas, &send),
+        Ok(Outcome::Committed(sha256(&original))));
+
+    let mut bytes = [0; 108];
+    let core = sha256(parent.remove_core(&B, &mut [0; 2048]).unwrap());
+    let intent = cutover::intent(&at, &core, &mut bytes).unwrap();
+    let signature = Key::new(1).sign_prehash(&sha256(intent));
+    let request = |limit| cbor(|out| {
+        out.array(3)?;
+        out.raw(intent)?;
+        out.bytes(&signature)?;
+        out.uint(limit)
+    });
+    let mut buffer = [0; 320];
+    for limit in [0, 1] {
+        let ours = cutover::begin_bounded(intent, &signature, limit, &mut buffer).unwrap();
+        assert_eq!(*ours.digest(), sha256(&request(u64::from(limit))));
+    }
+    assert!(cutover::begin_bounded(intent, &signature, 201, &mut buffer).is_err());
+    assert_eq!(main.call(&mut net, Operation::CutoverBegin, &request(0)), Err(client::Error::Refused));
+    assert!(net.store(|tx| tx.cutover(&collection)).is_none());
+    assert!(!net.store(|tx| tx.retired(&collection, &B)));
+    assert!(!net.store(|tx| tx.collection(&collection)).unwrap().fenced);
+    assert_eq!(member.call(&mut net, Operation::RecordRead, &client::record_read(&book)), Ok(original));
+    let (core_hash, capacity) = parent.removal_capacity(&B, 2327, &mut [0; 2048]).unwrap();
+    assert_eq!(core_hash, core);
+    assert!(capacity > 0);
+    let begin = request(1);
+    let reply = main.call(&mut net, Operation::CutoverBegin, &begin).unwrap();
+    let service = newt_hub_protocol::client::Service { origin: ORIGIN, grant: &grant, collection: &collection };
+    let inventory = cutover::began(&service, &sha256(&begin), intent, &reply).unwrap();
+    let observed = cutover::Source { book, revision: 1, digest: source };
+    assert!(inventory.covers(&[observed]).unwrap());
+    assert!(!inventory.covers(&[cutover::Source { revision: 2, ..observed }]).unwrap());
+    assert!(!inventory.covers(&[cutover::Source { digest: [7; 32], ..observed }]).unwrap());
+    assert!(!inventory.covers(&[cutover::Source { book: [7; 16], ..observed }]).unwrap());
+    assert!(net.store(|tx| tx.retired(&collection, &B)));
+}
+
+#[test]
 fn removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps() {
     let genesis = fixture("genesis");
     let add = fixture("first-add");

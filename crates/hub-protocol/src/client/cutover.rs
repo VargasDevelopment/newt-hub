@@ -16,7 +16,6 @@ pub struct Source {
 }
 
 impl Source {
-    #[cfg(all(feature = "host-verify", not(target_os = "none")))]
     pub(crate) fn write(&self, output: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
         output.array(3)?;
         output.bytes(&self.book)?;
@@ -54,6 +53,22 @@ pub fn begin<'a>(intent: &[u8], signature: &[u8; 64], output: &'a mut [u8]) -> R
     })
 }
 
+/// Begin only if the Hub can freeze an inventory this client can stage.
+pub fn begin_bounded<'a>(
+    intent: &[u8], signature: &[u8; 64], max_sources: u8, output: &'a mut [u8],
+) -> Result<Body<'a>> {
+    codec().validate(Form::CutoverIntent, intent)?;
+    if usize::from(max_sources) > crate::wire::MAX_ROTATION_ROWS {
+        return Err(crate::Error::Bound.into());
+    }
+    Body::write(Operation::CutoverBegin, output, |out| {
+        out.array(3)?;
+        out.raw(intent)?;
+        out.bytes(signature)?;
+        out.uint(u64::from(max_sources))
+    })
+}
+
 pub(crate) fn write_begin(
     out: &mut Encoder<'_>,
     intent: &[u8],
@@ -76,6 +91,36 @@ impl<'a> Inventory<'a> {
             .items()?
             .map(|row| Source::read(row?.view(Form::InventoryRow))))
     }
+
+    /// Compare the frozen set with the device's durable observations before
+    /// staging anything. A higher revision still needs source authentication.
+    pub fn covers(&self, observed: &[Source]) -> Result<bool> {
+        for old in observed {
+            let mut found = false;
+            for source in self.sources()? {
+                let source = source?;
+                if source.book == old.book {
+                    found = source.revision > old.revision
+                        || (source.revision == old.revision && source.digest == old.digest);
+                    break;
+                }
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Encode one replacement row. A replacement always names the complete
+/// staged envelope's hash and preserves the frozen source tuple.
+pub fn replacement(out: &mut Encoder<'_>, source: &Source, digest: &Hash) -> Result<()> {
+    out.array(3)?;
+    source.write(out)?;
+    out.bytes(digest)?;
+    out.null()?;
+    Ok(())
 }
 
 pub fn began<'a>(
@@ -118,19 +163,37 @@ pub fn commit<'a>(
     p256: P256,
     intent: &Hash,
     signed: &[u8],
-    wraps: &[&[u8]],
+    wraps: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
     output: &'a mut [u8],
 ) -> Result<Body<'a>> {
     p256.codec().validate(Form::SignedSuccessor, signed)?;
     if wraps.len() > MAX_DEVICES + 1 {
         return Err(crate::Error::Bound.into());
     }
-    for wrap in wraps {
+    for wrap in wraps.clone() {
         p256.codec().validate(Form::Wrap, wrap)?;
     }
     Body::write(Operation::CutoverCommit, output, |out| {
-        write_commit(out, intent, signed, wraps.iter().copied())
+        write_commit(out, intent, signed, wraps)
     })
+}
+
+/// The previously saved commit request, without the per-attempt challenge.
+pub fn saved_commit<'a>(
+    p256: P256, request: &[u8], output: &'a mut [u8],
+) -> Result<(Body<'a>, Hash)> {
+    let mut input = Decoder::new(request);
+    array(&mut input, 3)?;
+    let _: [u8; 32] = *input.fixed()?;
+    let signed = p256.codec().take(Form::SignedSuccessor, &mut input)?;
+    let head = sha256(signed.field(0)?.encoded());
+    let count = input.array(MAX_DEVICES + 1)?;
+    for _ in 0..count {
+        p256.codec().take(Form::Wrap, &mut input)?;
+    }
+    end(&input)?;
+    let body = Body::write(Operation::CutoverCommit, output, |out| out.raw(request))?;
+    Ok((body, head))
 }
 
 pub(crate) fn write_commit<'a>(

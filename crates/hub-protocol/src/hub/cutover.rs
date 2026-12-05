@@ -16,6 +16,7 @@ impl Context<'_> {
         head: &VerifiedRoster,
         intent: View<'_>,
         signature: &[u8; 64],
+        max_sources: usize,
     ) -> Result<Vec<u8>> {
         let at = head.checkpoint();
         let digest = sha256(intent.encoded());
@@ -42,7 +43,7 @@ impl Context<'_> {
             _ => return Err(Error::Refused),
         };
         let sources = tx.inventory(&self.scope)?;
-        if sources.len() > super::MAX_RECORDS
+        if sources.len() > max_sources
             || sources.iter().any(|entry| entry.revision == u32::MAX)
         {
             return Err(Error::Refused);

@@ -386,6 +386,10 @@ impl<'b> Body<'b> {
         &self.digest
     }
 
+    pub fn request(&self) -> &[u8] {
+        &self.buffer[BODY_HEAD..self.end]
+    }
+
     /// The complete body: [grant, challenge, request, signature]. `sign` is
     /// `ecdsa::sign` with the device's service key.
     pub fn sign(
