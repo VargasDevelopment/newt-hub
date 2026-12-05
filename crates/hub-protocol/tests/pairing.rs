@@ -1474,26 +1474,144 @@ fn expired_files_and_cancelled_attempts_leave_no_enrollment() {
         a.call(&mut net, Operation::PairingPending, &[0x80]),
         Ok(vec![0xf6])
     );
+    // Once the pending join is gone, the authority's exact staged add can still
+    // land so roster versions stay single-use, without activating the joiner's
+    // cancelled grant.
+    let head = sha256(
+        codec()
+            .decode(Form::SignedSuccessor, &fixture("first-add"))
+            .unwrap()
+            .field(0)
+            .unwrap()
+            .encoded(),
+    );
+    assert_eq!(
+        a.mutate(&mut net, Operation::RosterCommit, &commit),
+        Ok(Outcome::Committed(head))
+    );
     assert!(
-        a.mutate(&mut net, Operation::RosterCommit, &commit)
+        b.call(&mut net, Operation::RosterRead, &client::roster_read(None))
             .is_err()
     );
     assert!(
         b.call(
             &mut net,
             Operation::WrapRead,
-            &client::wrap_read(&collection, &B)
+            &client::wrap_read(&head, &B)
         )
         .is_err()
     );
     assert_eq!(
         a.call(&mut net, Operation::RosterRead, &client::roster_read(None))
             .unwrap(),
-        chain(&cast.genesis, &[])
+        chain(&cast.genesis, &[&fixture("first-add")])
     );
     assert_eq!(
         redeem(&mut net, false, &token, [5; 16], &cast.b),
         Err(Refused)
+    );
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+}
+
+#[test]
+fn an_expired_pending_join_still_lets_main_land_the_resent_add_without_activating_the_joiner() {
+    let (cast, mut roster) = Cast::new();
+    let mut net = Net::new(ORIGIN);
+    let collection = sha256(&cast.genesis);
+    let main_grant = [8; 16];
+    let mut token = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(true));
+    redeem(&mut net, true, &token, main_grant, &cast.genesis).unwrap();
+    let client_a = Client::new(ORIGIN, &cast.trust, main_grant, collection, Key::new(2)).unwrap();
+
+    assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
+    redeem(&mut net, false, &token, ATTEMPT, &cast.b).unwrap();
+    let client_b = Client::new(ORIGIN, &cast.trust, ATTEMPT, collection, Key::new(4)).unwrap();
+
+    let (mut a, hello, mut b) = cast.readers(&roster, 1);
+    put(&mut net, &client_a, 1, &hello);
+    for step in 1..=10 {
+        let joiner_reads = step % 2 == 1;
+        let client = if joiner_reads { &client_b } else { &client_a };
+        let message = get(&mut net, client, step);
+        let mut reply = if joiner_reads {
+            b.receive(step, &message, net.now)
+        } else {
+            a.receive(step, &message, net.now)
+        }
+        .unwrap();
+        if step == 6 {
+            assert_eq!(a.digits(), b.digits());
+            assert_eq!(b.confirm(net.now), Ok(None));
+            reply = Some(a.confirm(net.now).unwrap());
+        }
+        if let Some(reply) = reply {
+            put(&mut net, client, step + 1, &reply);
+        }
+    }
+    let evidence = get(&mut net, &client_a, 11);
+    approve(
+        &mut roster,
+        &cast.endpoint(),
+        &evidence,
+        &mut fresh(9),
+        &ID_KEY,
+        &CONTENT_KEY,
+        &cast.keys[0],
+    )
+    .unwrap();
+
+    // The first commit never reached the Hub, and the pending join expires.
+    let package = roster.retry().unwrap().unwrap().clone();
+    let next_head = roster
+        .verified()
+        .unwrap()
+        .advance(&package.successor)
+        .unwrap()
+        .checkpoint()
+        .head;
+    let commit = client::roster_commit(&package.successor, &package.wraps).unwrap();
+    net.now += RELAY_TTL;
+    assert_eq!(
+        client_a.call(&mut net, Operation::PairingPending, &[0x80]),
+        Ok(vec![0xf6])
+    );
+
+    // Resending that exact staged add still lands on an honest Hub, idempotently,
+    // both within and after receipt expiry, without promoting the expired joiner.
+    assert_eq!(
+        client_a.mutate(&mut net, Operation::RosterCommit, &commit),
+        Ok(Outcome::Committed(next_head))
+    );
+    assert_eq!(
+        client_a.mutate(&mut net, Operation::RosterCommit, &commit),
+        Ok(Outcome::Committed(next_head))
+    );
+    net.now += 700;
+    assert_eq!(
+        client_a.mutate(&mut net, Operation::RosterCommit, &commit),
+        Ok(Outcome::Committed(next_head))
+    );
+
+    assert!(
+        client_b
+            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .is_err()
+    );
+    assert!(
+        client_b
+            .call(
+                &mut net,
+                Operation::WrapRead,
+                &client::wrap_read(&next_head, &B)
+            )
+            .is_err()
+    );
+    assert_eq!(
+        client_a
+            .call(&mut net, Operation::RosterRead, &client::roster_read(None))
+            .unwrap(),
+        chain(&cast.genesis, &[&package.successor])
     );
     assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
 }

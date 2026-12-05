@@ -541,17 +541,12 @@ impl Context<'_> {
                         return Err(Error::Refused);
                     }
                 }
+                // A live pending join for the added device requires verified
+                // step-11 evidence before commit. Once a pending join has
+                // expired or gone, the authority's exact signed add still
+                // lands without grant activation so roster versions stay
+                // single-use.
                 let promotion = setup::promotion(tx, head, &state, self.now)?;
-                let signed = codec().decode(Form::SignedSuccessor, signed)?;
-                let body = signed.field(0)?.view(Form::SignedBody);
-                let core = body.field(0)?.view(Form::Core);
-                if core.field(4)?.uint()? == 1
-                    && promotion.is_none()
-                    && tx.setup_managed(&self.scope)?
-                {
-                    return Err(Error::Refused);
-                }
-                let signed = signed.encoded();
                 self.publish(tx, head, &state, signed, wraps, false)?;
                 if let Some((grant, device)) = promotion {
                     tx.activate_join_grant(&grant, device)?;

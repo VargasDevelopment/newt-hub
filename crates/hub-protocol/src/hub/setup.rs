@@ -216,7 +216,9 @@ pub(super) fn promotion(
         return Ok(None);
     }
     if now >= join.expires {
-        return Err(Error::Refused);
+        // Once the pending join expires, let the authority's staged add land
+        // without activating the expired pairing grant.
+        return Ok(None);
     }
     let relay = super::live_relay(tx, &at.collection, &join.grant, now)?;
     let evidence = relay.messages.get(10).ok_or(Error::Refused)?;
