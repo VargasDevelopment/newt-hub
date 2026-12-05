@@ -24,7 +24,37 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().is_some_and(|arg| arg == "control") {
         args.next();
-        let (Some(command), Some(directory), None) = (args.next(), args.next(), args.next()) else {
+        let Some(command) = args.next() else {
+            eprintln!(
+                "usage: newt-hub control COMMAND DIRECTORY\n       \
+                 newt-hub control retire COLLECTION DEVICE DATABASE DIRECTORY"
+            );
+            return ExitCode::from(2);
+        };
+        if command == "retire" {
+            let (Some(collection), Some(device), Some(database), Some(directory), None) =
+                (args.next(), args.next(), args.next(), args.next(), args.next())
+            else {
+                eprintln!("usage: newt-hub control retire COLLECTION DEVICE DATABASE DIRECTORY");
+                return ExitCode::from(2);
+            };
+            return match newt_hub_server::retire(
+                directory.as_ref(),
+                database.as_ref(),
+                &collection,
+                &device,
+            ) {
+                Ok(status) => {
+                    println!("{status}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("newt-hub control: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        let (Some(directory), None) = (args.next(), args.next()) else {
             eprintln!("usage: newt-hub control COMMAND DIRECTORY");
             return ExitCode::from(2);
         };

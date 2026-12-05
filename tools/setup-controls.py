@@ -138,7 +138,31 @@ CONTROLS = (
      "a_join_replacement_changes_only_the_grant_in_the_joining_domain"),
     ("device", ACTIVATION, "if &saved == attempt =>", "if &saved == attempt || true =>",
      "an_expired_pending_enrollment_can_be_restarted_with_a_new_grant"),
+    ("hub", SERVICE, "if tx.retired(&grant.collection, &device)? {",
+     "if false && tx.retired(&grant.collection, &device)? {",
+     "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
+    ("hub", CUTOVER, "retire(tx, collection, device)?;",
+     "let _ = (tx, collection, device);",
+     "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
+    ("hub", CUTOVER, "if !already && head.device_service(&device).is_none() {",
+     "if false && !already && head.device_service(&device).is_none() {",
+     "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
 )
+
+SERVER_CONTROLS = (
+    ("crates/hub-server/src/control.rs",
+     "    let lock = open_directory(directory)?;\n    lock.lock()?;\n    let result = retire_locked",
+     "    let lock = open_directory(directory)?;\n    let result = retire_locked",
+     "control::tests::retire_waits_for_the_active_operation"),
+)
+
+
+def cargo_env():
+    env = dict(os.environ)
+    local_home = ROOT / ".cargo-home"
+    if (local_home / "registry" / "src").exists() or (local_home / "registry" / "cache").exists():
+        env["CARGO_HOME"] = str(local_home)
+    return env
 
 
 def check(work, test_binary, source_path, guard, replacement, test):
@@ -155,7 +179,29 @@ def check(work, test_binary, source_path, guard, replacement, test):
             test, "--", "--exact",
         ]
         result = subprocess.run(
-            command, cwd=work, env=dict(os.environ, CARGO_HOME=str(ROOT / ".cargo-home")),
+            command, cwd=work, env=cargo_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        if result.returncode != 101 or f"test {test} ... FAILED" not in result.stdout:
+            raise RuntimeError(f"{test} did not fail with {guard} bypassed\n{result.stdout}")
+        print(f"PASS: {test} detected the missing guard {guard}", flush=True)
+    finally:
+        path.write_text(original)
+
+
+def check_server(work, source_path, guard, replacement, test):
+    path = work / source_path
+    original = path.read_text()
+    if original.count(guard) != 1:
+        raise RuntimeError(f"{source_path}: expected one occurrence of {guard}")
+    path.write_text(original.replace(guard, replacement))
+    try:
+        command = [
+            "cargo", "test", "--offline", "--locked", "-p", "newt-hub-server",
+            "--lib", test, "--", "--exact",
+        ]
+        result = subprocess.run(
+            command, cwd=work, env=cargo_env(),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         if result.returncode != 101 or f"test {test} ... FAILED" not in result.stdout:
@@ -175,6 +221,8 @@ def main():
             shutil.copyfile(ROOT / file, work / file)
         for control in CONTROLS:
             check(work, *control)
+        for control in SERVER_CONTROLS:
+            check_server(work, *control)
 
 
 if __name__ == "__main__":

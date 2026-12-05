@@ -11,7 +11,7 @@ use newt_hub_protocol::hub::{
         Scope, Source, Storage, Transaction,
     },
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 const SCHEMA_VERSION: i64 = 5;
 // "NHUB": marks the file as a Hub database before anything changes it.
@@ -157,17 +157,25 @@ fn kind(connection: &Connection) -> rusqlite::Result<Kind> {
     })
 }
 
-/// Refuse any file but an empty one or this origin's Hub database, without
-/// changing it. True when the file is empty and needs its schema.
-fn check(connection: &Connection, origin: &str) -> std::result::Result<bool, OpenError> {
+/// Refuse any file but an empty one (when `allow_create` is true) or a Hub
+/// database matching `expected_origin` (when given), without changing it.
+/// Returns `(is_new, origin)`.
+fn check(
+    connection: &Connection,
+    expected_origin: Option<&str>,
+    allow_create: bool,
+) -> std::result::Result<(bool, String), OpenError> {
     match kind(connection)? {
-        Kind::Empty => Ok(true),
-        Kind::Foreign => Err(OpenError::Foreign),
+        Kind::Empty if allow_create => Ok((
+            true,
+            expected_origin.ok_or(OpenError::Foreign)?.to_owned(),
+        )),
+        Kind::Empty | Kind::Foreign => Err(OpenError::Foreign),
         Kind::Hub => {
             let bound: String =
                 connection.query_row("SELECT origin FROM hub", [], |row| row.get(0))?;
-            if bound == origin {
-                Ok(false)
+            if expected_origin.is_none_or(|origin| bound == origin) {
+                Ok((false, bound))
             } else {
                 Err(OpenError::Origin(bound))
             }
@@ -183,12 +191,33 @@ impl SqliteStorage {
     /// both are read back. A second connection, such as local provisioning,
     /// waits for the writer.
     pub fn open(path: &Path, origin: &str) -> std::result::Result<Self, OpenError> {
+        Self::open_inner(path, Some(origin), true).map(|(storage, _)| storage)
+    }
+
+    /// Open an existing Hub database without creating or initializing a file.
+    /// Returns the storage and the origin stored in the database.
+    pub fn open_existing(path: &Path) -> std::result::Result<(Self, String), OpenError> {
+        Self::open_inner(path, None, false)
+    }
+
+    fn open_inner(
+        path: &Path,
+        expected_origin: Option<&str>,
+        allow_create: bool,
+    ) -> std::result::Result<(Self, String), OpenError> {
         // The bundled SQLite reads any name starting with `file:` as a URI
         // that can name another file. An absolute path never does.
         let path = std::path::absolute(path).map_err(OpenError::Io)?;
-        let mut connection = Connection::open(path)?;
+        let mut connection = if allow_create {
+            Connection::open(path)?
+        } else {
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?
+        };
         connection.busy_timeout(Duration::from_secs(5))?;
-        check(&connection, origin)?;
+        check(&connection, expected_origin, allow_create)?;
         let mode: String = connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         let synchronous: i64 =
@@ -200,11 +229,11 @@ impl SqliteStorage {
         // Check again under the write lock: another process may have
         // initialized the file since.
         let setup = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let new = check(&setup, origin)?;
+        let (new, origin) = check(&setup, expected_origin, allow_create)?;
         let version = setup.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
         if new {
             setup.execute_batch(SCHEMA)?;
-            setup.execute("INSERT INTO hub (origin) VALUES (?1)", [origin])?;
+            setup.execute("INSERT INTO hub (origin) VALUES (?1)", [origin.as_str()])?;
             setup.pragma_update(None, "application_id", APPLICATION_ID)?;
         }
         if version < 3 {
@@ -218,7 +247,7 @@ impl SqliteStorage {
             setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         setup.commit()?;
-        Ok(Self { connection })
+        Ok((Self { connection }, origin))
     }
 
     /// Initialize a new Hub database at `path`, refusing any file that

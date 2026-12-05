@@ -1632,3 +1632,97 @@ fn removal_rejects_a_changed_later_replacement_without_publishing_earlier_books(
     assert!(net.store(|tx| tx.collection(&collection)).unwrap().fenced);
     assert!(net.store(|tx| tx.cutover(&collection)).is_some());
 }
+
+#[test]
+fn operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection() {
+    use newt_hub_protocol::hub::{RetireError, service_proof};
+
+    let genesis = fixture("genesis");
+    let add = fixture("first-add");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, vec![add.clone()], false);
+    let a = net.device(collection, A, 2);
+    let b_grant = net.hub.issue_grant(collection, B).unwrap();
+    let b = Client::new(ORIGIN, &ca(), b_grant, collection, Key::new(4)).unwrap();
+
+    assert_eq!(
+        net.hub.retire_device([0x99; 32], B),
+        Err(RetireError::UnknownCollection)
+    );
+    assert_eq!(
+        net.hub.retire_device(collection, [0x99; 16]),
+        Err(RetireError::UnknownDevice)
+    );
+
+    // Issue a valid challenge and build a signed request for B before retiring.
+    let challenge_body = cbor(|out| {
+        out.array(1)?;
+        out.bytes(&b_grant)
+    });
+    let book = [8; 16];
+    let read_req = client::record_read(&book);
+    let sign_read = |net: &mut Net| {
+        let reply = net
+            .hub
+            .handle(Operation::Challenge, &challenge_body, net.now)
+            .unwrap();
+        assert_eq!(&reply[..3], &[0x81, 0x58, 0x20]);
+        let nonce: Hash = reply[3..].try_into().unwrap();
+        let proof = service_proof(
+            ORIGIN,
+            &b_grant,
+            &collection,
+            Operation::RecordRead,
+            &nonce,
+            &sha256(&read_req),
+        )
+        .unwrap();
+        let signature = Key::new(4).sign_prehash(&sha256(&proof));
+        cbor(|out| {
+            out.array(4)?;
+            out.bytes(&b_grant)?;
+            out.bytes(&nonce)?;
+            out.raw(&read_req)?;
+            out.bytes(&signature)
+        })
+    };
+    let before = sign_read(&mut net);
+    assert_eq!(
+        net.hub.handle(Operation::RecordRead, &before, net.now),
+        Ok(vec![0xf6])
+    );
+    let signed_read = sign_read(&mut net);
+
+    assert_eq!(net.hub.retire_device(collection, B), Ok(true));
+    assert_eq!(net.hub.retire_device(collection, B), Ok(false));
+
+    // Pre-issued signed call and fresh challenges are both denied.
+    assert_eq!(
+        net.hub.handle(Operation::RecordRead, &signed_read, net.now),
+        Err(Error::Refused)
+    );
+    assert_eq!(
+        net.hub.handle(Operation::Challenge, &challenge_body, net.now),
+        Err(Error::Refused)
+    );
+    assert_eq!(
+        b.call(&mut net, Operation::RecordRead, &read_req),
+        Err(client::Error::Refused)
+    );
+
+    // No cutover fence was started, so unretired members continue syncing.
+    assert!(!net.store(|tx| tx.collection(&collection)).unwrap().fenced);
+    assert!(net.store(|tx| tx.cutover(&collection)).is_none());
+    let at = VerifiedRoster::genesis(P256::HOST, &collection, &genesis)
+        .unwrap()
+        .advance(&add)
+        .unwrap()
+        .checkpoint();
+    let place = envelope(at, book, 1, None, 0);
+    let write = client::record_cas(None, &place).unwrap();
+    assert_eq!(
+        a.mutate(&mut net, Operation::RecordCas, &write),
+        Ok(Outcome::Committed(sha256(&place)))
+    );
+    assert_eq!(a.call(&mut net, Operation::RecordRead, &read_req), Ok(place));
+}

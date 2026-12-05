@@ -21,6 +21,7 @@ use crate::{
 };
 
 pub use crate::client::{Hash, Id, Operation};
+pub use cutover::RetireError;
 use request::{Request, Signed};
 use storage::{
     Challenge, Collection, Grant, Receipt, ReceiptKey, Record, Relay, Scope, Storage, Transaction,

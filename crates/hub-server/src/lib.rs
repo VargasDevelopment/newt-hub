@@ -10,7 +10,7 @@ mod setup;
 pub mod sqlite;
 
 pub use config::{Config, Deadlines, USAGE};
-pub use control::control;
+pub use control::{control, retire};
 pub use serve::{Instance, StartError};
 pub use setup::add_a_newt;
 

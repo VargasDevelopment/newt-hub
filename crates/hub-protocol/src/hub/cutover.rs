@@ -3,11 +3,54 @@
 use std::vec::Vec;
 
 use super::{
-    Context, Error, Form, Hash, Name, Result, Transaction, VerifiedRoster, codec, encode,
-    encode_form, fixed, next_revision, sha256,
+    Context, Entropy, Error, Form, Hash, Hub, Id, Name, Result, Storage, Transaction,
+    VerifiedRoster, codec, encode, encode_form, fixed, next_revision, sha256,
     storage::{Cutover, Record, Source},
+    verify_chain,
 };
 use crate::{roster::Checkpoint, wire::View};
+
+/// Why an operator device retirement was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetireError {
+    UnknownCollection,
+    UnknownDevice,
+    Storage,
+}
+
+/// Persist retirement of one device in `collection`. Both protocol cutover
+/// and the operator control path share this single retirement write; it
+/// never starts a cutover fence on its own.
+fn retire(tx: &mut impl Transaction, collection: Hash, device: Id) -> Result<()> {
+    tx.retire(collection, device)
+}
+
+impl<S: Storage, E: Entropy> Hub<S, E> {
+    /// Local operator only. Retire one device of one collection without
+    /// starting a cutover fence. Idempotent when the device is already
+    /// retired; refuses unknown collections or devices.
+    pub fn retire_device(
+        &mut self,
+        collection: Hash,
+        device: Id,
+    ) -> core::result::Result<bool, RetireError> {
+        self.storage
+            .transaction(|tx| {
+                let Some(stored) = tx.collection(&collection)? else {
+                    return Ok(Err(RetireError::UnknownCollection));
+                };
+                let chain = verify_chain(&collection, &stored)?;
+                let head = chain.last().ok_or(Error::Storage)?;
+                let already = tx.retired(&collection, &device)?;
+                if !already && head.device_service(&device).is_none() {
+                    return Ok(Err(RetireError::UnknownDevice));
+                }
+                retire(tx, collection, device)?;
+                Ok(Ok(!already))
+            })
+            .map_err(|_| RetireError::Storage)?
+    }
+}
 
 impl Context<'_> {
     pub(super) fn cutover_begin(
@@ -60,7 +103,7 @@ impl Context<'_> {
             collection.fenced = true;
             tx.save_collection(self.scope, collection)?;
             tx.save_cutover(self.scope, Some(active))?;
-            tx.retire(self.scope, target)?;
+            retire(tx, self.scope, target)?;
             if let Some(mut relay) = tx.relay(&self.scope)? {
                 relay.expires = self.now;
                 tx.save_relay(self.scope, relay)?;

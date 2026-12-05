@@ -587,3 +587,131 @@ fn local_control_fences_setup_and_sync_on_a_running_hub() {
         unavailable
     );
 }
+
+#[test]
+fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() {
+    use std::{fs, process::Command};
+
+    use newt_hub_protocol::hub::storage::{Storage, Transaction};
+
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HUB_A.1]);
+    let mut config = config(&dir.0, HUB_A);
+    let control_dir = dir.0.join("control");
+    fs::create_dir(&control_dir).unwrap();
+    config.control_directory = Some(control_dir.clone());
+    let genesis = fixture("genesis");
+    let first_add = fixture("first-add");
+    let added = state(&genesis, &["first-add"]);
+    let (collection, grant_a) = provision(&config.database, HUB_A.0, |hub| {
+        let collection = hub.install_collection(&genesis).unwrap();
+        (collection, hub.issue_grant(collection, A).unwrap())
+    });
+    let instance = Instance::start(&config).unwrap();
+    let mut net = Https::new(instance.address(), HUB_A.1, &dir.0.join("ca.pem"));
+    let trust = ca_trust(HUB_A.1);
+    let run_control = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_newt-hub"))
+            .arg("control")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let control_path = control_dir.to_str().unwrap();
+    let db_path = config.database.to_str().unwrap();
+    assert!(run_control(&["resume-sync", control_path]).status.success());
+
+    let a = Client::new(HUB_A.0, &trust, grant_a, collection, Key::new(2)).unwrap();
+    assert_eq!(
+        a.mutate(
+            &mut net,
+            Operation::RosterCommit,
+            &client::roster_commit(&first_add, &[fixture("first-wrap")]).unwrap()
+        ),
+        Ok(Outcome::Committed(added.head))
+    );
+    let grant_b = provision(&config.database, HUB_A.0, |hub| {
+        hub.issue_grant(collection, B).unwrap()
+    });
+    let b = Client::new(HUB_A.0, &trust, grant_b, collection, Key::new(4)).unwrap();
+    let read = client::record_read(&[5; 16]);
+    assert_eq!(b.call(&mut net, Operation::RecordRead, &read), Ok(vec![0xf6]));
+
+    // Obtain a live challenge and signed request for B before retiring it.
+    let pre_signed = {
+        let mut unsent = Unsent(&mut net, None);
+        assert!(b.call(&mut unsent, Operation::RecordRead, &read).is_err());
+        unsent.1.unwrap()
+    };
+
+    let collection_hex = hex(&collection);
+    let b_hex = hex(&B);
+    let missing_db = dir.0.join("missing.sqlite");
+    assert_eq!(run_control(&["retire", &collection_hex]).status.code(), Some(2));
+    assert!(!run_control(&["retire", "not-hex", &b_hex, db_path, control_path]).status.success());
+    let missing = run_control(&[
+        "retire",
+        &collection_hex,
+        &b_hex,
+        missing_db.to_str().unwrap(),
+        control_path,
+    ]);
+    assert!(!missing.status.success());
+    assert!(!missing_db.exists(), "retire must never create a new DB");
+    let bad_collection = run_control(&["retire", &"aa".repeat(32), &b_hex, db_path, control_path]);
+    assert!(!bad_collection.status.success());
+    assert!(String::from_utf8_lossy(&bad_collection.stderr).contains("unknown collection"));
+    let bad_device = run_control(&["retire", &collection_hex, &"bb".repeat(16), db_path, control_path]);
+    assert!(!bad_device.status.success());
+    assert!(String::from_utf8_lossy(&bad_device.stderr).contains("unknown device"));
+
+    // Retire B inside the control fence; second run (uppercase hex) is idempotent.
+    let first = run_control(&["retire", &collection_hex, &b_hex, db_path, control_path]);
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert_eq!(first.stdout, b"retired\n");
+    let second = run_control(&[
+        "retire",
+        &collection_hex.to_uppercase(),
+        &b_hex.to_uppercase(),
+        db_path,
+        control_path,
+    ]);
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    assert_eq!(second.stdout, b"retired\n");
+    assert_eq!(run_control(&["status", control_path]).stdout, b"sync-only\n");
+
+    // B is denied on its pre-issued signed call and on new challenges.
+    let refused = (StatusCode::FORBIDDEN, Vec::new());
+    let cbor = "application/cbor";
+    assert_eq!(net.send("record/read", &[cbor], pre_signed).unwrap(), refused);
+    let b_challenge = [0x81, 0x50].into_iter().chain(grant_b).collect::<Vec<_>>();
+    assert_eq!(net.send("challenge", &[cbor], b_challenge).unwrap(), refused);
+    assert_eq!(
+        b.call(&mut net, Operation::RecordRead, &read),
+        Err(client::Error::Refused)
+    );
+
+    // Unretired device A keeps syncing; no cutover fence was started.
+    let sealed = seal(added, [5; 16], 0x5a);
+    assert_eq!(
+        a.mutate(
+            &mut net,
+            Operation::RecordCas,
+            &client::record_cas(None, &sealed).unwrap()
+        ),
+        Ok(Outcome::Committed(sha256(&sealed)))
+    );
+    assert_eq!(a.call(&mut net, Operation::RecordRead, &read), Ok(sealed));
+
+    let (mut store, _) = newt_hub_server::sqlite::SqliteStorage::open_existing(&config.database).unwrap();
+    store
+        .transaction(|tx| {
+            assert!(tx.retired(&collection, &B)?);
+            assert!(!tx.collection(&collection)?.unwrap().fenced);
+            assert!(tx.cutover(&collection)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}

@@ -31,6 +31,39 @@ deployment controls. `resume-sync` allows existing sync with setup still
 paused. `open` also allows private setup. After a security incident the
 founder authorizes either reopening command.
 
+## Retire a stolen device
+
+When a device or its grant is lost or stolen, retire its grant without taking
+the whole Hub offline or starting a cutover fence. List active device grants
+first to confirm the 64-hex collection ID and 32-hex device ID, then run
+`control retire` over Railway SSH:
+
+```sh
+railway ssh --service hub-server -- \
+  sqlite3 -batch -bail -readonly /data/live/hub.sqlite \
+  'SELECT lower(hex(collection)), lower(hex(scope)) FROM grants WHERE expires IS NULL;'
+railway ssh --service hub-server -- \
+  newt-hub control retire <collection-hex> <device-hex> \
+  /data/live/hub.sqlite /data/control
+```
+
+The command acquires the exclusive control-directory lock (waiting for any
+in-flight worker operation to finish and fencing concurrent requests while it
+commits), checks that the collection and device exist in the database, and
+records the device in `retired_devices`. It leaves the control mode unchanged,
+refuses unknown collections or devices without creating a database file, and is
+idempotent if run again for the same device.
+
+Once it prints `retired`, the Hub refuses that device's grant (HTTP 403) on
+both `/v1/challenge` and signed calls (including any challenge issued before
+retirement), and refuses re-enrollment under the same device ID. Other devices
+in the collection keep syncing because no cutover fence is started (a cutover
+fence can only be cleared by `cutover/commit`, which would strand the
+collection if an unreadable record blocks commit). Retiring the grant stops Hub
+access only; it does not rotate the collection's content key. To rotate the
+key—or if the retired device was the main Newt—follow up with full removal or
+Forget and fresh setup on the remaining readers.
+
 ## Probe, logs and spending
 
 ```sh

@@ -8,6 +8,10 @@ use std::{
     path::Path,
 };
 
+use newt_hub_protocol::hub::{Hash, Hub, Id, RetireError};
+
+use crate::{SystemEntropy, sqlite::SqliteStorage};
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Mode {
     Closed,
@@ -53,10 +57,21 @@ pub(crate) fn guarded<T>(
     (Mode::read(directory) >= required).then(run)
 }
 
+fn open_directory(directory: &Path) -> io::Result<File> {
+    let lock = File::open(directory)?;
+    if !lock.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "control path is not a directory",
+        ));
+    }
+    Ok(lock)
+}
+
 /// The directory must already exist on durable local storage. Replacing
 /// the mode file leaves the directory's lock inode stable across commands.
 pub fn control(directory: &Path, command: &str) -> io::Result<&'static str> {
-    let lock = File::open(directory)?;
+    let lock = open_directory(directory)?;
     if command == "status" {
         return Ok(Mode::read(directory).label());
     }
@@ -93,6 +108,72 @@ pub fn control(directory: &Path, command: &str) -> io::Result<&'static str> {
     lock.sync_all()?;
     lock.unlock()?;
     Ok(next.label())
+}
+
+/// Retire one device of one collection inside the exclusive control fence,
+/// without changing the control mode or starting a cutover fence.
+pub fn retire(
+    directory: &Path,
+    database: &Path,
+    collection: &str,
+    device: &str,
+) -> io::Result<&'static str> {
+    let collection = parse_hex::<32>(collection, "collection")?;
+    let device = parse_hex::<16>(device, "device")?;
+    let lock = open_directory(directory)?;
+    lock.lock()?;
+    let result = retire_locked(database, collection, device);
+    let unlock = lock.unlock();
+    let status = result?;
+    unlock?;
+    Ok(status)
+}
+
+fn retire_locked(database: &Path, collection: Hash, device: Id) -> io::Result<&'static str> {
+    let (store, origin) = SqliteStorage::open_existing(database)
+        .map_err(|error| io::Error::other(format!("database: {error}")))?;
+    let mut hub = Hub::new(&origin, store, SystemEntropy)
+        .map_err(|_| io::Error::other("database origin is invalid"))?;
+    match hub.retire_device(collection, device) {
+        Ok(_) => Ok("retired"),
+        Err(RetireError::UnknownCollection) => {
+            Err(io::Error::new(io::ErrorKind::NotFound, "unknown collection"))
+        }
+        Err(RetireError::UnknownDevice) => {
+            Err(io::Error::new(io::ErrorKind::NotFound, "unknown device"))
+        }
+        Err(RetireError::Storage) => Err(io::Error::other("storage error")),
+    }
+}
+
+fn nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex<const N: usize>(value: &str, label: &str) -> io::Result<[u8; N]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != N * 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} must be {} hex characters", N * 2),
+        ));
+    }
+    let mut out = [0u8; N];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let (Some(hi), Some(lo)) = (nibble(pair[0]), nibble(pair[1])) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} must be {} hex characters", N * 2),
+            ));
+        };
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -133,5 +214,53 @@ mod tests {
         });
         assert_eq!(guarded(Some(&path), Mode::SyncOnly, || ()), None);
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn retire_waits_for_the_active_operation() {
+        let path = std::env::temp_dir().join(format!(
+            "newt-hub-retire-fence-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        let db = path.join("hub.sqlite");
+        drop(SqliteStorage::open(&db, "https://hub.example.com").unwrap());
+        control(&path, "open").unwrap();
+        let (entered, active) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let (completed, finished) = mpsc::channel();
+        thread::scope(|workers| {
+            let directory = &path;
+            let database = &db;
+            let work = workers.spawn(move || {
+                guarded(Some(directory), Mode::SyncOnly, || {
+                    entered.send(()).unwrap();
+                    hold.recv().unwrap();
+                })
+            });
+            active.recv().unwrap();
+            let operator = workers.spawn(move || {
+                let err = retire(directory, database, &"11".repeat(32), &"22".repeat(16))
+                    .unwrap_err();
+                completed.send(err.kind()).unwrap();
+            });
+            let early = finished.recv_timeout(Duration::from_millis(50));
+            release.send(()).unwrap();
+            assert_eq!(work.join().unwrap(), Some(()));
+            operator.join().unwrap();
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(finished.recv().unwrap(), io::ErrorKind::NotFound);
+        });
+        assert_eq!(control(&path, "status").unwrap(), "open");
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn parse_hex_accepts_case_and_rejects_malformed_input() {
+        assert_eq!(parse_hex::<2>("0aFF", "id").unwrap(), [0x0a, 0xff]);
+        assert!(parse_hex::<2>("+100", "id").is_err());
+        assert!(parse_hex::<2>("0aff00", "id").is_err());
+        assert!(parse_hex::<2>("0afg", "id").is_err());
     }
 }

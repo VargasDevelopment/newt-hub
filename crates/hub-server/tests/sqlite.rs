@@ -264,6 +264,18 @@ fn names_are_paths_and_create_refuses_existing_files() {
     let fresh = dir.0.join("fresh.sqlite");
     drop(SqliteStorage::create(&fresh, ORIGIN).unwrap());
     assert!(SqliteStorage::open(&fresh, ORIGIN).is_ok());
+
+    let missing = dir.0.join("missing.sqlite");
+    assert!(SqliteStorage::open_existing(&missing).is_err());
+    assert!(!missing.exists());
+    assert!(matches!(
+        SqliteStorage::open_existing(&existing),
+        Err(OpenError::Foreign)
+    ));
+    assert_eq!(fs::metadata(&existing).unwrap().len(), 0);
+    assert!(!dir.0.join("existing.sqlite-wal").exists());
+    let (_, origin) = SqliteStorage::open_existing(&fresh).unwrap();
+    assert_eq!(origin, ORIGIN);
 }
 
 /// One script of writes and reads, logged so two stores can be compared.
