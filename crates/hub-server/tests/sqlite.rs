@@ -537,62 +537,113 @@ fn a_v4_database_backfills_pending_join_into_setup_joins() {
         .unwrap();
 }
 
+type LogicalSnapshot = (i64, i64, Vec<(String, String, Option<String>)>, Vec<(String, Vec<String>)>);
+
+fn logical_snapshot(path: &Path) -> LogicalSnapshot {
+    use rusqlite::types::ValueRef;
+
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let app_id: i64 = conn
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .unwrap();
+    let user_version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
+        .unwrap();
+    let schema: Vec<(String, String, Option<String>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut tables = Vec::new();
+    for (kind, name, _) in &schema {
+        if kind != "table" || name.starts_with("sqlite_") {
+            continue;
+        }
+        let mut q = conn.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+        let cols = q.column_count();
+        let mut rows: Vec<String> = q
+            .query_map([], |row| {
+                let mut parts = Vec::with_capacity(cols);
+                for idx in 0..cols {
+                    let cell = match row.get_ref(idx)? {
+                        ValueRef::Null => "N".into(),
+                        ValueRef::Integer(v) => format!("I:{v}"),
+                        ValueRef::Real(v) => format!("R:{v:?}"),
+                        ValueRef::Text(v) => format!("T:{}", String::from_utf8_lossy(v)),
+                        ValueRef::Blob(v) => {
+                            let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
+                            format!("B:{hex}")
+                        }
+                    };
+                    parts.push(cell);
+                }
+                Ok(parts.join("|"))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows.sort();
+        tables.push((name.clone(), rows));
+    }
+    (app_id, user_version, schema, tables)
+}
+
 #[test]
-fn refused_retire_leaves_v4_and_current_databases_byte_identical() {
+fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let dir = Scratch::new();
     let control_dir = dir.0.join("control");
     fs::create_dir(&control_dir).unwrap();
 
-    // Case 1: a v4 database must be refused without migrating or changing bytes.
+    // Case 1: a v4 database in WAL mode is refused before any write with no
+    // migration, schema change or row change.
     let v4_path = dir.0.join("v4.sqlite");
     drop(SqliteStorage::open(&v4_path, ORIGIN).unwrap());
     let conn = rusqlite::Connection::open(&v4_path).unwrap();
-    conn.execute_batch(
-        "DROP TABLE setup_joins; PRAGMA user_version = 4; PRAGMA journal_mode = DELETE;",
-    )
-    .unwrap();
+    conn.execute_batch("DROP TABLE setup_joins; PRAGMA user_version = 4;")
+        .unwrap();
+    let v4_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert!(v4_mode.eq_ignore_ascii_case("wal"), "{v4_mode}");
     drop(conn);
-    assert!(!dir.0.join("v4.sqlite-wal").exists());
-    let v4_before = fs::read(&v4_path).unwrap();
+    let v4_before = logical_snapshot(&v4_path);
+    assert_eq!(v4_before.1, 4);
     let err = newt_hub_server::retire(&control_dir, &v4_path, &"11".repeat(32), &"22".repeat(16))
         .unwrap_err();
     assert!(err.to_string().contains("schema version 4"), "{err}");
-    assert_eq!(fs::read(&v4_path).unwrap(), v4_before);
-    assert!(!dir.0.join("v4.sqlite-wal").exists());
-    let version: i64 = rusqlite::Connection::open(&v4_path)
-        .unwrap()
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(logical_snapshot(&v4_path), v4_before);
 
-    // Case 2: on a current v5 database, unknown collection, unknown device and
-    // authority refusals roll back and leave the file byte-identical.
+    // Case 2: on a current v5 database in WAL mode, unknown collection,
+    // unknown device and authority refusals roll back with no logical change.
     let v5_path = dir.0.join("v5.sqlite");
     let genesis = support::fixture("genesis");
     let collection = support::provision(&v5_path, ORIGIN, |hub| {
         hub.install_collection(&genesis).unwrap()
     });
-    // Close cleanly in DELETE mode so no WAL exists and any accidental journal
-    // mode change or write immediately changes the bytes of v5.sqlite.
-    let conn = rusqlite::Connection::open(&v5_path).unwrap();
-    conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
-    drop(conn);
-    assert!(!dir.0.join("v5.sqlite-wal").exists());
-    let v5_before = fs::read(&v5_path).unwrap();
+    let v5_mode: String = rusqlite::Connection::open(&v5_path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert!(v5_mode.eq_ignore_ascii_case("wal"), "{v5_mode}");
+    let v5_before = logical_snapshot(&v5_path);
+    assert_eq!(v5_before.1, 5);
     let collection_hex = hex(&collection);
 
     let err_col =
         newt_hub_server::retire(&control_dir, &v5_path, &"aa".repeat(32), &"01".repeat(16))
             .unwrap_err();
     assert_eq!(err_col.kind(), io::ErrorKind::NotFound);
-    assert_eq!(fs::read(&v5_path).unwrap(), v5_before);
+    assert_eq!(logical_snapshot(&v5_path), v5_before);
 
     let err_dev =
         newt_hub_server::retire(&control_dir, &v5_path, &collection_hex, &"bb".repeat(16))
             .unwrap_err();
     assert_eq!(err_dev.kind(), io::ErrorKind::NotFound);
-    assert_eq!(fs::read(&v5_path).unwrap(), v5_before);
+    assert_eq!(logical_snapshot(&v5_path), v5_before);
 
     let err_auth =
         newt_hub_server::retire(&control_dir, &v5_path, &collection_hex, &"01".repeat(16))
@@ -604,6 +655,5 @@ fn refused_retire_leaves_v4_and_current_databases_byte_identical() {
             .contains("refusing to retire the collection authority"),
         "{err_auth}"
     );
-    assert_eq!(fs::read(&v5_path).unwrap(), v5_before);
-    assert!(!dir.0.join("v5.sqlite-wal").exists());
+    assert_eq!(logical_snapshot(&v5_path), v5_before);
 }

@@ -152,12 +152,21 @@ CONTROLS = (
     ("hub", CUTOVER, "if let Some((_, true)) = head.device_service(&device) {",
      "if false && matches!(head.device_service(&device), Some((_, true))) {",
      "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
-    ("hub", SERVICE, "if head.device_service(device).is_none() && tx.retired(&self.scope, device)? {",
-     "if tx.retired(&self.scope, device)? {",
+    ("hub", SERVICE,
+     "if (is_authority || head.device_service(device).is_none())\n"
+     "                        && tx.retired(&self.scope, device)?",
+     "if tx.retired(&self.scope, device)?",
      "retiring_a_device_allows_honest_add_and_authority_transfer_while_keeping_it_denied"),
-    ("hub", SERVICE, "if head.device_service(device).is_none() && tx.retired(&self.scope, device)? {",
-     "if false && head.device_service(device).is_none() && tx.retired(&self.scope, device)? {",
+    ("hub", SERVICE,
+     "if (is_authority || head.device_service(device).is_none())\n"
+     "                        && tx.retired(&self.scope, device)?",
+     "if is_authority && tx.retired(&self.scope, device)?",
      "readding_a_dropped_retired_device_is_still_refused"),
+    ("hub", SERVICE,
+     "if (is_authority || head.device_service(device).is_none())\n"
+     "                        && tx.retired(&self.scope, device)?",
+     "if head.device_service(device).is_none() && tx.retired(&self.scope, device)?",
+     "authority_transfer_to_a_retired_device_is_refused"),
 )
 
 SERVER_CONTROLS = (
@@ -168,7 +177,7 @@ SERVER_CONTROLS = (
     ("--test=sqlite", "crates/hub-server/src/sqlite.rs",
      "if version != SCHEMA_VERSION {",
      "if false && version != SCHEMA_VERSION {",
-     "refused_retire_leaves_v4_and_current_databases_byte_identical"),
+     "refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases"),
 )
 
 

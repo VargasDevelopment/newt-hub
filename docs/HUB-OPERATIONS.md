@@ -53,9 +53,11 @@ commits), requires the database to be at the current schema version (never
 creating or migrating it), checks that the collection and device exist in the
 database and that the device is not the collection's main (authority) device,
 and records the device in `retired_devices`. It leaves the control mode
-unchanged, refuses unknown collections, unknown devices or the collection
-authority without modifying the database, and is idempotent if run again for
-the same non-authority device.
+unchanged, refuses unknown collections, unknown devices, non-current schema
+versions or the collection authority with no logical change to the database (no
+migration, schema change or row change; SQLite WAL checkpointing or sidecar
+files may still occur), and is idempotent if run again for the same
+non-authority device.
 
 Once it prints `retired`, the Hub refuses that device's grant (HTTP 403) on
 both `/v1/challenge` and signed calls (including any challenge issued before

@@ -1983,3 +1983,244 @@ fn readding_a_dropped_retired_device_is_still_refused() {
         Err(client::Error::Refused)
     );
 }
+
+#[test]
+fn authority_transfer_to_a_retired_device_is_refused() {
+    use newt_hub_protocol::roster::signed_successor;
+
+    let genesis = fixture("genesis");
+    let add = fixture("first-add");
+    let first_wrap = fixture("first-wrap");
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, vec![add.clone()], false);
+    let a = net.device(collection, A, 2);
+    let b = net.device(collection, B, 4);
+    let parent = VerifiedRoster::genesis(P256::HOST, &collection, &genesis)
+        .unwrap()
+        .advance(&add)
+        .unwrap();
+
+    // Add honest C, then retire C.
+    let c_id: Id = [3; 16];
+    let c_wrap_pub = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+    let c_desc = descriptor(c_id, &Key::new(9), &Key::new(10), c_wrap_pub);
+    let mut body = [0; 4096];
+    let mut wrap_buf = [0; 512];
+    let added = parent
+        .add_device(
+            &c_desc,
+            &mut fresh(209),
+            &[1; 32],
+            &[2; 32],
+            &mut body,
+            &mut wrap_buf,
+        )
+        .unwrap();
+    let sig_add = Key::new(1).sign_prehash(&sha256(added.body));
+    let mut signed_buf = [0; 4096];
+    let signed_add = signed_successor(added.body, &sig_add, &mut signed_buf)
+        .unwrap()
+        .to_vec();
+    let wrap_c = added.wrap.to_vec();
+    let after_add = parent.advance(&signed_add).unwrap();
+    assert_eq!(
+        a.mutate(
+            &mut net,
+            Operation::RosterCommit,
+            &client::roster_commit(&signed_add, &[wrap_c.clone()]).unwrap()
+        ),
+        Ok(Outcome::Committed(after_add.checkpoint().head))
+    );
+    let c = net.device(collection, c_id, 10);
+    assert_eq!(net.hub.retire_device(collection, c_id), Ok(true));
+
+    // Shared member descriptors and wrap sample bytes from fixtures.
+    let genesis_view = codec().decode(Form::Genesis, &genesis).unwrap();
+    let a_row = codec()
+        .decode(Form::Device, genesis_view.field(2).unwrap().encoded())
+        .unwrap();
+    let a_wrap_pub = a_row.field(4).unwrap().bytes().unwrap().to_vec();
+    let add_view = codec().decode(Form::SignedSuccessor, &add).unwrap();
+    let add_body = codec()
+        .decode(Form::SignedBody, add_view.field(0).unwrap().encoded())
+        .unwrap();
+    let add_core = codec()
+        .decode(Form::Core, add_body.field(0).unwrap().encoded())
+        .unwrap();
+    let b_desc = add_core
+        .field(7)
+        .unwrap()
+        .items()
+        .unwrap()
+        .nth(1)
+        .unwrap()
+        .unwrap()
+        .encoded()
+        .to_vec();
+    let b_row = codec().decode(Form::Device, &b_desc).unwrap();
+    let b_wrap_pub = b_row.field(4).unwrap().bytes().unwrap().to_vec();
+    let first_wrap_view = codec().decode(Form::Wrap, &first_wrap).unwrap();
+    let sample_enc = first_wrap_view.field(1).unwrap().bytes().unwrap();
+    let sample_sealed = first_wrap_view.field(2).unwrap().bytes().unwrap();
+
+    let a_member = cbor(|out| {
+        out.array(5)?;
+        out.bytes(&A)?;
+        out.uint(2)?;
+        out.bytes(&Key::new(1).public())?;
+        out.bytes(&Key::new(2).public())?;
+        out.bytes(&a_wrap_pub)
+    });
+    let b_authority = cbor(|out| {
+        out.array(5)?;
+        out.bytes(&B)?;
+        out.uint(1)?;
+        out.bytes(&Key::new(3).public())?;
+        out.bytes(&Key::new(4).public())?;
+        out.bytes(&b_wrap_pub)
+    });
+    let c_authority = cbor(|out| {
+        out.array(5)?;
+        out.bytes(&c_id)?;
+        out.uint(1)?;
+        out.bytes(&Key::new(9).public())?;
+        out.bytes(&Key::new(10).public())?;
+        out.bytes(&hex(c_wrap_pub))
+    });
+
+    let at = after_add.checkpoint();
+    let make_wrap = |core_hash: &Hash, recipient: &Id, role: u64, wrap_key: &[u8]| {
+        cbor(|out| {
+            out.array(4)?;
+            out.uint(Form::Wrap as u64)?;
+            out.array(9)?;
+            out.uint(Form::WrapHeader as u64)?;
+            out.bytes(core_hash)?;
+            out.uint(at.version + 1)?;
+            out.uint(at.epoch)?;
+            out.bytes(&collection)?;
+            out.uint(1)?;
+            out.bytes(recipient)?;
+            out.uint(role)?;
+            out.bytes(wrap_key)?;
+            out.bytes(sample_enc)?;
+            out.bytes(sample_sealed)
+        })
+    };
+
+    // Attempt 1: authority transfer A -> retired C must be refused.
+    let bad_core = cbor(|out| {
+        out.array(10)?;
+        out.uint(Form::Core as u64)?;
+        out.uint(1)?;
+        out.uint(1)?;
+        out.bytes(&collection)?;
+        out.bytes(&at.head)?;
+        out.uint(3)?;
+        out.uint(at.version + 1)?;
+        out.uint(at.epoch)?;
+        out.array(3)?;
+        out.raw(&a_member)?;
+        out.raw(&b_desc)?;
+        out.raw(&c_authority)?;
+        out.null()
+    });
+    let bad_core_hash = sha256(&bad_core);
+    let bad_wrap_a = make_wrap(&bad_core_hash, &A, 2, &a_wrap_pub);
+    let bad_wrap_c = make_wrap(&bad_core_hash, &c_id, 1, &hex(c_wrap_pub));
+    let bad_body = cbor(|out| {
+        out.array(4)?;
+        out.uint(Form::SignedBody as u64)?;
+        out.raw(&bad_core)?;
+        out.array(3)?;
+        out.array(3)?;
+        out.bytes(&A)?;
+        out.uint(at.version + 1)?;
+        out.bytes(&sha256(&bad_wrap_a))?;
+        out.array(3)?;
+        out.bytes(&B)?;
+        out.uint(1)?;
+        out.bytes(&sha256(&first_wrap))?;
+        out.array(3)?;
+        out.bytes(&c_id)?;
+        out.uint(at.version + 1)?;
+        out.bytes(&sha256(&bad_wrap_c))?;
+        out.null()
+    });
+    let bad_sig = Key::new(1).sign_prehash(&sha256(&bad_body));
+    let mut bad_signed_buf = [0; 4096];
+    let bad_signed = signed_successor(&bad_body, &bad_sig, &mut bad_signed_buf)
+        .unwrap()
+        .to_vec();
+    let bad_commit = client::roster_commit(&bad_signed, &[bad_wrap_a, bad_wrap_c]).unwrap();
+    assert_eq!(
+        a.mutate(&mut net, Operation::RosterCommit, &bad_commit),
+        Err(client::Error::Refused)
+    );
+
+    // Attempt 2: authority transfer A -> honest B (keeping retired C as member) succeeds.
+    let good_core = cbor(|out| {
+        out.array(10)?;
+        out.uint(Form::Core as u64)?;
+        out.uint(1)?;
+        out.uint(1)?;
+        out.bytes(&collection)?;
+        out.bytes(&at.head)?;
+        out.uint(3)?;
+        out.uint(at.version + 1)?;
+        out.uint(at.epoch)?;
+        out.array(3)?;
+        out.raw(&a_member)?;
+        out.raw(&b_authority)?;
+        out.raw(&c_desc)?;
+        out.null()
+    });
+    let good_core_hash = sha256(&good_core);
+    let good_wrap_a = make_wrap(&good_core_hash, &A, 2, &a_wrap_pub);
+    let good_wrap_b = make_wrap(&good_core_hash, &B, 1, &b_wrap_pub);
+    let good_body = cbor(|out| {
+        out.array(4)?;
+        out.uint(Form::SignedBody as u64)?;
+        out.raw(&good_core)?;
+        out.array(3)?;
+        out.array(3)?;
+        out.bytes(&A)?;
+        out.uint(at.version + 1)?;
+        out.bytes(&sha256(&good_wrap_a))?;
+        out.array(3)?;
+        out.bytes(&B)?;
+        out.uint(at.version + 1)?;
+        out.bytes(&sha256(&good_wrap_b))?;
+        out.array(3)?;
+        out.bytes(&c_id)?;
+        out.uint(at.version)?;
+        out.bytes(&sha256(&wrap_c))?;
+        out.null()
+    });
+    let good_sig = Key::new(1).sign_prehash(&sha256(&good_body));
+    let mut good_signed_buf = [0; 4096];
+    let good_signed = signed_successor(&good_body, &good_sig, &mut good_signed_buf)
+        .unwrap()
+        .to_vec();
+    let after_transfer = after_add.advance(&good_signed).unwrap();
+    let good_commit = client::roster_commit(&good_signed, &[good_wrap_a, good_wrap_b]).unwrap();
+    assert_eq!(
+        a.mutate(&mut net, Operation::RosterCommit, &good_commit),
+        Ok(Outcome::Committed(after_transfer.checkpoint().head))
+    );
+
+    // Retired C stays denied; new honest authority B can sync and act.
+    assert_eq!(
+        c.call(&mut net, Operation::RecordRead, &client::record_read(&[1; 16])),
+        Err(client::Error::Refused)
+    );
+    let place = envelope(after_transfer.checkpoint(), [7; 16], 1, None, 0);
+    assert_eq!(
+        b.mutate(
+            &mut net,
+            Operation::RecordCas,
+            &client::record_cas(None, &place).unwrap()
+        ),
+        Ok(Outcome::Committed(sha256(&place)))
+    );
+}
