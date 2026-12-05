@@ -22,7 +22,9 @@ impl TryRng for Fixture {
     }
 
     fn try_fill_bytes(&mut self, output: &mut [u8]) -> Result<(), Self::Error> {
-        output.copy_from_slice(&self.seed);
+        for chunk in output.chunks_mut(self.seed.len()) {
+            chunk.copy_from_slice(&self.seed[..chunk.len()]);
+        }
         Ok(())
     }
 }
@@ -191,9 +193,38 @@ pub fn run() -> [u8; 2] {
     [failures(0), missed]
 }
 
+/// RFC 6979 A.2.5, including the live port's signing and verification.
+/// The seed is public fixture data used only by the known-answer image.
+pub fn p256<P: crate::ecdsa::P256Port>() -> [u8; 2] {
+    use crate::ecdsa::{sign, verify};
+
+    let secret = hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+    let digest = sha256(b"test");
+    let public = hex(concat!(
+        "04",
+        "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6",
+        "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+    ));
+    let expected = hex(concat!(
+        "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367",
+        "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083"
+    ));
+    let mut entropy = fixture([0x31; 32]);
+    let matches = (|| {
+        let actual = sign::<P>(&secret, &digest, &mut entropy).ok()?;
+        let valid = actual == expected && verify::<P>(&public, &digest, &actual) == Ok(true);
+        let mut corrupt = actual;
+        corrupt[0] ^= 1;
+        Some([u8::from(!valid), u8::from(verify::<P>(&public, &digest, &corrupt) != Ok(false))])
+    })();
+    matches.unwrap_or([1, 1])
+}
+
 #[test]
 fn known_answers_and_negative_controls() {
     assert_eq!(run(), [0, 0]);
+    #[cfg(feature = "host-verify")]
+    assert_eq!(p256::<crate::verify::HostPort>(), [0, 0]);
 }
 
 #[test]

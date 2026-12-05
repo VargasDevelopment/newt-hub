@@ -52,6 +52,8 @@ pub enum Error {
     Authentication,
 }
 
+// Keep the one-shot SDK context and its cleanup out of protocol callers.
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut hash = FileHash::default();
     hash.update(bytes);

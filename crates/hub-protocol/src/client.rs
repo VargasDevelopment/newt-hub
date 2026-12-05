@@ -11,7 +11,7 @@ use zeroize::Zeroize;
 use crate::{
     Decoder, Encoder,
     crypto::{NetworkEntropy, TryCryptoRng, open_record, seal_record, sha256},
-    ecdsa::SignError,
+    ecdsa::{self, P256Port, SignError},
     roster::{Checkpoint, P256, SignedSuccessor},
     wire::{
         self, Codec, Fault, Form, MAX_ORIGIN, MAX_SUCCESSORS, Name, RECORD_BUCKET, V1Bounds, Value,
@@ -406,6 +406,18 @@ impl<'b> Body<'b> {
         let mut out = Encoder::new(&mut self.buffer[self.end..]);
         out.bytes(&signature)?;
         Ok(&self.buffer[..self.end + BODY_TAIL])
+    }
+
+    /// The device's single signed-request path for setup, Sync, and cutover.
+    #[inline(never)]
+    pub fn sign_p256<P: P256Port>(
+        &mut self,
+        service: &Service<'_>,
+        challenge: Challenge,
+        secret: &[u8; 32],
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+    ) -> Result<&[u8]> {
+        self.sign(service, challenge, |digest| ecdsa::sign::<P>(secret, digest, entropy))
     }
 
     // Out of line: the signature runs without the preimage on the stack.

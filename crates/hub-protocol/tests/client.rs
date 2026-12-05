@@ -309,7 +309,8 @@ fn a_body_is_served_once_and_its_receipt_answers_only_it() {
             .unwrap();
         let challenge = Challenge::decode(&ask).unwrap();
         let operation = body.operation();
-        let body = body.sign(service, challenge, sign).unwrap().to_vec();
+        let body = body.sign_p256::<HostPort>(service, challenge, &SERVICE, &mut fresh(1))
+            .unwrap().to_vec();
         (net.hub.handle(operation, &body, net.now), body)
     };
     let mut buffer = [0; RECORD_BODY];

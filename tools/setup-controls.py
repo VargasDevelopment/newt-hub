@@ -26,6 +26,9 @@ MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
 CLIENT = "crates/hub-protocol/src/client.rs"
 
 CONTROLS = (
+    ("client", CLIENT, "ecdsa::sign::<P>(secret, digest, entropy)",
+     "ecdsa::sign::<P>(secret, &[0; 32], entropy)",
+     "a_body_is_served_once_and_its_receipt_answers_only_it"),
     ("client", "crates/hub-protocol/src/client/cutover.rs",
      " || sha256(record.open(key, bucket)?) != *locator", "",
      "a_replacement_must_open_to_the_original_locator_under_the_issued_key"),
