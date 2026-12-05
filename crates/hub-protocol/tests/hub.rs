@@ -235,6 +235,71 @@ fn signed_body(
     body
 }
 
+#[test]
+fn a_published_successor_replaces_the_cached_roster() {
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&fixture("genesis"), Vec::new(), false);
+    let a = net.device(collection, A, 2);
+
+    // Only A is in the cached roster when this commit executes.
+    assert!(matches!(
+        a.mutate(&mut net, Operation::RosterCommit, &commit_request("first-add")),
+        Ok(Outcome::Committed(_))
+    ));
+
+    let b = net.device(collection, B, 4);
+    assert_eq!(
+        b.call(&mut net, Operation::RecordRead, &client::record_read(&[0; 16])),
+        Ok(vec![0xf6]),
+    );
+}
+
+#[test]
+fn a_changed_stored_signature_cannot_reuse_a_cached_roster() {
+    let mut net = Net::new(ORIGIN);
+    let genesis = fixture("genesis");
+    let mut first = fixture("first-add");
+    let collection = net.preload(&genesis, vec![first.clone(), fixture("transfer")], false);
+    let grant = net.hub.issue_grant(collection, A).unwrap();
+    let read = client::record_read(&[0; 16]);
+    let operation = Operation::RecordRead;
+    let read_with_fresh_proof = |net: &mut Net| {
+        let nonce = net.challenge(&grant);
+        let signed = signed_body(&Key::new(2), &grant, &collection, &nonce, (operation, &read), &read);
+        net.hub.handle(operation, &signed, net.now)
+    };
+    assert_eq!(read_with_fresh_proof(&mut net), Ok(vec![0xf6]));
+
+    // The stored head and all successor bodies still match. The cache must
+    // check the bytes of the entire chain, including the earlier signature.
+    *first.last_mut().unwrap() ^= 1;
+    net.preload(&genesis, vec![first, fixture("transfer")], false);
+    assert_eq!(
+        read_with_fresh_proof(&mut net),
+        Err(Error::Storage),
+    );
+}
+
+#[test]
+fn a_challenge_and_valid_proof_do_not_authorize_a_grant_missing_from_the_roster() {
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&fixture("genesis"), Vec::new(), false);
+    let grant = [0x88; 16];
+    let key = Key::new(4);
+    net.store(|tx| tx.save_grant(grant, Grant {
+        collection,
+        service_key: key.public(),
+        scope: Scope::Device(B),
+    }));
+
+    let nonce = net.challenge(&grant);
+    let operation = Operation::SetupReconcile;
+    let request = [0x80];
+    let signed = signed_body(&key, &grant, &collection, &nonce, (operation, &request), &request);
+    assert_eq!(net.hub.handle(operation, &signed, net.now), Err(Error::Refused));
+    assert_eq!(net.store(|tx| tx.challenge(&grant)), None);
+}
+
 // TEST-S4-01. A proof covers the origin, operation and exact request, and its
 // challenge is used once within 60 s.
 #[test]

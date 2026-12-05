@@ -1,3 +1,5 @@
+mod challenges;
+
 use std::{
     fmt,
     future::Future,
@@ -50,6 +52,8 @@ use crate::{
     operational_log::{self, Event, RequestMetrics},
     sqlite::{OpenError, SqliteStorage},
 };
+
+use challenges::ChallengeLimits;
 
 const CBOR: HeaderValue = HeaderValue::from_static("application/cbor");
 const MAX_CONNECTIONS: usize = 64;
@@ -228,6 +232,7 @@ fn worker(
     thread::JoinHandle<()>,
     oneshot::Receiver<()>,
 )> {
+    let mut challenges = ChallengeLimits::default();
     start_worker(move |operation, body| {
         let required = match operation {
             Operation::SetupFirst | Operation::SetupJoin => control::Mode::Open,
@@ -235,6 +240,9 @@ fn worker(
         };
         control::guarded(control_directory.as_deref(), required, || {
             match SystemTime::now().duration_since(UNIX_EPOCH) {
+                Ok(now) if operation == Operation::Challenge => {
+                    challenges.issue(&mut hub, body, now.as_secs(), Instant::now())
+                }
                 Ok(now) => hub.handle(operation, body, now.as_secs()),
                 Err(_) => Err(hub::Error::Storage),
             }
@@ -500,6 +508,10 @@ async fn dispatch(
         Ok(Some(Ok(body))) => ([(header::CONTENT_TYPE, CBOR)], body).into_response(),
         Ok(Some(Err(hub::Error::Invalid))) => StatusCode::BAD_REQUEST.into_response(),
         Ok(Some(Err(hub::Error::Refused))) => StatusCode::FORBIDDEN.into_response(),
+        Ok(Some(Err(hub::Error::Overloaded))) => {
+            metrics.event = Some(Event::Overloaded);
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
         Ok(None) => {
             metrics.event = Some(Event::Fenced);
             StatusCode::SERVICE_UNAVAILABLE.into_response()

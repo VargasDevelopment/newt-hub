@@ -6,6 +6,7 @@ pub mod client;
 mod cutover;
 pub mod pairing;
 mod request;
+mod roster_cache;
 mod setup;
 pub mod storage;
 pub mod sync;
@@ -23,6 +24,7 @@ use crate::{
 pub use crate::client::{Hash, Id, Operation};
 pub use cutover::RetireError;
 use request::{Request, Signed};
+use roster_cache::RosterCache;
 use storage::{
     Challenge, Collection, Grant, Receipt, ReceiptKey, Record, Relay, Scope, Storage, Transaction,
 };
@@ -43,6 +45,7 @@ pub use crate::client::pairing::MAX_MESSAGE as MAX_RELAY_MESSAGE;
 pub enum Error {
     Invalid,
     Refused,
+    Overloaded,
     Entropy,
     Storage,
 }
@@ -76,6 +79,7 @@ pub struct Hub<S, E> {
     origin: String,
     storage: S,
     entropy: E,
+    rosters: RosterCache,
 }
 
 impl<S: Storage, E: Entropy> Hub<S, E> {
@@ -87,6 +91,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             origin: origin.into(),
             storage,
             entropy,
+            rosters: RosterCache::default(),
         })
     }
 
@@ -157,23 +162,11 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             return self.redeem(operation == Operation::SetupFirst, body, now);
         }
         if operation == Operation::Challenge {
-            let id = request::challenge(body)?;
-            let entropy = &mut self.entropy;
-            return self.storage.transaction(|tx| {
-                let grant = tx.grant(&id)?.ok_or(Error::Refused)?;
-                access(tx, &grant, now)?;
-                let mut nonce = [0; 32];
-                entropy.fill(&mut nonce)?;
-                let expires = now.checked_add(CHALLENGE_TTL).ok_or(Error::Invalid)?;
-                tx.save_challenge(id, Some(Challenge { nonce, expires }))?;
-                encode(35, |out| {
-                    out.array(1)?;
-                    out.bytes(&nonce)
-                })
-            });
+            return self.handle_challenge(body, now, |_| true);
         }
         let signed = Signed::decode(operation, body)?;
         let origin = self.origin.as_str();
+        let rosters = &mut self.rosters;
         self.storage.transaction(|tx| {
             let grant = tx.grant(&signed.grant)?.ok_or(Error::Refused)?;
             let challenge = tx.challenge(&signed.grant)?.ok_or(Error::Refused)?;
@@ -199,11 +192,41 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 request,
             };
             // A refusal after a valid proof still commits the consumed challenge.
-            match serve(tx, origin, now, key, &grant, signed.request) {
+            match serve(tx, rosters, origin, now, key, &grant, signed.request) {
                 Err(Error::Refused) => Ok(Err(Error::Refused)),
                 result => result.map(Ok),
             }
         })?
+    }
+
+    /// Issue a nonce, calling the transport's admission check only for a
+    /// known grant eligible for a challenge, before touching the nonce row.
+    pub fn handle_challenge(
+        &mut self,
+        body: &[u8],
+        now: u64,
+        admit: impl FnOnce(Id) -> bool,
+    ) -> Result<Vec<u8>> {
+        let id = request::challenge(body)?;
+        let entropy = &mut self.entropy;
+        self.storage.transaction(|tx| {
+            let grant = tx.grant(&id)?.ok_or(Error::Refused)?;
+            check_not_retired(tx, &grant)?;
+            if matches!(grant.scope, Scope::Pairing { expires, .. } if expires <= now) {
+                return Err(Error::Refused);
+            }
+            if !admit(id) {
+                return Err(Error::Overloaded);
+            }
+            let mut nonce = [0; 32];
+            entropy.fill(&mut nonce)?;
+            let expires = now.checked_add(CHALLENGE_TTL).ok_or(Error::Invalid)?;
+            tx.save_challenge(id, Some(Challenge { nonce, expires }))?;
+            encode(35, |out| {
+                out.array(1)?;
+                out.bytes(&nonce)
+            })
+        })
     }
 }
 
@@ -228,24 +251,36 @@ fn save_grant<E: Entropy>(
 }
 
 /// What an active grant may reach right now.
-enum Access {
+enum Access<'a> {
     Device {
         device: Id,
         authority: bool,
         collection: Collection,
-        chain: Vec<VerifiedRoster>,
+        chain: &'a [VerifiedRoster],
     },
     Pairing(Id),
 }
 
-fn access(tx: &mut impl Transaction, grant: &Grant, now: u64) -> Result<Access> {
+fn check_not_retired(tx: &mut impl Transaction, grant: &Grant) -> Result<()> {
+    if let Scope::Device(device) = grant.scope {
+        if tx.retired(&grant.collection, &device)? {
+            return Err(Error::Refused);
+        }
+    }
+    Ok(())
+}
+
+fn access<'a>(
+    tx: &mut impl Transaction,
+    rosters: &'a mut RosterCache,
+    grant: &Grant,
+    now: u64,
+) -> Result<Access<'a>> {
+    check_not_retired(tx, grant)?;
     match grant.scope {
         Scope::Device(device) => {
-            if tx.retired(&grant.collection, &device)? {
-                return Err(Error::Refused);
-            }
             let collection = tx.collection(&grant.collection)?.ok_or(Error::Refused)?;
-            let chain = verify_chain(&grant.collection, &collection)?;
+            let chain = rosters.verified(grant.collection, &collection)?;
             let head = chain.last().ok_or(Error::Storage)?;
             let authority = match head.device_service(&device) {
                 Some((key, authority)) if key == grant.service_key => authority,
@@ -279,13 +314,14 @@ fn unfenced(tx: &mut impl Transaction, collection: &Hash) -> Result<()> {
 
 fn serve(
     tx: &mut impl Transaction,
+    rosters: &mut RosterCache,
     origin: &str,
     now: u64,
     key: ReceiptKey,
     grant: &Grant,
     request: Request<'_>,
 ) -> Result<Vec<u8>> {
-    match (access(tx, grant, now)?, request) {
+    match (access(tx, rosters, grant, now)?, request) {
         (_, Request::SetupReconcile) => encode(34, |out| out.bytes(&grant.collection)),
         (
             Access::Pairing(granted),
@@ -345,7 +381,7 @@ fn serve(
             device,
             authority,
             collection: &collection,
-            chain: &chain,
+            chain,
         }
         .dispatch(tx, request),
     }

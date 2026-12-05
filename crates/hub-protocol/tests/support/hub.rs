@@ -260,7 +260,7 @@ impl Transport for Net {
             .map_err(|error| match error {
                 Error::Refused => Failure::Refused,
                 Error::Invalid => Failure::Invalid,
-                Error::Entropy | Error::Storage => Failure::Retryable,
+                Error::Entropy | Error::Storage | Error::Overloaded => Failure::Retryable,
             })?;
         if challenge {
             self.challenges.push(reply[3..].try_into().unwrap());

@@ -31,6 +31,18 @@ deployment controls. `resume-sync` allows existing sync with setup still
 paused. `open` also allows private setup. After a security incident the
 founder authorizes either reopening command.
 
+## Challenge admission
+
+The SQLite worker gives each grant a burst of 512 challenges and refills at
+four challenges per second. A sync normally needs a handful. The burst also
+covers reading and staging all 200 records in one cutover pass plus its
+control requests. A depleted bucket returns HTTP 503 with an `overloaded`
+event and preserves the outstanding nonce. Buckets start full after restart.
+
+Challenge issuance checks the grant and refuses retired devices and expired
+pairing grants. Signed requests still require a fresh proof and full access
+checks against current retirement, roster, fence and pairing state.
+
 ## Retire a stolen device
 
 When a device or its grant is lost or stolen, retire its grant without taking

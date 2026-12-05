@@ -28,6 +28,16 @@ MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
 CLIENT = "crates/hub-protocol/src/client.rs"
 
 CONTROLS = (
+    ("hub", "crates/hub-protocol/src/hub/roster_cache.rs",
+     "&& hit.get().successors == stored.successors", "",
+     "a_published_successor_replaces_the_cached_roster"),
+    ("hub", "crates/hub-protocol/src/hub/roster_cache.rs",
+     "&& hit.get().successors == stored.successors", "",
+     "a_changed_stored_signature_cannot_reuse_a_cached_roster"),
+    ("hub", SERVICE, "    match (access(tx, rosters, grant, now)?, request) {",
+     "    if matches!(request, Request::SetupReconcile) { return encode(34, |out| out.bytes(&grant.collection)); }\n"
+     "    match (access(tx, rosters, grant, now)?, request) {",
+     "a_challenge_and_valid_proof_do_not_authorize_a_grant_missing_from_the_roster"),
     ("hub", "crates/hub-protocol/src/client/cutover.rs",
      "return if digest == old.digest { Ok(()) } else { Err(Error::Refused) };", "return Ok(());",
      "a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced"),
@@ -174,6 +184,8 @@ CONTROLS = (
 )
 
 SERVER_CONTROLS = (
+    ("--lib", SERVICE, "if !admit(id) {", "if !admit(id) && false {",
+     "serve::tests::challenge_limit_preserves_the_live_nonce_and_other_grants"),
     ("--lib", "crates/hub-server/src/control.rs",
      "    let lock = open_directory(directory)?;\n    lock.lock()?;\n    let result = retire_locked",
      "    let lock = open_directory(directory)?;\n    let result = retire_locked",

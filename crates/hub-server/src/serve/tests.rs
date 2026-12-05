@@ -36,6 +36,19 @@ const PIPE: usize = 4 << 10;
 
 struct Scratch(PathBuf);
 
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = Self(std::env::temp_dir().join(format!(
+            "newt-hub-serve-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir(&dir.0).unwrap();
+        dir
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -50,13 +63,7 @@ struct Tls {
 }
 
 fn tls_pair() -> Tls {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = Scratch(std::env::temp_dir().join(format!(
-        "newt-hub-serve-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )));
-    fs::create_dir(&dir.0).unwrap();
+    let dir = Scratch::new();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/dev-tls.sh");
     let made = Command::new("sh")
         .arg(script)
@@ -579,5 +586,74 @@ fn a_worker_panic_stops_instance_wait() {
     assert!(
         std::net::TcpStream::connect(address).is_err(),
         "listener must close once Instance::wait stops"
+    );
+}
+
+#[test]
+fn challenge_limit_preserves_the_live_nonce_and_other_grants() {
+    use hub::storage::{Grant, Scope, Storage, Transaction};
+
+    let scratch = Scratch::new();
+    let database = scratch.0.join("hub.sqlite");
+    let origin = "https://hub.example.com";
+    let mut storage = SqliteStorage::open(&database, origin).unwrap();
+    let first = [1; 16];
+    let second = [2; 16];
+    storage
+        .transaction(|tx| {
+            for (grant, device) in [(first, [3; 16]), (second, [4; 16])] {
+                tx.save_grant(
+                    grant,
+                    Grant {
+                        collection: [5; 32],
+                        service_key: [0; 65],
+                        scope: Scope::Device(device),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut hub = Hub::new(origin, storage, SystemEntropy).unwrap();
+    let mut limits = ChallengeLimits::default();
+    let now = std::time::Instant::now();
+    let burst = super::challenges::BURST;
+    let refill = super::challenges::REFILL_EVERY;
+    let body = |grant: hub::Id| [&[0x81, 0x50][..], &grant[..]].concat();
+    let first_body = body(first);
+    let second_body = body(second);
+    let mut nonce = Vec::new();
+    for _ in 0..burst {
+        nonce = limits.issue(&mut hub, &first_body, 1, now).unwrap();
+    }
+
+    let observer = rusqlite::Connection::open(&database).unwrap();
+    observer
+        .execute_batch(
+            "CREATE TRIGGER reject_challenge_write BEFORE INSERT ON challenges
+             BEGIN SELECT RAISE(ABORT, 'challenge write attempted'); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        limits.issue(&mut hub, &first_body, 2, now),
+        Err(hub::Error::Overloaded),
+    );
+    observer.execute_batch("DROP TRIGGER reject_challenge_write").unwrap();
+    let saved: (Vec<u8>, i64) = observer
+        .query_row("SELECT nonce, expires FROM challenges WHERE grant_id = ?1", [first], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(saved, (nonce[3..].to_vec(), 1 + hub::CHALLENGE_TTL as i64));
+    assert!(limits.issue(&mut hub, &second_body, 2, now).is_ok());
+    assert_eq!(
+        limits.issue(&mut hub, &first_body, 2, now + refill - Duration::from_nanos(1)),
+        Err(hub::Error::Overloaded),
+    );
+    assert!(limits.issue(&mut hub, &first_body, 2, now + refill).is_ok());
+    assert_eq!(
+        limits.issue(&mut hub, &first_body, 2, now + refill),
+        Err(hub::Error::Overloaded),
     );
 }
