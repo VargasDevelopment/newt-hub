@@ -30,7 +30,10 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use newt_hub_protocol::hub::{self, Hub, MAX_BODY, Operation, valid_origin};
+use newt_hub_protocol::{
+    crypto::hmac_sha256,
+    hub::{self, Hash, Hub, Id, MAX_BODY, Operation, RequestReport, valid_origin},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, lookup_host},
@@ -48,8 +51,8 @@ use tokio_rustls::{
 };
 
 use crate::{
-    Config, Deadlines, SystemEntropy, control,
-    operational_log::{self, Event, RequestMetrics},
+    Config, Deadlines, LogDeviceKey, SystemEntropy, control,
+    operational_log::{self, DevicePseudonym, Event, Observation, RequestId, RequestMetrics},
     sqlite::{OpenError, SqliteStorage},
 };
 
@@ -62,6 +65,7 @@ const MAX_REQUESTS: u32 = 256;
 // Requests waiting for the single SQLite worker; more get 503 at once.
 const MAX_QUEUED: usize = 32;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
 #[derive(Debug)]
 pub enum StartError {
@@ -93,7 +97,56 @@ struct Routes {
 struct Job {
     operation: Operation,
     body: Bytes,
-    reply: oneshot::Sender<Option<hub::Result<Vec<u8>>>>,
+    log_day: LogDay,
+    reply: oneshot::Sender<JobReply>,
+}
+
+struct JobReply {
+    result: Option<hub::Result<Vec<u8>>>,
+    observation: Observation,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LogDay(Option<u64>);
+
+impl LogDay {
+    fn from_time(time: Option<Duration>) -> Self {
+        Self(time.map(|time| time.as_secs() / SECONDS_PER_DAY))
+    }
+}
+
+struct DeviceLog {
+    key: LogDeviceKey,
+    origin: String,
+}
+
+impl DeviceLog {
+    fn pseudonym(&self, day: u64, collection: Hash, device: Id) -> DevicePseudonym {
+        // The fields after the deployment origin have fixed widths.
+        let input = [
+            b"newt-hub/log-device/v1\0",
+            self.origin.as_bytes(),
+            &day.to_be_bytes(),
+            &collection,
+            &device,
+        ]
+        .concat();
+        DevicePseudonym::from_mac(hmac_sha256(&self.key.0, &input))
+    }
+}
+
+fn observe(report: RequestReport, log_day: LogDay, device_log: Option<&DeviceLog>) -> Observation {
+    let device = match (report.authenticated_device, log_day.0, device_log) {
+        (Some((collection, device)), Some(day), Some(log)) => {
+            Some(log.pseudonym(day, collection, device))
+        }
+        _ => None,
+    };
+    Observation {
+        device,
+        record_outcome: report.record_outcome,
+        proof_rejected: report.proof_rejected,
+    }
 }
 
 /// A running Hub: an HTTPS accept loop on its own runtime and one thread that
@@ -126,8 +179,12 @@ impl Instance {
             SqliteStorage::open(&config.database, &config.origin).map_err(StartError::Database)?;
         let hub =
             Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?;
+        let device_log = config.log_device_key.clone().map(|key| DeviceLog {
+            key,
+            origin: config.origin.clone(),
+        });
         let (queue, worker, worker_stopped) =
-            worker(hub, config.control_directory.clone()).map_err(StartError::Io)?;
+            worker(hub, config.control_directory.clone(), device_log).map_err(StartError::Io)?;
         Self::spawn(
             runtime,
             listener,
@@ -227,20 +284,28 @@ pub(crate) fn tls(config: &Config) -> Result<(ServerConfig, hub::Hash), StartErr
 fn worker(
     mut hub: Hub<SqliteStorage, SystemEntropy>,
     control_directory: Option<PathBuf>,
+    device_log: Option<DeviceLog>,
 ) -> io::Result<(
     mpsc::Sender<Job>,
     thread::JoinHandle<()>,
     oneshot::Receiver<()>,
 )> {
     let mut challenges = ChallengeLimits::default();
-    start_worker(move |operation, body| {
+    start_worker(device_log, move |operation, body, report| {
         let required = match operation {
             Operation::SetupFirst | Operation::SetupJoin => control::Mode::Open,
             _ => control::Mode::SyncOnly,
         };
         control::guarded(control_directory.as_deref(), required, || {
             match SystemTime::now().duration_since(UNIX_EPOCH) {
-                Ok(now) => challenges.handle(&mut hub, operation, body, now.as_secs(), Instant::now()),
+                Ok(now) => challenges.handle(
+                    &mut hub,
+                    operation,
+                    body,
+                    now.as_secs(),
+                    Instant::now(),
+                    report,
+                ),
                 Err(_) => Err(hub::Error::Storage),
             }
         })
@@ -248,6 +313,7 @@ fn worker(
 }
 
 fn start_worker<F>(
+    device_log: Option<DeviceLog>,
     mut handle: F,
 ) -> io::Result<(
     mpsc::Sender<Job>,
@@ -255,7 +321,7 @@ fn start_worker<F>(
     oneshot::Receiver<()>,
 )>
 where
-    F: FnMut(Operation, &Bytes) -> Option<hub::Result<Vec<u8>>> + Send + 'static,
+    F: FnMut(Operation, &Bytes, &mut RequestReport) -> Option<hub::Result<Vec<u8>>> + Send + 'static,
 {
     let (queue, mut jobs) = mpsc::channel::<Job>(MAX_QUEUED);
     let (alive, stopped) = oneshot::channel::<()>();
@@ -264,8 +330,10 @@ where
         .spawn(move || {
             let _alive = alive;
             while let Some(job) = jobs.blocking_recv() {
-                let result = handle(job.operation, &job.body);
-                let _ = job.reply.send(result);
+                let mut report = RequestReport::default();
+                let result = handle(job.operation, &job.body, &mut report);
+                let observation = observe(report, job.log_day, device_log.as_ref());
+                let _ = job.reply.send(JobReply { result, observation });
             }
         })?;
     Ok((queue, worker, stopped))
@@ -430,8 +498,12 @@ fn cbor(headers: &HeaderMap) -> bool {
     is_cbor && values.all(|value| value == first)
 }
 
-async fn log_request(request: Request, next: Next) -> Response {
+async fn log_request(mut request: Request, next: Next) -> Response {
     let start = Instant::now();
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+    let day = LogDay::from_time(time);
+    request.extensions_mut().insert(day);
+    let request_id = RequestId::generate();
     let proxy = request.extensions().get::<ProxyHeader>();
     let ip = operational_log::client_ip(request.headers(), proxy.map(|header| &header.0));
     let response = next.run(request).await;
@@ -443,6 +515,8 @@ async fn log_request(request: Request, next: Next) -> Response {
     operational_log::emit(&metrics.line(
         response.status(),
         start,
+        time.unwrap_or_default().as_millis(),
+        request_id,
         response.body().size_hint().exact(),
         ip,
     ));
@@ -482,6 +556,11 @@ async fn dispatch(
     if !cbor(request.headers()) {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
+    let log_day = request
+        .extensions()
+        .get::<LogDay>()
+        .copied()
+        .unwrap_or_default();
     // Rejected or partial bodies have no complete byte count.
     let body = match timeout(deadline, Bytes::from_request(request, &())).await {
         Ok(Ok(body)) => body,
@@ -493,6 +572,7 @@ async fn dispatch(
     if let Err(error) = queue.try_send(Job {
         operation,
         body,
+        log_day,
         reply,
     }) {
         metrics.event = Some(match error {
@@ -501,20 +581,29 @@ async fn dispatch(
         });
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    match result.await {
-        Ok(Some(Ok(body))) => ([(header::CONTENT_TYPE, CBOR)], body).into_response(),
-        Ok(Some(Err(hub::Error::Invalid))) => StatusCode::BAD_REQUEST.into_response(),
-        Ok(Some(Err(hub::Error::Refused))) => StatusCode::FORBIDDEN.into_response(),
-        Ok(Some(Err(hub::Error::Overloaded))) => {
+    let Ok(reply) = result.await else {
+        metrics.event = Some(Event::Unavailable);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    metrics.observation = reply.observation;
+    match reply.result {
+        Some(Ok(body)) => ([(header::CONTENT_TYPE, CBOR)], body).into_response(),
+        Some(Err(hub::Error::Invalid)) => StatusCode::BAD_REQUEST.into_response(),
+        Some(Err(hub::Error::Refused)) => StatusCode::FORBIDDEN.into_response(),
+        Some(Err(hub::Error::Overloaded)) => {
             metrics.event = Some(Event::GrantRateLimited);
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-        Ok(None) => {
+        None => {
             metrics.event = Some(Event::Fenced);
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-        Ok(Some(Err(hub::Error::Entropy | hub::Error::Storage))) | Err(_) => {
-            metrics.event = Some(Event::Unavailable);
+        Some(Err(hub::Error::Storage)) => {
+            metrics.event = Some(Event::StorageUnavailable);
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Some(Err(hub::Error::Entropy)) => {
+            metrics.event = Some(Event::EntropyUnavailable);
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }

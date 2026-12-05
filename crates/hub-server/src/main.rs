@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use newt_hub_server::{Config, Instance};
+use newt_hub_server::{Config, Instance, LogDeviceKey};
 
 fn panic_notice(info: &std::panic::PanicHookInfo<'_>) -> String {
     match info.location() {
@@ -73,7 +73,7 @@ fn main() -> ExitCode {
     if add {
         args.next();
     }
-    let config = match Config::from_args(args) {
+    let mut config = match Config::from_args(args) {
         Ok(config) => config,
         Err(message) => {
             eprintln!("{message}\n\n{}", newt_hub_server::USAGE);
@@ -93,6 +93,15 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    if let Some(value) = std::env::var_os("HUB_LOG_DEVICE_KEY") {
+        match LogDeviceKey::from_hex(value.to_str().unwrap_or_default()) {
+            Ok(key) => config.log_device_key = Some(key),
+            Err(message) => {
+                eprintln!("newt-hub: {message}");
+                return ExitCode::from(2);
+            }
+        }
     }
     let instance = match Instance::start(&config) {
         Ok(instance) => instance,

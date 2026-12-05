@@ -28,6 +28,7 @@ export default defineRailway((ctx) => {
       HUB_TUNNEL_HOST: tunnel.env.RAILWAY_PRIVATE_DOMAIN,
       HUB_ORIGIN: preserve(),
       HUB_DATASET: preserve(),
+      HUB_LOG_DEVICE_KEY: preserve(),
       HUB_TLS_CERT_PEM: preserve(),
       HUB_TLS_KEY_PEM: preserve(),
       HUB_BACKUP_RECIPIENT: preserve(),

@@ -50,6 +50,26 @@ pub enum Error {
     Storage,
 }
 
+/// Outcome of an authorized record operation. This is local to the server.
+/// It is neither encoded on the wire nor derived from the reply bytes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum RecordOutcome {
+    Found,
+    Absent,
+    Committed,
+    Conflict,
+    ReceiptReplayed,
+}
+
+/// Request-local facts for the server adapter. Raw routing IDs are sensitive
+/// and deliberately have no formatter.
+#[derive(Default)]
+pub struct RequestReport {
+    pub authenticated_device: Option<(Hash, Id)>,
+    pub record_outcome: Option<RecordOutcome>,
+    pub proof_rejected: bool,
+}
+
 impl From<crate::Error> for Error {
     fn from(_: crate::Error) -> Self {
         Self::Invalid
@@ -167,6 +187,20 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         now: u64,
         failed_proof: impl FnOnce(Id),
     ) -> Result<Vec<u8>> {
+        self.handle_reported(operation, body, now, failed_proof, &mut RequestReport::default())
+    }
+
+    /// Report authorization and record outcomes to the server adapter after
+    /// storage has committed. A failed proof can still be counted locally.
+    pub fn handle_reported(
+        &mut self,
+        operation: Operation,
+        body: &[u8],
+        now: u64,
+        failed_proof: impl FnOnce(Id),
+        report: &mut RequestReport,
+    ) -> Result<Vec<u8>> {
+        *report = RequestReport::default();
         if body.len() > MAX_BODY {
             return Err(Error::Invalid);
         }
@@ -179,7 +213,8 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         let signed = Signed::decode(operation, body)?;
         let origin = self.origin.as_str();
         let rosters = &mut self.rosters;
-        self.storage.transaction(|tx| {
+        let mut observed = RequestReport::default();
+        let result = self.storage.transaction(|tx| {
             let grant = tx.grant(&signed.grant)?.ok_or(Error::Refused)?;
             let challenge = tx.challenge(&signed.grant)?.ok_or(Error::Refused)?;
             if challenge.expires <= now || challenge.nonce != signed.challenge {
@@ -195,6 +230,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 &request,
             )?;
             if !p256_prehash(&grant.service_key, &sha256(&proof), &signed.signature) {
+                observed.proof_rejected = true;
                 failed_proof(signed.grant);
                 return Err(Error::Refused);
             }
@@ -205,11 +241,17 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 request,
             };
             // A refusal after a valid proof still commits the consumed challenge.
-            match serve(tx, rosters, origin, now, key, &grant, signed) {
+            match serve(tx, rosters, origin, now, key, &grant, signed, &mut observed) {
                 Err(Error::Refused) => Ok(Err(Error::Refused)),
                 result => result.map(Ok),
             }
-        })?
+        });
+        if result.is_ok() {
+            *report = observed;
+        } else {
+            report.proof_rejected = observed.proof_rejected;
+        }
+        result?
     }
 
     /// Issue a nonce, calling the transport's admission check only for a
@@ -333,8 +375,13 @@ fn serve(
     key: ReceiptKey,
     grant: &Grant,
     signed: Signed<'_>,
+    report: &mut RequestReport,
 ) -> Result<Vec<u8>> {
-    match (access(tx, rosters, grant, now)?, signed.request) {
+    let access = access(tx, rosters, grant, now)?;
+    if let Access::Device { device, .. } = &access {
+        report.authenticated_device = Some((grant.collection, *device));
+    }
+    match (access, signed.request) {
         (_, Request::SetupReconcile) => encode(34, |out| out.bytes(&grant.collection)),
         (
             Access::Pairing(granted),
@@ -397,7 +444,7 @@ fn serve(
             collection: &collection,
             chain,
         }
-        .dispatch(tx, request),
+        .dispatch(tx, request, report),
     }
 }
 
@@ -477,7 +524,12 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn dispatch(&self, tx: &mut impl Transaction, request: Request<'_>) -> Result<Vec<u8>> {
+    fn dispatch(
+        &self,
+        tx: &mut impl Transaction,
+        request: Request<'_>,
+        report: &mut RequestReport,
+    ) -> Result<Vec<u8>> {
         let head = self.chain.last().ok_or(Error::Storage)?;
         let current = head.checkpoint();
         match request {
@@ -513,9 +565,16 @@ impl Context<'_> {
                 .last()
                 .unwrap_or(&self.collection.genesis)
                 .clone()),
-            Request::RecordRead(book) => Ok(tx
-                .record(&self.scope, &book)?
-                .map_or_else(|| vec![0xf6], |record| record.envelope)),
+            Request::RecordRead(book) => match tx.record(&self.scope, &book)? {
+                Some(record) => {
+                    report.record_outcome = Some(RecordOutcome::Found);
+                    Ok(record.envelope)
+                }
+                None => {
+                    report.record_outcome = Some(RecordOutcome::Absent);
+                    Ok(vec![0xf6])
+                }
+            },
             // A device still listed at the head reads only its own wrap, as
             // committed by any state in the stored chain, so a joiner can
             // read its enrollment wrap after later commits. A carried wrap is
@@ -638,7 +697,7 @@ impl Context<'_> {
             Request::CutoverAbort(intent, fence, signature) =>
                 self.cutover_abort(tx, head, &intent, &fence, &signature),
             Request::RecordCas(base, envelope) => {
-                self.record_cas(tx, current.epoch, base, envelope)
+                self.record_cas(tx, current.epoch, base, envelope, &mut report.record_outcome)
             }
             // Status is a read, so a fence does not stop reconciliation.
             Request::MutationStatus(operation, request) => {
@@ -691,6 +750,7 @@ impl Context<'_> {
         epoch: u64,
         base: Option<u32>,
         envelope: crate::wire::View<'_>,
+        outcome: &mut Option<RecordOutcome>,
     ) -> Result<Vec<u8>> {
         let header = envelope.field(0)?.view(Form::RecordHeader);
         let collection = fixed(header.field(2)?)?;
@@ -722,6 +782,7 @@ impl Context<'_> {
             return Err(Error::Refused);
         }
         if let Some(receipt) = self.receipt(tx, &self.key, epoch)? {
+            *outcome = Some(RecordOutcome::ReceiptReplayed);
             return self.encode_receipt(&self.key, receipt);
         }
         let predecessor = header.named(Name::Predecessor)?;
@@ -734,6 +795,7 @@ impl Context<'_> {
             .is_some_and(|record| record.digest == digest)
             && base == revision.checked_sub(1).filter(|&previous| previous != 0)
         {
+            *outcome = Some(RecordOutcome::ReceiptReplayed);
             return self.remember(tx, epoch, Some(digest));
         }
         let matches = match current {
@@ -752,6 +814,7 @@ impl Context<'_> {
             }
         };
         if !matches {
+            *outcome = Some(RecordOutcome::Conflict);
             return self.remember(tx, epoch, None);
         }
         tx.save_record(
@@ -763,6 +826,7 @@ impl Context<'_> {
                 envelope: envelope.encoded().into(),
             },
         )?;
+        *outcome = Some(RecordOutcome::Committed);
         self.remember(tx, epoch, Some(digest))
     }
 

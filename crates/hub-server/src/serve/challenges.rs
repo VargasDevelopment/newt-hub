@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use newt_hub_protocol::hub::{Hub, Id, Operation, Result};
+use newt_hub_protocol::hub::{Hub, Id, Operation, RequestReport, Result};
 
 use crate::{SystemEntropy, sqlite::SqliteStorage};
 
@@ -27,13 +27,20 @@ impl ChallengeLimits {
         body: &[u8],
         wall_time: u64,
         now: Instant,
+        report: &mut RequestReport,
     ) -> Result<Vec<u8>> {
         if operation == Operation::Challenge {
             return self.issue(hub, body, wall_time, now);
         }
-        hub.handle_with_failed_proof(operation, body, wall_time, |grant| {
-            self.admit(grant, now);
-        })
+        hub.handle_reported(
+            operation,
+            body,
+            wall_time,
+            |grant| {
+                self.admit(grant, now);
+            },
+            report,
+        )
     }
 
     pub(super) fn issue(

@@ -44,6 +44,7 @@ fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
     Config {
         control_directory: None,
         trusted_proxy: None,
+        log_device_key: None,
         origin: origin.into(),
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.join(format!("{host}.pem")),

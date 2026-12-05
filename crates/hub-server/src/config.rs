@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     time::Duration,
@@ -18,6 +19,31 @@ pub struct Config {
     pub deadlines: Deadlines,
     pub control_directory: Option<PathBuf>,
     pub trusted_proxy: Option<(String, HeaderName)>,
+    pub log_device_key: Option<LogDeviceKey>,
+}
+
+/// Dedicated key for deriving daily device pseudonyms.
+#[derive(Clone)]
+pub struct LogDeviceKey(pub(crate) [u8; 32]);
+
+impl LogDeviceKey {
+    pub fn from_hex(value: &str) -> Result<Self, &'static str> {
+        const INVALID: &str = "HUB_LOG_DEVICE_KEY must be 64 hex characters";
+        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(INVALID);
+        }
+        let mut key = [0; 32];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[index * 2..][..2], 16).map_err(|_| INVALID)?;
+        }
+        Ok(Self(key))
+    }
+}
+
+impl fmt::Debug for LogDeviceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LogDeviceKey([redacted])")
+    }
 }
 
 /// Each phase of a connection has its own deadline, so a slow but steady
@@ -94,6 +120,7 @@ impl Config {
             deadlines: Deadlines::default(),
             control_directory,
             trusted_proxy,
+            log_device_key: None,
         })
     }
 }

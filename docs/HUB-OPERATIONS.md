@@ -145,14 +145,33 @@ alert. Review R2 account storage and Class A usage alongside N2; investigate
 at 5 GB or 500,000 Class A operations. Avoid capacity decisions from the
 synthetic run alone.
 
-The app logs only timestamp, route class, result, duration, buffered request
-and prepared response byte counts, event and verified client IP. Byte counts
-are null when unavailable. Queue saturation reports `overloaded`. Rate-limit
-blocks at Cloudflare never enter the app. It trusts the configured forwarding
-header only when the socket peer matches a DNS address of the connector in
-the isolated Railway environment. A fresh lookup covers connector redeploys.
-Use protected-field canaries during staging and confirm this peer match in
-Railway before sending founder data.
+The app emits timestamp, a server-generated request ID, route class, HTTP
+status, duration, byte counts, coarse failure class, record outcome and
+verified client IP. Byte counts are null when unavailable. Record outcomes
+come from the authorized operation, including `found`, `absent`, `conflict`,
+`committed` and `receipt_replayed`. A failed transaction never emits
+`committed`. Queue saturation reports `overloaded`. Rate-limit blocks at
+Cloudflare never enter the app.
+
+The optional `HUB_LOG_DEVICE_KEY` is a dedicated, deployment-specific
+32-byte random key encoded as 64 hexadecimal characters. Generate it with
+`openssl rand -hex 32` and store it as a secret in the deployment environment.
+Do not reuse a protocol, device, recovery, or backup key. When present, the
+app logs a UTC-day-scoped pseudonym after device proof and access validation.
+The raw routing ID, reading record and secret are never emitted. Without the
+key the app omits device attribution. Keep the same key across ordinary
+replica restarts, and use different keys for synthetic and live environments.
+
+Use the official service's existing restricted Railway logs, with seven days
+of routine retention. Limit access to authorized operators for support and
+security. Separate logs from SQLite backups and reading insights. Any
+justified security-case export has restricted access, an owner and an expiry.
+Self-hosters choose their own stdout sink, access and retention.
+
+The app trusts the configured forwarding header only when the socket peer
+matches a DNS address of the connector in the isolated Railway environment.
+A fresh lookup covers connector redeploys. Exercise protected-field canaries
+and confirm this peer match before a managed rollout.
 
 ## Rollback
 

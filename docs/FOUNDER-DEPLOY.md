@@ -86,6 +86,7 @@ menu → **Seal**); the CLI and public API have no seal operation.
 |---|---|---|
 | hub-server | `HUB_ORIGIN` | `https://hub.example.com`, using the approved hostname |
 | hub-server | `HUB_DATASET` | `synthetic` initially |
+| hub-server | `HUB_LOG_DEVICE_KEY` | Optional 32-byte random hex key for daily log-only reader pseudonyms |
 | hub-server | `HUB_TLS_CERT_PEM`, `HUB_TLS_KEY_PEM` | Origin leaf chain and key, multiline |
 | hub-server | `HUB_BACKUP_RECIPIENT` | Offline identity's public age recipient |
 | hub-server | `HUB_R2_ACCOUNT`, `HUB_R2_BUCKET` | Cloudflare account ID and `newt-hub-backups` |

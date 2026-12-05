@@ -77,6 +77,7 @@ fn tls_pair() -> Tls {
     let config = Config {
         control_directory: None,
         trusted_proxy: None,
+        log_device_key: None,
         origin: format!("https://{HOST}"),
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.0.join(format!("{HOST}.pem")),
@@ -541,7 +542,7 @@ fn a_worker_panic_stops_instance_wait() {
         .block_on(TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
         .unwrap();
     let (queue, worker, worker_stopped) =
-        start_worker(|_, _| panic!("synthetic worker failure")).unwrap();
+        start_worker(None, |_, _, _| panic!("synthetic worker failure")).unwrap();
     let instance = Instance::spawn(
         runtime,
         listener,
@@ -695,10 +696,13 @@ fn a_failed_proof_spends_a_grant_token_without_writing() {
     let mut read = Body::new(&Request::RosterRead { after: None }, &mut buffer).unwrap();
     let service = Service { origin, grant: &grant, collection: &collection };
     let invalid = read.sign(&service, Challenge::decode(&reply).unwrap(), |_| Ok([1; 64])).unwrap();
+    let mut report = RequestReport::default();
     assert_eq!(
-        limits.handle(&mut hub, Operation::RosterRead, invalid, 1, now),
+        limits.handle(&mut hub, Operation::RosterRead, invalid, 1, now, &mut report),
         Err(hub::Error::Refused),
     );
+    assert!(report.proof_rejected);
+    assert!(report.authenticated_device.is_none());
     assert_eq!(
         limits.issue(&mut hub, &body, 1, now),
         Err(hub::Error::Overloaded),
@@ -708,4 +712,49 @@ fn a_failed_proof_spends_a_grant_token_without_writing() {
         [grant], |row| row.get(0),
     ).unwrap();
     assert_eq!(saved, reply[3..]);
+}
+
+#[test]
+fn device_pseudonyms_rotate_at_utc_midnight_and_are_scoped() {
+    let log = DeviceLog {
+        key: LogDeviceKey([0x5a; 32]),
+        origin: "https://first.example".into(),
+    };
+    let other_origin = DeviceLog {
+        key: log.key.clone(),
+        origin: "https://second.example".into(),
+    };
+    let day = |seconds| LogDay::from_time(Some(Duration::from_secs(seconds)));
+    let device = |collection, device, day, log| {
+        observe(
+            RequestReport {
+                authenticated_device: Some((collection, device)),
+                ..RequestReport::default()
+            },
+            day,
+            log,
+        )
+        .device
+    };
+    let collection = [0x61; 32];
+    let reader = [0x72; 16];
+    let midnight = SECONDS_PER_DAY;
+    let before = device(collection, reader, day(midnight - 1), Some(&log));
+    let after = device(collection, reader, day(midnight), Some(&log));
+    assert!(before.is_some() && after.is_some());
+    assert_ne!(before, after);
+    assert_eq!(
+        after,
+        device(collection, reader, day(midnight + 1), Some(&log)),
+    );
+    assert_ne!(after, device([0x62; 32], reader, day(midnight), Some(&log)));
+    assert_ne!(
+        after,
+        device(collection, [0x73; 16], day(midnight), Some(&log)),
+    );
+    assert_eq!(None, device(collection, reader, day(midnight), None));
+    assert_ne!(
+        after,
+        device(collection, reader, day(midnight), Some(&other_origin)),
+    );
 }

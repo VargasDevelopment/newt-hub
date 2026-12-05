@@ -9,7 +9,7 @@ use newt_hub_protocol::{
     hub::{
         CHALLENGE_TTL, Error, Hash, Id, MAX_BODY, MAX_RELAY_MESSAGE, Operation, RELAY_TTL,
         client::{self, Binding, Client, Outcome, Position, Signer},
-        service_proof,
+        RecordOutcome, RequestReport, service_proof,
         storage::{Grant, Record, Scope, Transaction},
     },
     roster::{
@@ -233,6 +233,66 @@ fn signed_body(
     body.extend_from_slice(request);
     body.extend(cbor(|out| out.bytes(&signature)));
     body
+}
+
+#[test]
+fn reports_verified_record_outcomes_without_changing_replies() {
+    let mut net = Net::new(ORIGIN);
+    let genesis = fixture("genesis");
+    let collection = net.hub.install_collection(&genesis).unwrap();
+    let grant = net.hub.issue_grant(collection, A).unwrap();
+    let writer = VerifiedRoster::genesis(P256::HOST, &collection, &genesis)
+        .unwrap()
+        .checkpoint();
+    let book = book_id(&[1; 32]);
+    let read = client::record_read(&book);
+    let first = client::record_cas(None, &envelope(writer, book, 1, None, 0)).unwrap();
+    let rival = client::record_cas(None, &envelope(writer, book, 1, None, 1)).unwrap();
+
+    let store = net.store.clone();
+    let mut post = |operation, request: &[u8], key: &Key, fail_commit| {
+        let challenge = net.challenge(&grant);
+        let body = signed_body(key, &grant, &collection, &challenge, (operation, request), request);
+        let mut report = RequestReport::default();
+        if fail_commit {
+            store.fail_next_commit();
+        }
+        let result = net.hub.handle_reported(operation, &body, net.now, |_| {}, &mut report);
+        (result, report)
+    };
+
+    let (result, report) = post(Operation::RecordRead, &read, &Key::new(4), false);
+    assert_eq!(result, Err(Error::Refused));
+    assert!(report.proof_rejected);
+    assert!(report.authenticated_device.is_none());
+    assert!(report.record_outcome.is_none());
+
+    let key = Key::new(2);
+    let (result, report) = post(Operation::RecordRead, &read, &key, false);
+    assert_eq!(result, Ok(vec![0xf6]));
+    assert_eq!(report.authenticated_device, Some((collection, A)));
+    assert!(report.record_outcome == Some(RecordOutcome::Absent));
+
+    let (result, report) = post(Operation::RecordCas, &first, &key, true);
+    assert_eq!(result, Err(Error::Storage));
+    assert!(report.authenticated_device.is_none());
+    assert!(report.record_outcome.is_none());
+
+    let (committed, report) = post(Operation::RecordCas, &first, &key, false);
+    assert!(committed.is_ok());
+    assert!(report.record_outcome == Some(RecordOutcome::Committed));
+
+    let (replayed, report) = post(Operation::RecordCas, &first, &key, false);
+    assert_eq!(replayed, committed);
+    assert!(report.record_outcome == Some(RecordOutcome::ReceiptReplayed));
+
+    let (result, report) = post(Operation::RecordCas, &rival, &key, false);
+    assert!(result.is_ok());
+    assert!(report.record_outcome == Some(RecordOutcome::Conflict));
+
+    let (result, report) = post(Operation::RecordRead, &read, &key, false);
+    assert!(result.is_ok_and(|body| body == envelope(writer, book, 1, None, 0)));
+    assert!(report.record_outcome == Some(RecordOutcome::Found));
 }
 
 #[test]

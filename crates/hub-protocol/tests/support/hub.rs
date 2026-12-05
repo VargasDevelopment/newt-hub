@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     fs,
     path::PathBuf,
@@ -141,7 +141,13 @@ impl Entropy for Draws {
 /// Lets a test reach the Hub's store to stage state the routes cannot make
 /// yet, such as a rotation or a fence.
 #[derive(Clone, Default)]
-pub struct Shared(pub Rc<RefCell<MemoryStorage>>);
+pub struct Shared(pub Rc<RefCell<MemoryStorage>>, Rc<Cell<bool>>);
+
+impl Shared {
+    pub fn fail_next_commit(&self) {
+        self.1.set(true);
+    }
+}
 
 impl Storage for Shared {
     type Tx<'a> = MemoryStorage;
@@ -150,7 +156,13 @@ impl Storage for Shared {
         &mut self,
         operation: impl FnOnce(&mut MemoryStorage) -> hub::Result<T>,
     ) -> hub::Result<T> {
-        self.0.borrow_mut().transaction(operation)
+        self.0.borrow_mut().transaction(|tx| {
+            let result = operation(tx)?;
+            if self.1.replace(false) {
+                return Err(Error::Storage);
+            }
+            Ok(result)
+        })
     }
 }
 
