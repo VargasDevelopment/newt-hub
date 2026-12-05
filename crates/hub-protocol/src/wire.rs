@@ -356,6 +356,12 @@ fn relations(form: Form, view: View<'_>) -> Result<(), Error> {
             Ok(())
         }
         Form::ManifestRow => check_manifest_row(view),
+        Form::ManifestRoot if view.field(1)?.uint()? == 0 => {
+            if view.field(2)?.bytes()? != [0; 32] {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
         Form::RecordHeader => match_migration_source(view),
         _ => Ok(()),
     }

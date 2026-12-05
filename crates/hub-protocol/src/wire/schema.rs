@@ -53,6 +53,7 @@ pub enum Form {
     ManifestRow,
     // Preserve the untagged variants' discriminants above.
     CutoverAbort = 49,
+    ManifestRoot = 50,
 }
 
 #[derive(Clone, Copy)]
@@ -144,15 +145,15 @@ const MAYBE_HASH: Field = Nullable(&HASH);
 const TRUST: Field = Choice(CaTrust, PinTrust);
 const ORIGIN: Field = Text(Origin);
 const TEXT: Field = Text(Exact);
-const SIGNED_OPERATION: Field = Uint(1, 26);
-const RECEIPT_OPERATION: Field = Uint(1, 25);
+const SIGNED_OPERATION: Field = Uint(1, 32);
+const RECEIPT_OPERATION: Field = Uint(1, 32);
 // Drop loss reasons: 1 missing, 2 corrupt.
 const REASON: Field = Uint(1, 2);
 
 impl Form {
     pub fn tag(self) -> Option<u64> {
         let value = self as u8;
-        (value <= SuppressionEntry as u8 || self == CutoverAbort).then_some(u64::from(value))
+        (value <= SuppressionEntry as u8 || matches!(self, CutoverAbort | ManifestRoot)).then_some(u64::from(value))
     }
 
     pub fn position(self, name: Name) -> Option<usize> {
@@ -178,7 +179,7 @@ impl Form {
             SignedBody => &[
                 Nested(Core),
                 Named(Name::Commitments, &List(Commitment, Direct)),
-                Nullable(&Nested(RotationManifest)),
+                Nullable(&Choice(RotationManifest, ManifestRoot)),
             ],
             SignedSuccessor => &[Nested(SignedBody), SIG],
             WrapHeader | WrapInfo => &[HASH, COUNT, COUNT, HASH, ONE, ID, Uint(1, 3), X25519],
@@ -229,6 +230,7 @@ impl Form {
                 COUNT,
                 Named(Name::Quote, &TEXT),
             ],
+            ManifestRoot => &[ONE, Uint(0, u32::MAX as u64), HASH],
             RotationManifest => &[Named(Name::Rows, &List(ManifestRow, ListOrder::Nested))],
             Drop => &[
                 Named(Name::Id, &ID),

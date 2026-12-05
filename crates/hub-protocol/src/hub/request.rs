@@ -132,7 +132,8 @@ impl<'a> Request<'a> {
                 }
                 Self::MutationStatus(original, *input.fixed()?)
             }
-            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem | CutoverBegin => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem | CutoverBegin | CutoverBeginMerkle
+            | CutoverReadBatch | CutoverStageBatch | ManifestPage | ManifestProof => return Err(Error::Invalid),
         })
     }
 }

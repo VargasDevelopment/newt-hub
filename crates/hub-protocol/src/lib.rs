@@ -16,6 +16,8 @@ pub mod crypto;
 pub mod device;
 #[cfg(feature = "client-crypto")]
 pub mod ecdsa;
+#[cfg(feature = "client-crypto")]
+pub mod merkle;
 #[cfg(all(feature = "host-verify", not(target_os = "none")))]
 pub mod verify;
 

@@ -92,9 +92,14 @@ impl VerifiedRoster {
         body: &'a mut [u8],
         wraps: &'a mut [[u8; MAX_ROTATION_WRAP]],
     ) -> Result<Removal<'a>> {
-        self.p256
-            .codec()
-            .validate(Form::RotationManifest, manifest)?;
+        let mut input = crate::Decoder::new(manifest);
+        input.array(4)?;
+        let form = match input.uint()? {
+            tag if Some(tag) == Form::RotationManifest.tag() => Form::RotationManifest,
+            tag if Some(tag) == Form::ManifestRoot.tag() => Form::ManifestRoot,
+            _ => return Err(Error::Manifest),
+        };
+        self.p256.codec().validate(form, manifest)?;
         let (head, rest) = body.split_at_mut_checked(2).ok_or(SPACE)?;
         head.copy_from_slice(&BODY_HEAD);
         let core_len = self.remove_core(removed, rest)?.len();

@@ -4,6 +4,7 @@
 //! durable roster and owned buffers.
 
 pub mod cutover;
+pub mod merkle;
 pub mod pairing;
 
 use zeroize::Zeroize;
@@ -119,9 +120,14 @@ pub enum Operation {
     SetupPublicFirst = 25,
     PairingOpen = 26,
     PairingRedeem = 27,
+    CutoverBeginMerkle = 28,
+    CutoverReadBatch = 29,
+    CutoverStageBatch = 30,
+    ManifestPage = 31,
+    ManifestProof = 32,
 }
 
-const ROUTES: [(Operation, &str); 21] = [
+const ROUTES: &[(Operation, &str)] = &[
     (Operation::Challenge, "challenge"),
     (Operation::Relay, "pairing/relay"),
     (Operation::RosterRead, "roster/read"),
@@ -143,6 +149,11 @@ const ROUTES: [(Operation, &str); 21] = [
     (Operation::PairingCancel, "pairing/cancel"),
     (Operation::SetupReconcile, "setup/reconcile"),
     (Operation::CutoverAbort, "cutover/abort"),
+    (Operation::CutoverBeginMerkle, "cutover/begin_merkle"),
+    (Operation::CutoverReadBatch, "cutover/read_batch"),
+    (Operation::CutoverStageBatch, "cutover/stage_batch"),
+    (Operation::ManifestPage, "manifest/page"),
+    (Operation::ManifestProof, "manifest/proof"),
 ];
 
 impl Operation {
@@ -638,8 +649,45 @@ impl<'a> Envelope<'a> {
         &self,
         head: &Checkpoint,
         successor: &SignedSuccessor<'_>,
-        mut adopted: impl FnMut(u64) -> Option<Hash>,
+        adopted: impl FnMut(u64) -> Option<Hash>,
     ) -> Result<MigrationProof> {
+        let (manifest, writer) = self.migration_context(head, successor, adopted)?;
+        if Some(manifest.tag()?) != Form::RotationManifest.tag() {
+            return Err(Error::Refused);
+        }
+        let book = self.header.field(3)?.bytes()?;
+        for row in manifest.view(Form::RotationManifest).named(Name::Rows)?.items()? {
+            let row = row?.view(Form::ManifestRow);
+            let source = row.named(Name::Source)?.view(Form::InventoryRow);
+            if source.named(Name::Id)?.bytes()? == book {
+                return self.verify_migration_row(row, writer);
+            }
+        }
+        Err(Error::Refused)
+    }
+
+    /// Admit a migrated record using a manifest/proof reply and the exact
+    /// rotation independently authenticated and adopted by this device.
+    pub fn verify_merkle_migration(
+        &self,
+        head: &Checkpoint,
+        successor: &SignedSuccessor<'_>,
+        adopted: impl FnMut(u64) -> Option<Hash>,
+        reply: &[u8],
+    ) -> Result<MigrationProof> {
+        let (manifest, writer) = self.migration_context(head, successor, adopted)?;
+        let root = crate::merkle::Root::decode(manifest.encoded())?;
+        let book = fixed(self.header.field(3)?)?;
+        let row = merkle::proved(root, &book, reply)?.ok_or(Error::Refused)?;
+        self.verify_migration_row(codec().decode(Form::ManifestRow, row.encoded())?, writer)
+    }
+
+    fn migration_context<'b>(
+        &self,
+        head: &Checkpoint,
+        successor: &SignedSuccessor<'b>,
+        mut adopted: impl FnMut(u64) -> Option<Hash>,
+    ) -> Result<(Value<'b>, Checkpoint)> {
         let epoch = self.current(head)?;
         let Cites::Migration(binding) = self.cites()? else { return Err(Error::Refused) };
         let parent = self.migration_parent()?.ok_or(Error::Refused)?;
@@ -660,27 +708,24 @@ impl<'a> Envelope<'a> {
         {
             return Err(Error::Refused);
         }
-        let book = self.header.field(3)?;
+        Ok((body.field(2)?, Checkpoint {
+            collection: head.collection, version, head: target, epoch,
+        }))
+    }
+
+    fn verify_migration_row(&self, row: View<'_>, writer: Checkpoint) -> Result<MigrationProof> {
         let revision = self.revision()?.checked_sub(1).ok_or(Error::Refused)?;
         let from = self.predecessor()?.ok_or(Error::Refused)?;
         let digest = self.digest();
-        let manifest = body.field(2)?.view(Form::RotationManifest);
-        for row in manifest.named(Name::Rows)?.items()? {
-            let row = row?.view(Form::ManifestRow);
-            let source = row.named(Name::Source)?.view(Form::InventoryRow);
-            if source.named(Name::Id)?.bytes()? == book.bytes()? {
-                if source.named(Name::Revision)?.uint()? != u64::from(revision)
-                    || source.named(Name::Digest)?.bytes()? != from
-                    || row.named(Name::Replacement)?.bytes()? != digest
-                {
-                    return Err(Error::Refused);
-                }
-                return Ok(MigrationProof { writer: Checkpoint {
-                    collection: head.collection, version, head: target, epoch,
-                }, digest });
-            }
+        let source = row.named(Name::Source)?.view(Form::InventoryRow);
+        if source.named(Name::Id)?.bytes()? != self.header.field(3)?.bytes()?
+            || source.named(Name::Revision)?.uint()? != u64::from(revision)
+            || source.named(Name::Digest)?.bytes()? != from
+            || row.named(Name::Replacement)?.bytes()? != digest
+        {
+            return Err(Error::Refused);
         }
-        Err(Error::Refused)
+        Ok(MigrationProof { writer, digest })
     }
 
     /// Open only the exact envelope the checked manifest authorized.

@@ -537,8 +537,29 @@ fn the_largest_forms_fit_their_constants_exactly() {
     let challenge = Challenge::decode(&ask).unwrap();
     let body = body.sign(&service, challenge, sign).unwrap();
     let receipt = net.hub.handle(Operation::RecordCas, body, net.now).unwrap();
+    assert_eq!(receipt.len(), MAX_RECEIPT - 1);
     assert_eq!(
         service.outcome(&receipt, Operation::RecordCas, &digest),
+        Ok(Outcome::Committed(sha256(&envelope)))
+    );
+    // Batch staging uses a two-byte operation in the same receipt scope.
+    let mut batch_receipt = [0; MAX_RECEIPT];
+    let mut out = newt_hub_protocol::Encoder::new(&mut batch_receipt);
+    out.array(10).unwrap();
+    for tag in [32, 1, 1] {
+        out.uint(tag).unwrap();
+    }
+    out.text(service.origin).unwrap();
+    out.bytes(service.grant).unwrap();
+    out.bytes(service.collection).unwrap();
+    out.uint(Operation::CutoverStageBatch as u64).unwrap();
+    out.bytes(&digest).unwrap();
+    out.uint(1).unwrap();
+    out.bytes(&sha256(&envelope)).unwrap();
+    let batch_receipt = out.finish();
+    assert_eq!(batch_receipt.len(), MAX_RECEIPT);
+    assert_eq!(
+        service.outcome(batch_receipt, Operation::CutoverStageBatch, &digest),
         Ok(Outcome::Committed(sha256(&envelope)))
     );
 

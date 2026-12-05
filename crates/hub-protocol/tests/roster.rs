@@ -602,6 +602,19 @@ fn two_maximal_rotations_verify_through_one_reused_buffer() {
     }
     let maximal = &chain[chain.len() - 2..];
     assert_eq!([maximal[0].len(), maximal[1].len()], [20_922; 2]);
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let signed = codec.decode(Form::SignedSuccessor, &maximal[0]).unwrap();
+    let old = codec.decode(Form::SignedBody, signed.field(0).unwrap().encoded()).unwrap();
+    let mut compact = [0; 2_290];
+    let mut out = newt_hub_protocol::Encoder::new(&mut compact);
+    out.array(4).unwrap();
+    out.uint(Form::SignedBody as u64).unwrap();
+    out.raw(old.field(0).unwrap().encoded()).unwrap();
+    out.raw(old.field(1).unwrap().encoded()).unwrap();
+    newt_hub_protocol::merkle::Root { count: 4_096, hash: [5; 32] }.encode(&mut out).unwrap();
+    let compact = out.finish();
+    assert_eq!(compact.len(), 2_290);
+    codec.validate(Form::SignedBody, compact).unwrap();
     assert_eq!(state.checkpoint().version, 34);
     assert_eq!(state.checkpoint().epoch, 26);
 }
