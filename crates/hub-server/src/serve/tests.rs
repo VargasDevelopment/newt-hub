@@ -9,10 +9,7 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Mutex, atomic::AtomicUsize},
     task::Waker,
 };
 
@@ -39,6 +36,19 @@ const PIPE: usize = 4 << 10;
 
 struct Scratch(PathBuf);
 
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = Self(std::env::temp_dir().join(format!(
+            "newt-hub-serve-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir(&dir.0).unwrap();
+        dir
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -53,13 +63,7 @@ struct Tls {
 }
 
 fn tls_pair() -> Tls {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = Scratch(std::env::temp_dir().join(format!(
-        "newt-hub-serve-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )));
-    fs::create_dir(&dir.0).unwrap();
+    let dir = Scratch::new();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/dev-tls.sh");
     let made = Command::new("sh")
         .arg(script)
@@ -71,6 +75,8 @@ fn tls_pair() -> Tls {
         "tools/dev-tls.sh needs the openssl CLI"
     );
     let config = Config {
+        control_directory: None,
+        trusted_proxy: None,
         origin: format!("https://{HOST}"),
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.0.join(format!("{HOST}.pem")),
@@ -88,7 +94,7 @@ fn tls_pair() -> Tls {
         .with_root_certificates(roots)
         .with_no_client_auth();
     Tls {
-        acceptor: TlsAcceptor::from(Arc::new(tls(&config).unwrap())),
+        acceptor: TlsAcceptor::from(Arc::new(tls(&config).unwrap().0)),
         connector: TlsConnector::from(Arc::new(client)),
         _dir: dir,
     }
@@ -322,6 +328,141 @@ fn each_stalled_phase_expires() {
     });
 }
 
+/// One whole reply without a body, and nothing after it.
+async fn empty_reply(stream: &mut (impl AsyncRead + Unpin)) -> String {
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"\r\n\r\n") {
+        let mut buffer = [0; 1024];
+        let got = read(stream, &mut buffer).await.unwrap();
+        assert!(got > 0, "closed inside a reply");
+        seen.extend_from_slice(&buffer[..got]);
+    }
+    String::from_utf8(seen).unwrap().to_ascii_lowercase()
+}
+
+// One connection serves requests up to its limit. The last reply says so,
+// and then the server closes.
+#[test]
+fn a_kept_connection_ends_at_its_request_limit() {
+    let tls = tls_pair();
+    let request = b"POST /v1/none HTTP/1.1\r\nHost: hub.example.com\r\nContent-Length: 0\r\n\r\n";
+    paused(async {
+        let start = Instant::now();
+        let mut stream = tls.connect(serve_pipe(&tls)).await;
+        for at in 1..=MAX_REQUESTS {
+            write_all(&mut stream, request).await;
+            let reply = empty_reply(&mut stream).await;
+            assert!(reply.starts_with("http/1.1 404 "), "{at}: {reply}");
+            let closes = reply.contains("\r\nconnection: close\r\n");
+            assert_eq!(closes, at == MAX_REQUESTS, "{at}");
+        }
+        assert!(until_closed(&mut stream, Duration::ZERO).await.is_empty());
+        assert_eq!(start.elapsed(), Duration::ZERO, "not the idle limit");
+    });
+}
+
+/// Serve one in-memory connection that counts its `GET /small` requests.
+fn serve_small(tls: &Tls) -> (End, Arc<AtomicUsize>) {
+    let (client, server) = pipe();
+    let deadlines = every(DEADLINE);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let app = big_app(deadlines).route(
+        "/small",
+        get(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            async { "small" }
+        }),
+    );
+    tokio::spawn(connection(server, tls.acceptor.clone(), app, deadlines));
+    (client, hits)
+}
+
+const GET_SMALL: &[u8] = b"GET /small HTTP/1.1\r\nHost: hub.example.com\r\n\r\n";
+
+// The last reply arrives whole, and a request already sent after it is not
+// served.
+#[test]
+fn nothing_is_served_after_the_last_reply() {
+    let tls = tls_pair();
+    let request = b"POST /v1/none HTTP/1.1\r\nHost: hub.example.com\r\nContent-Length: 0\r\n\r\n";
+    paused(async {
+        let (socket, hits) = serve_small(&tls);
+        let mut stream = tls.connect(socket).await;
+        for _ in 1..MAX_REQUESTS {
+            write_all(&mut stream, request).await;
+            empty_reply(&mut stream).await;
+        }
+        write_all(&mut stream, &[GET_SMALL, GET_SMALL].concat()).await;
+        let seen = until_closed(&mut stream, Duration::ZERO).await;
+        assert_eq!(body(&seen), b"small");
+        let seen = String::from_utf8(seen).unwrap().to_ascii_lowercase();
+        assert!(seen.contains("\r\nconnection: close\r\n"), "{seen}");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    });
+}
+
+// A request refused before its body was read: the body is never taken for a
+// request. A body that came whole is skipped and the connection kept;
+// otherwise it is closed at once.
+#[test]
+fn a_refused_requests_body_is_never_a_request() {
+    let tls = tls_pair();
+    paused(async {
+        for (path, kind, read, status) in [
+            ("none", "application/cbor", 0, "404"),
+            ("challenge", "text/plain", 0, "415"),
+            ("challenge", "application/cbor", MAX_BODY + 1, "413"),
+        ] {
+            let length = read + GET_SMALL.len();
+            let head = format!(
+                "POST /v1/{path} HTTP/1.1\r\nHost: {HOST}\r\n\
+                 Content-Type: {kind}\r\nContent-Length: {length}\r\n\r\n"
+            );
+            for whole in [true, false] {
+                let (socket, hits) = serve_small(&tls);
+                let mut stream = tls.connect(socket).await;
+                let mut sent = head.clone().into_bytes();
+                sent.resize(sent.len() + read, 0);
+                if whole {
+                    // The body, then a request.
+                    sent.extend_from_slice(&[GET_SMALL, GET_SMALL].concat());
+                }
+                let start = Instant::now();
+                write_all(&mut stream, &sent).await;
+                let seen = until_closed(&mut stream, Duration::ZERO).await;
+                let seen = String::from_utf8(seen).unwrap();
+                assert!(seen.starts_with(&format!("HTTP/1.1 {status} ")), "{seen}");
+                let served = usize::from(whole);
+                assert_eq!(seen.matches("HTTP/1.1 ").count(), 1 + served, "{seen}");
+                assert_eq!(hits.load(Ordering::Relaxed), served, "{status}");
+                if !whole {
+                    assert_eq!(start.elapsed(), Duration::ZERO, "{status}");
+                }
+            }
+        }
+    });
+}
+
+// A kept connection waits one deadline for its next request, counted from
+// the reply before it.
+#[test]
+fn an_idle_kept_connection_is_closed() {
+    let tls = tls_pair();
+    let request = b"POST /v1/none HTTP/1.1\r\nHost: hub.example.com\r\nContent-Length: 0\r\n\r\n";
+    paused(async {
+        let mut stream = tls.connect(serve_pipe(&tls)).await;
+        for _ in 0..3 {
+            sleep(DEADLINE * 3 / 4).await;
+            write_all(&mut stream, request).await;
+            empty_reply(&mut stream).await;
+        }
+        let start = Instant::now();
+        assert!(until_closed(&mut stream, Duration::ZERO).await.is_empty());
+        assert_eq!(start.elapsed(), DEADLINE);
+    });
+}
+
 // A client that stops reading loses the connection once a socket write has
 // waited a deadline; it never gets the whole response.
 #[test]
@@ -374,7 +515,7 @@ fn a_loopback_reader_gets_the_whole_response() {
             let address = listener.local_addr().unwrap();
             let deadlines = every(Duration::from_secs(5));
             let app = big_app(deadlines);
-            tokio::spawn(accept(listener, tls.acceptor.clone(), app, deadlines));
+            tokio::spawn(accept(listener, tls.acceptor.clone(), app, deadlines, None));
 
             let socket = TcpSocket::new_v4().unwrap();
             socket.set_recv_buffer_size(BUFFER).unwrap();
@@ -384,4 +525,187 @@ fn a_loopback_reader_gets_the_whole_response() {
             let seen = until_closed(&mut stream, Duration::from_millis(1)).await;
             assert_eq!(body(&seen).len(), BIG);
         });
+}
+
+// A worker thread panic stops Instance::wait promptly and closes the listener
+// instead of leaving the accept loop alive serving 503 forever.
+#[test]
+fn a_worker_panic_stops_instance_wait() {
+    let tls = tls_pair();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime
+        .block_on(TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
+        .unwrap();
+    let (queue, worker, worker_stopped) =
+        start_worker(|_, _| panic!("synthetic worker failure")).unwrap();
+    let instance = Instance::spawn(
+        runtime,
+        listener,
+        tls.acceptor.clone(),
+        queue,
+        worker,
+        worker_stopped,
+        every(Duration::from_secs(5)),
+        None,
+    )
+    .unwrap();
+    let address = instance.address();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        instance.wait();
+        let _ = done_tx.send(());
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            timeout(Duration::from_secs(2), async {
+                let tcp = TcpStream::connect(address).await.unwrap();
+                let mut stream = tls.connect(tcp).await;
+                let request = b"POST /v1/challenge HTTP/1.1\r\nHost: hub.example.com\r\n\
+                    Content-Type: application/cbor\r\nContent-Length: 1\r\n\r\n\xf6";
+                write_all(&mut stream, request).await;
+                let _ = until_closed(&mut stream, Duration::ZERO).await;
+            })
+            .await
+            .expect("worker panic request must finish within 2s");
+        });
+
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    done_rx
+        .recv_timeout(remaining)
+        .expect("Instance::wait must return after a worker panic");
+    waiter.join().unwrap();
+    assert!(
+        std::net::TcpStream::connect(address).is_err(),
+        "listener must close once Instance::wait stops"
+    );
+}
+
+#[test]
+fn challenge_limit_preserves_the_live_nonce_and_other_grants() {
+    use hub::storage::{Grant, Scope, Storage, Transaction};
+
+    let scratch = Scratch::new();
+    let database = scratch.0.join("hub.sqlite");
+    let origin = "https://hub.example.com";
+    let mut storage = SqliteStorage::open(&database, origin).unwrap();
+    let first = [1; 16];
+    let second = [2; 16];
+    storage
+        .transaction(|tx| {
+            for (grant, device) in [(first, [3; 16]), (second, [4; 16])] {
+                tx.save_grant(
+                    grant,
+                    Grant {
+                        collection: [5; 32],
+                        service_key: [0; 65],
+                        scope: Scope::Device(device),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut hub = Hub::new(origin, storage, SystemEntropy).unwrap();
+    let mut limits = ChallengeLimits::default();
+    let now = std::time::Instant::now();
+    let burst = super::challenges::BURST;
+    let refill = super::challenges::REFILL_EVERY;
+    let body = |grant: hub::Id| [&[0x81, 0x50][..], &grant[..]].concat();
+    let first_body = body(first);
+    let second_body = body(second);
+    let mut nonce = Vec::new();
+    for _ in 0..burst {
+        nonce = limits.issue(&mut hub, &first_body, 1, now).unwrap();
+    }
+
+    let observer = rusqlite::Connection::open(&database).unwrap();
+    observer
+        .execute_batch(
+            "CREATE TRIGGER reject_challenge_write BEFORE INSERT ON challenges
+             BEGIN SELECT RAISE(ABORT, 'challenge write attempted'); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        limits.issue(&mut hub, &first_body, 2, now),
+        Err(hub::Error::Overloaded),
+    );
+    observer.execute_batch("DROP TRIGGER reject_challenge_write").unwrap();
+    let saved: (Vec<u8>, i64) = observer
+        .query_row("SELECT nonce, expires FROM challenges WHERE grant_id = ?1", [first], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(saved, (nonce[3..].to_vec(), 1 + hub::CHALLENGE_TTL as i64));
+    assert!(limits.issue(&mut hub, &second_body, 2, now).is_ok());
+    assert_eq!(
+        limits.issue(&mut hub, &first_body, 2, now + refill - Duration::from_nanos(1)),
+        Err(hub::Error::Overloaded),
+    );
+    assert!(limits.issue(&mut hub, &first_body, 2, now + refill).is_ok());
+    assert_eq!(
+        limits.issue(&mut hub, &first_body, 2, now + refill),
+        Err(hub::Error::Overloaded),
+    );
+}
+
+#[test]
+fn a_failed_proof_spends_a_grant_token_without_writing() {
+    use hub::storage::{Grant, Scope, Storage, Transaction};
+    use newt_hub_protocol::client::{Body, Challenge, Request, Service};
+
+    let scratch = Scratch::new();
+    let database = scratch.0.join("hub.sqlite");
+    let origin = "https://hub.example.com";
+    let mut storage = SqliteStorage::open(&database, origin).unwrap();
+    let collection = [5; 32];
+    let grant = [6; 16];
+    storage.transaction(|tx| {
+        tx.save_grant(grant, Grant {
+            collection,
+            service_key: [0; 65],
+            scope: Scope::Device([7; 16]),
+        })
+    }).unwrap();
+    let mut hub = Hub::new(origin, storage, SystemEntropy).unwrap();
+    let mut limits = ChallengeLimits::default();
+    let now = std::time::Instant::now();
+    let body = [&[0x81, 0x50][..], &grant].concat();
+    let mut reply = Vec::new();
+    for _ in 1..super::challenges::BURST {
+        reply = limits.issue(&mut hub, &body, 1, now).unwrap();
+    }
+
+    let observer = rusqlite::Connection::open(&database).unwrap();
+    observer.execute_batch(
+        "CREATE TRIGGER reject_challenge_delete BEFORE DELETE ON challenges
+         BEGIN SELECT RAISE(ABORT, 'challenge delete attempted'); END;",
+    ).unwrap();
+
+    let mut buffer = [0; 192];
+    let mut read = Body::new(&Request::RosterRead { after: None }, &mut buffer).unwrap();
+    let service = Service { origin, grant: &grant, collection: &collection };
+    let invalid = read.sign(&service, Challenge::decode(&reply).unwrap(), |_| Ok([1; 64])).unwrap();
+    assert_eq!(
+        limits.handle(&mut hub, Operation::RosterRead, invalid, 1, now),
+        Err(hub::Error::Refused),
+    );
+    assert_eq!(
+        limits.issue(&mut hub, &body, 1, now),
+        Err(hub::Error::Overloaded),
+    );
+    let saved: Vec<u8> = observer.query_row(
+        "SELECT nonce FROM challenges WHERE grant_id = ?1",
+        [grant], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(saved, reply[3..]);
 }

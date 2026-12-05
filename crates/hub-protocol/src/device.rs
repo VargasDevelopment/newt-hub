@@ -5,17 +5,18 @@
 
 pub mod activation;
 pub mod credentials;
+pub mod pairing;
 pub mod seal;
 pub mod trust;
 
 use crate::{
     Decoder,
-    wire::{Codec, Form, V1Bounds},
+    wire::{Codec, Fault, Form, V1Bounds},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
-    Codec(crate::Error),
+    Codec(Fault),
     Crypto(crate::crypto::Error),
     /// The record is for another purpose or collection.
     Mismatch,
@@ -25,9 +26,15 @@ pub enum Error {
     Newer,
 }
 
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Self {
+        Self::Codec(fault)
+    }
+}
+
 impl From<crate::Error> for Error {
     fn from(error: crate::Error) -> Self {
-        Self::Codec(error)
+        Self::Codec(error.into())
     }
 }
 
@@ -37,9 +44,8 @@ impl From<crate::crypto::Error> for Error {
     }
 }
 
-// The forms decoded here carry no P-256 keys, so the point check is unused.
 fn codec() -> Codec<'static> {
-    Codec::new(&V1Bounds, |_| false)
+    Codec::without_points(&V1Bounds)
 }
 
 /// True when `bytes` is a canonical CBOR array beginning with `form`'s tag and

@@ -36,7 +36,7 @@ use tokio_rustls::{
     },
 };
 
-fn hex(text: &str) -> Vec<u8> {
+pub fn hex(text: &str) -> Vec<u8> {
     text.as_bytes()
         .chunks_exact(2)
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
@@ -155,8 +155,12 @@ pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new() -> Self {
+        Self::under(&std::env::temp_dir())
+    }
+
+    pub fn under(directory: &Path) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
+        let path = directory.join(format!(
             "newt-hub-server-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -194,9 +198,10 @@ pub fn provision<T>(
     run(&mut Hub::new(origin, storage, SystemEntropy).unwrap())
 }
 
-/// The device side of HTTPS: a fresh TLS connection per request that trusts
-/// only `ca` and checks the certificate names `host`. Status codes map back
-/// to the client's failure kinds; a rejected certificate fails closed.
+/// The device side of HTTPS: a fresh TLS connection per request, or one for
+/// all of them, that trusts only `ca` and checks the certificate names
+/// `host`. Status codes map back to the client's failure kinds; a rejected
+/// certificate fails closed.
 pub struct Https {
     runtime: Runtime,
     address: SocketAddr,
@@ -204,6 +209,10 @@ pub struct Https {
     connector: TlsConnector,
     pub pauses: Vec<u64>,
     pub sent: Vec<Vec<u8>>,
+    /// One connection for every request, until one fails.
+    pub keep: bool,
+    pub opened: u32,
+    kept: Option<http1::SendRequest<Full<Bytes>>>,
     /// Holds each proof-bound request until every racer is ready.
     pub gate: Option<Arc<Barrier>>,
 }
@@ -230,6 +239,9 @@ impl Https {
             connector: TlsConnector::from(Arc::new(config)),
             pauses: Vec::new(),
             sent: Vec::new(),
+            keep: false,
+            opened: 0,
+            kept: None,
             gate: None,
         }
     }
@@ -251,12 +263,20 @@ impl Https {
             .body(Full::new(Bytes::from(body)))
             .map_err(io::Error::other)?;
         self.runtime.block_on(async {
-            let tcp = TcpStream::connect(self.address).await?;
-            let tls = self.connector.connect(self.host.clone(), tcp).await?;
-            let (mut sender, connection) = http1::handshake(TokioIo::new(tls))
-                .await
-                .map_err(io::Error::other)?;
-            tokio::spawn(connection);
+            let mut sender = match self.kept.take() {
+                Some(sender) => sender,
+                None => {
+                    let tcp = TcpStream::connect(self.address).await?;
+                    let tls = self.connector.connect(self.host.clone(), tcp).await?;
+                    let (sender, connection) = http1::handshake(TokioIo::new(tls))
+                        .await
+                        .map_err(io::Error::other)?;
+                    tokio::spawn(connection);
+                    self.opened += 1;
+                    sender
+                }
+            };
+            sender.ready().await.map_err(io::Error::other)?;
             let response = sender
                 .send_request(request)
                 .await
@@ -267,6 +287,9 @@ impl Https {
                 .collect()
                 .await
                 .map_err(io::Error::other)?;
+            if self.keep {
+                self.kept = Some(sender);
+            }
             Ok((status, body.to_bytes().to_vec()))
         })
     }

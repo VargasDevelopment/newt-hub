@@ -1,0 +1,398 @@
+"""Prove the private onboarding tests notice missing protocol guards."""
+
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SETUP = "crates/hub-protocol/src/hub/setup.rs"
+SERVICE = "crates/hub-protocol/src/hub.rs"
+PAIRING = "crates/hub-protocol/src/hub/pairing.rs"
+COMPARISON = "crates/hub-protocol/src/device/pairing.rs"
+ACTIVATION = "crates/hub-protocol/src/device/activation.rs"
+CUTOVER = "crates/hub-protocol/src/hub/cutover.rs"
+ABORT = "abort_clears_only_its_fence_and_keeps_the_removed_device_retired"
+BOOTSTRAP = "a_bootstrap_stays_pending_across_cuts_and_cannot_be_enabled_by_a_flag"
+UNCERTAIN = "unconfirmed_bootstrap_writes_require_a_fresh_restore"
+JOINING = "joining_keeps_the_grant_across_cuts_and_cannot_become_pending_without_resealing"
+ENROLLS = "readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpoint"
+NO_ENROLLMENT = "expired_files_and_cancelled_attempts_leave_no_enrollment"
+ONE_CONFIRMATION = "one_newt_choosing_same_does_not_release_the_other_confirmation"
+
+EPOCH = "an_epoch_wrap_reseals_only_the_surviving_identity_and_survives_cuts"
+MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
+CLIENT = "crates/hub-protocol/src/client.rs"
+
+CONTROLS = (
+    ("client", "crates/hub-protocol/src/client/cutover.rs",
+     "out.array(4)?;\n        out.uint(Form::CutoverAbort as u64)?;\n        out.uint(1)?;",
+     "out.array(3)?;\n        out.uint(Form::CutoverAbort as u64)?;",
+     "the_abort_signature_pins_its_tag_and_version"),
+    ("hub", CUTOVER, "|| !head.permits_cutover(&digest, signature).map_err(|_| Error::Refused)?",
+     "", ABORT),
+    ("hub", CUTOVER, "active.fence != *fence || ", "", ABORT),
+    ("hub", "crates/hub-protocol/src/hub/storage.rs", "self.cutovers.remove(&collection);",
+     "self.cutovers.remove(&collection); self.retired.retain(|(scope, _)| *scope != collection);", ABORT),
+    ("hub", "crates/hub-protocol/src/hub/roster_cache.rs",
+     "&& hit.get().successors == stored.successors", "",
+     "a_published_successor_replaces_the_cached_roster"),
+    ("hub", "crates/hub-protocol/src/hub/roster_cache.rs",
+     "&& hit.get().successors == stored.successors", "",
+     "a_changed_stored_signature_cannot_reuse_a_cached_roster"),
+    ("hub", SERVICE, "    match (access(tx, rosters, grant, now)?, signed.request) {",
+     "    if matches!(signed.request, Request::SetupReconcile) { return encode(34, |out| out.bytes(&grant.collection)); }\n"
+     "    match (access(tx, rosters, grant, now)?, signed.request) {",
+     "a_challenge_and_valid_proof_do_not_authorize_a_grant_missing_from_the_roster"),
+    ("hub", "crates/hub-protocol/src/client/cutover.rs",
+     "return if digest == old.digest { Ok(()) } else { Err(Error::Refused) };", "return Ok(());",
+     "a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced"),
+    ("hub", "crates/hub-protocol/src/client/cutover.rs",
+     "signed.head()? != adopted.head || ", "", MIGRATION),
+    ("hub", "crates/hub-protocol/src/client/cutover.rs",
+     "&self.intent != intent || sha256(self.core()?.encoded()) != *core",
+     "sha256(self.core()?.encoded()) != *core", "a_saved_removal_retry_requires_the_exact_intent_parent_signer_and_wraps"),
+    ("hub", "crates/hub-protocol/src/client/cutover.rs",
+     "&self.intent != intent || sha256(self.core()?.encoded()) != *core",
+     "&self.intent != intent", "a_saved_removal_retry_requires_the_exact_intent_parent_signer_and_wraps"),
+    ("client", CLIENT, "ecdsa::sign::<P>(secret, digest, entropy)",
+     "ecdsa::sign::<P>(secret, &[0; 32], entropy)",
+     "a_body_is_served_once_and_its_receipt_answers_only_it"),
+    ("client", "crates/hub-protocol/src/client/cutover.rs",
+     " || sha256(record.open(key, bucket)?) != *locator", "",
+     "a_replacement_must_open_to_the_original_locator_under_the_issued_key"),
+    ("device", "crates/hub-protocol/src/device/seal.rs",
+     "fields.field(1)?.bytes()? != intent || fields.field(2)?.bytes()? != core",
+     "fields.field(2)?.bytes()? != core", "a_cutover_key_reopens_only_for_the_exact_saved_intent"),
+    ("device", "crates/hub-protocol/src/device/seal.rs",
+     "fields.field(1)?.bytes()? != intent || fields.field(2)?.bytes()? != core",
+     "fields.field(1)?.bytes()? != intent", "a_cutover_key_reopens_only_for_the_exact_saved_intent"),
+    ("hub", CUTOVER, "sources.len() > max_sources", "sources.len() > super::MAX_RECORDS",
+     "a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced"),
+
+    ("device", COMPARISON, "old.id.ct_eq(&new.id[..]) & !old.content.ct_eq(&new.content[..])",
+     "!old.content.ct_eq(&new.content[..])", EPOCH),
+    ("device", COMPARISON, "old.id.ct_eq(&new.id[..]) & !old.content.ct_eq(&new.content[..])",
+     "old.id.ct_eq(&new.id[..])", EPOCH),
+    ("device", COMPARISON, "EnrollmentWrap::verify(roster, roster, &credentials.device, wrap)?",
+     "EnrollmentWrap(super::codec().decode(Form::Wrap, wrap)?)", EPOCH),
+    ("device", ACTIVATION,
+     """        if let Some(refusal) = self.gate(radio) {
+            return refusal.into();
+        }
+        self.seal_and_commit(status, |key, sealed, output, plain| {
+            reseal((status, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
+                keys.apply""",
+     """        let _ = radio;
+        self.seal_and_commit(status, |key, sealed, output, plain| {
+            reseal((status, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
+                keys.apply""", EPOCH),
+    ("hub", CLIENT, "            || adopted(version) != Some(target)\n", "", MIGRATION),
+    ("hub", CLIENT, "if self.digest() != proof.digest {", "if false && self.digest() != proof.digest {", MIGRATION),
+
+    ("device", ACTIVATION,
+     "| ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {\n                (KeyChange(()), self.journal.commit_forget(&[VERSION, OFF]))",
+     "| ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {\n                (KeyChange(()), self.journal.commit_off(&[VERSION, OFF]))",
+     "private_forget_supersedes_a_newer_outer_record"),
+    ("hub", SETUP, "if tx.retired(&collection, &fixed(device.named(Name::Id)?)?)? {",
+     "if false && tx.retired(&collection, &fixed(device.named(Name::Id)?)?)? {",
+     "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"),
+    ("device", ACTIVATION,
+     "(ForgetRole::SoleAuthority { warned_and_offered_transfer: true }, _) => return Ok(KeyChange(())),",
+     "(ForgetRole::SoleAuthority { warned_and_offered_transfer: true } | ForgetRole::AcknowledgedPrivateForget, _) => return Ok(KeyChange(())),",
+     "private_confirmation_authorizes_forget_but_never_setup_over_a_live_key"),
+    ("device", ACTIVATION, "pub fn forget(&mut self, radio: &mut impl Radio, role: ForgetRole) -> Result<ForgetReport, Refusal> {\n        if !radio.fenced() {",
+     "pub fn forget(&mut self, radio: &mut impl Radio, role: ForgetRole) -> Result<ForgetReport, Refusal> {\n        if false && !radio.fenced() {",
+     "private_confirmation_authorizes_forget_but_never_setup_over_a_live_key"),
+    ("hub", CUTOVER, "if !self.authority\n            || intent.field(2)?.bytes()? != self.scope",
+     "if intent.field(2)?.bytes()? != self.scope", "only_the_main_newt_can_freeze_a_removal"),
+    ("hub", CUTOVER, "|| staged.digest != fixed(digest)?", "",
+     "removal_rejects_a_changed_later_replacement_without_publishing_earlier_books"),
+    ("pairing", SETUP, "|| invite.collection != tx.setup_collection()?", "",
+     "a_first_file_cannot_claim_a_collection_initialized_in_the_meantime"),
+    ("pairing", SETUP, "|| now >= invite.expires", "", NO_ENROLLMENT),
+    ("pairing", SETUP, "tx.set_invite(None)?;", "", NO_ENROLLMENT),
+    ("pairing", SETUP, "relay.expires = now;", "",
+     "a_declined_join_revokes_the_old_grant_and_allows_a_new_file"),
+    ("pairing", SERVICE, "setup::check_hello(&pending, message)?;", "let _ = pending;", ENROLLS),
+    ("pairing", SERVICE, "|| (!authority && tx.setup_managed(&grant.collection)?)", "", ENROLLS),
+    ("pairing", SERVICE, "if promotion.is_none() && !tx.has_setup_join(&self.scope, descriptor)? {",
+     "if false && promotion.is_none() && !tx.has_setup_join(&self.scope, descriptor)? {",
+     "an_unpaired_device_add_is_refused_on_a_setup_managed_collection"),
+    ("pairing", SETUP, "tx.record_setup_join(collection, descriptor.into())?;", "",
+     "an_expired_pending_join_still_lets_main_land_the_resent_add_without_activating_the_joiner"),
+    ("pairing", SETUP, "let evidence = relay.messages.get(10).ok_or(Error::Refused)?;",
+     "if relay.messages.get(10).is_none() { let device = codec().decode(Form::Device, &join.descriptor)?; return Ok(Some((join.grant, fixed(device.named(Name::Id)?)?))); } let evidence = &relay.messages[10];",
+     NO_ENROLLMENT),
+    ("pairing", SETUP, "    if now >= join.expires {\n        // Once the pending join expires, let the authority's staged add land\n        // without activating the expired pairing grant.\n        return Ok(None);\n    }",
+     "    if now >= join.expires {\n        return Err(Error::Refused);\n    }",
+     "an_expired_pending_join_still_lets_main_land_the_resent_add_without_activating_the_joiner"),
+    ("pairing", SETUP, "    if now >= join.expires {\n        // Once the pending join expires, let the authority's staged add land\n        // without activating the expired pairing grant.\n        return Ok(None);\n    }",
+     "    if now >= join.expires {\n        let device = codec().decode(Form::Device, &join.descriptor)?;\n        return Ok(Some((join.grant, fixed(device.named(Name::Id)?)?)));\n    }",
+     "an_expired_pending_join_still_lets_main_land_the_resent_add_without_activating_the_joiner"),
+    ("pairing", COMPARISON, "if commitment(start, b, output)? != self.commitment {",
+     "if false && commitment(start, b, output)? != self.commitment {",
+     "a_relay_that_substitutes_a_message_in_either_direction_is_caught"),
+    ("pairing", COMPARISON, "if sha256(transcript) != self.transcript {",
+     "if false && sha256(transcript) != self.transcript {",
+     "a_comparison_cannot_confirm_a_changed_transcript_or_the_opposite_role"),
+    ("pairing", PAIRING, "if !attempt.confirmed {", "if false && !attempt.confirmed {", ONE_CONFIRMATION),
+    ("pairing", PAIRING, "if attempt.steps[6].is_none() {",
+     "if false && attempt.steps[6].is_none() {", ONE_CONFIRMATION),
+    ("device", ACTIVATION, " && purpose == status.purpose()", "", BOOTSTRAP),
+    ("device", ACTIVATION, "credentials.grant != *grant || credentials.checkpoint.collection != *confirmed",
+     "credentials.checkpoint.collection != *confirmed", BOOTSTRAP),
+    ("device", ACTIVATION, " || credentials.checkpoint.collection != *confirmed", "", BOOTSTRAP),
+    ("device", ACTIVATION, "Status::Pending { .. } | Status::Bootstrap | Status::Joining) && outcome == Outcome::NotSaved",
+     "Status::Pending { .. } | Status::Joining) && outcome == Outcome::NotSaved", UNCERTAIN),
+    ("device", ACTIVATION, "Status::Pending { .. } | Status::Bootstrap | Status::Joining) && outcome == Outcome::NotSaved",
+     "Status::Pending { .. } | Status::Bootstrap) && outcome == Outcome::NotSaved",
+     "joining_must_confirm_its_local_write_before_redeeming"),
+    ("device", ACTIVATION, "Status::Joining => credentials.keys.is_none() && at == BEFORE_JOIN,",
+     "Status::Joining => credentials.keys.is_none(),", JOINING),
+    ("device", ACTIVATION, "credentials.grant != *grant || credentials.checkpoint != BEFORE_JOIN",
+     "credentials.checkpoint != BEFORE_JOIN", JOINING),
+    ("device", ACTIVATION, "if credentials.grant != *previous {", "if false {",
+     "a_join_replacement_changes_only_the_grant_in_the_joining_domain"),
+    ("device", ACTIVATION, "if &saved == attempt =>", "if &saved == attempt || true =>",
+     "an_expired_pending_enrollment_can_be_restarted_with_a_new_grant"),
+    ("hub", SERVICE, "if tx.retired(&grant.collection, &device)? {",
+     "if false && tx.retired(&grant.collection, &device)? {",
+     "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
+    ("hub", CUTOVER, "retire(tx, collection, device)?;",
+     "let _ = (tx, collection, device);",
+     "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
+    ("hub", CUTOVER, "if !already && head.device_service(&device).is_none() {",
+     "if false && !already && head.device_service(&device).is_none() {",
+     "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
+    ("hub", CUTOVER, "if let Some((_, true)) = head.device_service(&device) {",
+     "if false && matches!(head.device_service(&device), Some((_, true))) {",
+     "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
+    ("hub", SERVICE,
+     "if (is_authority || head.device_service(device).is_none())\n"
+     "                        && tx.retired(&self.scope, device)?",
+     "if tx.retired(&self.scope, device)?",
+     "retiring_a_device_allows_honest_add_and_authority_transfer_while_keeping_it_denied"),
+    ("hub", SERVICE,
+     "if (is_authority || head.device_service(device).is_none())\n"
+     "                        && tx.retired(&self.scope, device)?",
+     "if is_authority && tx.retired(&self.scope, device)?",
+     "readding_a_dropped_retired_device_is_still_refused"),
+    ("hub", SERVICE,
+     "if (is_authority || head.device_service(device).is_none())\n"
+     "                        && tx.retired(&self.scope, device)?",
+     "if head.device_service(device).is_none() && tx.retired(&self.scope, device)?",
+     "authority_transfer_to_a_retired_device_is_refused"),
+    ("pairing", SERVICE,
+     "if is_authority && !tx.has_device_grant(&self.scope, device, &service_key)? {",
+     "if false && is_authority && !tx.has_device_grant(&self.scope, device, &service_key)? {",
+     "transfer_to_an_unactivated_joiner_is_refused"),
+)
+
+SERVER_CONTROLS = (
+    ("--lib", SERVICE, "failed_proof(signed.grant);", "let _ = failed_proof;",
+     "serve::tests::a_failed_proof_spends_a_grant_token_without_writing"),
+    ("--test=https", SERVICE,
+     "if matches!(grant.scope, Scope::Pairing { expires, .. } if expires <= now) {",
+     "if false && matches!(grant.scope, Scope::Pairing { expires, .. } if expires <= now) {",
+     "an_expired_pairing_grant_gets_403_at_challenge"),
+    ("--lib", SERVICE, "if !admit(id) {", "if !admit(id) && false {",
+     "serve::tests::challenge_limit_preserves_the_live_nonce_and_other_grants"),
+    ("--lib", "crates/hub-server/src/control.rs",
+     "    let lock = open_directory(directory)?;\n    lock.lock()?;\n    let result = retire_locked",
+     "    let lock = open_directory(directory)?;\n    let result = retire_locked",
+     "control::tests::retire_waits_for_the_active_operation"),
+    ("--test=sqlite", "crates/hub-server/src/sqlite.rs",
+     "if version != SCHEMA_VERSION {",
+     "if false && version != SCHEMA_VERSION {",
+     "refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases"),
+)
+
+
+def cargo_env():
+    env = dict(os.environ)
+    local_home = ROOT / ".cargo-home"
+    if (local_home / "registry" / "src").exists() or (local_home / "registry" / "cache").exists():
+        env["CARGO_HOME"] = str(local_home)
+    return env
+
+
+def check(work, test_binary, source_path, guard, replacement, test):
+    path = work / source_path
+    original = path.read_text()
+    if original.count(guard) != 1:
+        raise RuntimeError(f"{source_path}: expected one occurrence of {guard}")
+    path.write_text(original.replace(guard, replacement))
+    try:
+        command = [
+            "cargo", "test", "--offline", "--locked", "-p", "newt-hub-protocol",
+            "--features", "client-crypto,host-verify", "--test",
+            test_binary,
+            test, "--", "--exact",
+        ]
+        result = subprocess.run(
+            command, cwd=work, env=cargo_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        if result.returncode != 101 or f"test {test} ... FAILED" not in result.stdout:
+            raise RuntimeError(f"{test} did not fail with {guard} bypassed\n{result.stdout}")
+        print(f"PASS: {test} detected the missing guard {guard}", flush=True)
+    finally:
+        path.write_text(original)
+
+
+def check_server(work, target_arg, source_path, guard, replacement, test):
+    path = work / source_path
+    original = path.read_text()
+    if original.count(guard) != 1:
+        raise RuntimeError(f"{source_path}: expected one occurrence of {guard}")
+    path.write_text(original.replace(guard, replacement))
+    try:
+        command = [
+            "cargo", "test", "--offline", "--locked", "-p", "newt-hub-server",
+            target_arg, test, "--", "--exact",
+        ]
+        result = subprocess.run(
+            command, cwd=work, env=cargo_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        if result.returncode != 101 or f"test {test} ... FAILED" not in result.stdout:
+            raise RuntimeError(f"{test} did not fail with {guard} bypassed\n{result.stdout}")
+        print(f"PASS: {test} detected the missing guard {guard}", flush=True)
+    finally:
+        path.write_text(original)
+
+
+def check_backup_sha256_control(work):
+    script = work / "deploy" / "backup.sh"
+    original = script.read_text()
+    guard = '[[ ${checksum%% *} == "$expected_sha256" ]] || exit 1'
+    if original.count(guard) != 1:
+        raise RuntimeError(f"deploy/backup.sh: expected one occurrence of {guard}")
+
+    sandbox = work / "backup-control"
+    bindir = sandbox / "bin"
+    bindir.mkdir(parents=True)
+
+    # Stand-in curl and age let us test a validly encrypted swapped DB offline.
+    fake_curl = bindir / "curl"
+    fake_curl.write_text(
+        "#!/bin/bash\n"
+        "set -eu\n"
+        "IFS= read -r auth\n"
+        '[[ $auth == \'user = "SyntheticKey:SyntheticSecret"\' ]]\n'
+        "while (( $# )); do\n"
+        '    case "$1" in\n'
+        "        --output) output=$2; shift ;;\n"
+        "        --header)\n"
+        '            case "$2" in \'x-amz-content-sha256: \'*) checksum=$2 ;; esac\n'
+        "            shift ;;\n"
+        "    esac\n"
+        "    shift\n"
+        "done\n"
+        '[[ -v checksum ]] || exit 22\n'
+        'cp "$TEST_R2_OBJECT" "$output"\n'
+    )
+    fake_age = bindir / "age"
+    fake_age.write_text(
+        "#!/bin/bash\n"
+        "set -eu\n"
+        "out=\n"
+        "while (( $# )); do\n"
+        '    case "$1" in\n'
+        "        -d) ;;\n"
+        "        -i) shift ;;\n"
+        "        -o) out=$2; shift ;;\n"
+        "        *) src=$1 ;;\n"
+        "    esac\n"
+        "    shift\n"
+        "done\n"
+        'cp "$src" "$out"\n'
+    )
+    for binary in (fake_curl, fake_age):
+        binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+
+    def make_db(path, marker):
+        subprocess.run(
+            [
+                "sqlite3", "-batch", "-bail", str(path),
+                'PRAGMA application_id=1313363266; '
+                'CREATE TABLE hub (origin TEXT); '
+                'INSERT INTO hub VALUES ("https://hub.example.com"); '
+                'CREATE TABLE marker (value TEXT); '
+                f'INSERT INTO marker VALUES ("{marker}");',
+            ],
+            check=True,
+        )
+
+    good_db = sandbox / "good.age"
+    swapped_db = sandbox / "swapped.age"
+    make_db(good_db, "good-snapshot")
+    make_db(swapped_db, "swapped-snapshot")
+    good_sha = hashlib.sha256(good_db.read_bytes()).hexdigest()
+    identity = sandbox / "identity"
+    identity.write_text("mock-identity\n")
+
+    base_env = dict(
+        os.environ,
+        PATH=f"{bindir}:{os.environ['PATH']}",
+        HUB_ORIGIN="https://hub.example.com",
+        HUB_R2_ACCOUNT="0123456789abcdef0123456789abcdef",
+        HUB_R2_BUCKET="test-bucket",
+        HUB_R2_ACCESS_KEY_ID="SyntheticKey",
+        HUB_R2_SECRET_ACCESS_KEY="SyntheticSecret",
+    )
+    object_key = "backups/live/2026-12-05.sqlite.age"
+
+    def run_drill(r2_file, output_name, expected_sha):
+        out = sandbox / output_name
+        env = dict(base_env, TEST_R2_OBJECT=str(r2_file))
+        res = subprocess.run(
+            ["bash", str(script), "drill", object_key, str(identity), str(out), expected_sha],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        return res, out
+
+    # Positive baseline: matching digest succeeds, swapped valid snapshot refuses.
+    res_ok, out_ok = run_drill(good_db, "ok.sqlite", good_sha)
+    if res_ok.returncode != 0 or not out_ok.exists():
+        raise RuntimeError(f"backup drill baseline failed\n{res_ok.stdout}")
+    res_refused, out_refused = run_drill(swapped_db, "refused.sqlite", good_sha)
+    if res_refused.returncode == 0 or out_refused.exists():
+        raise RuntimeError(f"backup drill accepted swapped object\n{res_refused.stdout}")
+
+    # Negative control: removing the sha256 guard lets the swapped DB pass.
+    script.write_text(original.replace(guard, "true"))
+    try:
+        res_bypassed, out_bypassed = run_drill(swapped_db, "bypassed.sqlite", good_sha)
+        if res_bypassed.returncode != 0 or not out_bypassed.exists():
+            raise RuntimeError(
+                f"backup drill did not accept swapped object when guard was bypassed\n{res_bypassed.stdout}"
+            )
+        print(f"PASS: backup_drill_refuses_swapped_sha256 detected the missing guard {guard}", flush=True)
+    finally:
+        script.write_text(original)
+
+
+def main():
+    scratch = ROOT / ".tools"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="setup-controls-", dir=scratch) as name:
+        work = Path(name)
+        shutil.copytree(ROOT / "crates", work / "crates")
+        shutil.copytree(ROOT / "deploy", work / "deploy")
+        for file in ("Cargo.toml", "Cargo.lock"):
+            shutil.copyfile(ROOT / file, work / file)
+        for control in CONTROLS:
+            check(work, *control)
+        for control in SERVER_CONTROLS:
+            check_server(work, *control)
+        check_backup_sha256_control(work)
+
+
+if __name__ == "__main__":
+    main()

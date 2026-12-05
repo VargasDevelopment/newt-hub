@@ -8,10 +8,11 @@ rust-version = "1.93.1"
 [features]
 default = []
 client-crypto = [
-    "dep:aes-gcm-siv", "dep:hpke", "dep:x25519-dalek",
+    "dep:aes-gcm-siv", "dep:rand_core", "dep:x25519-dalek",
     "dep:sha2", "dep:hmac", "dep:hkdf", "dep:zeroize", "dep:subtle",
     "dep:aes", "dep:aes-gcm", "dep:polyval",
 ]
+crypto-vectors = ["client-crypto"]
 host-verify = ["dep:p256"]
 # Accept CA certificates without a date check when no trusted time exists
 # (SPEC-NET-1 reviewed exception). Private test builds only; shippable
@@ -22,17 +23,24 @@ test-faults = ["host-verify"]
 
 [dependencies]
 aes-gcm-siv = { version = "=0.12.1", optional = true, default-features = false, features = ["aes", "zeroize"] }
-hpke = { version = "=0.15.1", optional = true, default-features = false, features = ["aes", "x25519"] }
+rand_core = { version = "=0.10.1", optional = true, default-features = false }
 x25519-dalek = { version = "=3.0.0", optional = true, default-features = false, features = ["static_secrets", "zeroize"] }
-sha2 = { version = "=0.11.1", optional = true, default-features = false, features = ["zeroize"] }
-hmac = { version = "=0.13.0", optional = true, default-features = false, features = ["zeroize"] }
-hkdf = { version = "=0.13.0", optional = true, default-features = false }
 zeroize = { version = "=1.9.1", optional = true, default-features = false }
 subtle = { version = "=2.6.1", optional = true, default-features = false }
 # Pin the shared cipher dependencies and enable zeroization across both paths.
 aes = { version = "=0.9.4", optional = true, default-features = false, features = ["zeroize"] }
+
 aes-gcm = { version = "=0.11.1", optional = true, default-features = false, features = ["zeroize"] }
 polyval = { version = "=0.7.3", optional = true, default-features = false }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 p256 = { version = "=0.14.0", optional = true, default-features = false, features = ["ecdsa"] }
+sha2 = { version = "=0.11.1", optional = true, default-features = false, features = ["zeroize"] }
+hmac = { version = "=0.13.0", optional = true, default-features = false, features = ["zeroize"] }
+hkdf = { version = "=0.13.0", optional = true, default-features = false }
+
+aes-gcm = { version = "=0.11.1", optional = true, default-features = false, features = ["aes", "zeroize"] }
+
+[dev-dependencies]
+# Independent implementation for host differential tests only.
+hpke = { version = "=0.15.1", default-features = false, features = ["aes", "x25519"] }

@@ -1,25 +1,31 @@
+mod challenges;
+
 use std::{
     fmt,
     future::Future,
     io,
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     task::{Context, Poll, ready},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, Path as Suffix, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    middleware::{Next, from_fn, map_response},
     response::{IntoResponse, Response},
     routing::post,
 };
-use hyper::server::conn::http1;
+use hyper::{body::Body as _, server::conn::http1};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
@@ -27,7 +33,7 @@ use hyper_util::{
 use newt_hub_protocol::hub::{self, Hub, MAX_BODY, Operation, valid_origin};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpListener,
+    net::{TcpListener, lookup_host},
     runtime::Runtime,
     sync::{Semaphore, mpsc, oneshot},
     time::{Sleep, sleep, timeout},
@@ -42,12 +48,17 @@ use tokio_rustls::{
 };
 
 use crate::{
-    Config, Deadlines, SystemEntropy,
+    Config, Deadlines, SystemEntropy, control,
+    operational_log::{self, Event, RequestMetrics},
     sqlite::{OpenError, SqliteStorage},
 };
 
+use challenges::ChallengeLimits;
+
 const CBOR: HeaderValue = HeaderValue::from_static("application/cbor");
 const MAX_CONNECTIONS: usize = 64;
+// A kept connection carries a device's whole pass; the last reply closes it.
+const MAX_REQUESTS: u32 = 256;
 // Requests waiting for the single SQLite worker; more get 503 at once.
 const MAX_QUEUED: usize = 32;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -82,7 +93,7 @@ struct Routes {
 struct Job {
     operation: Operation,
     body: Bytes,
-    reply: oneshot::Sender<hub::Result<Vec<u8>>>,
+    reply: oneshot::Sender<Option<hub::Result<Vec<u8>>>>,
 }
 
 /// A running Hub: an HTTPS accept loop on its own runtime and one thread that
@@ -92,6 +103,7 @@ pub struct Instance {
     runtime: Option<Runtime>,
     accept: Option<tokio::task::JoinHandle<()>>,
     worker: Option<thread::JoinHandle<()>>,
+    worker_stopped: Option<oneshot::Receiver<()>>,
 }
 
 impl Instance {
@@ -101,7 +113,7 @@ impl Instance {
         if !valid_origin(&config.origin) {
             return Err(StartError::Origin);
         }
-        let acceptor = TlsAcceptor::from(Arc::new(tls(config)?));
+        let acceptor = TlsAcceptor::from(Arc::new(tls(config)?.0));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -110,22 +122,47 @@ impl Instance {
         let listener = runtime
             .block_on(TcpListener::bind(config.bind))
             .map_err(StartError::Io)?;
-        let address = listener.local_addr().map_err(StartError::Io)?;
         let storage =
             SqliteStorage::open(&config.database, &config.origin).map_err(StartError::Database)?;
         let hub =
             Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?;
-        let (queue, worker) = worker(hub).map_err(StartError::Io)?;
+        let (queue, worker, worker_stopped) =
+            worker(hub, config.control_directory.clone()).map_err(StartError::Io)?;
+        Self::spawn(
+            runtime,
+            listener,
+            acceptor,
+            queue,
+            worker,
+            worker_stopped,
+            config.deadlines,
+            config.trusted_proxy.clone(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        runtime: Runtime,
+        listener: TcpListener,
+        acceptor: TlsAcceptor,
+        queue: mpsc::Sender<Job>,
+        worker: thread::JoinHandle<()>,
+        worker_stopped: oneshot::Receiver<()>,
+        deadlines: Deadlines,
+        trusted_proxy: Option<(String, HeaderName)>,
+    ) -> Result<Self, StartError> {
+        let address = listener.local_addr().map_err(StartError::Io)?;
         let routes = Routes {
             queue,
-            body: config.deadlines.body,
+            body: deadlines.body,
         };
-        let accept = runtime.spawn(accept(listener, acceptor, app(routes), config.deadlines));
+        let accept = runtime.spawn(accept(listener, acceptor, app(routes), deadlines, trusted_proxy));
         Ok(Self {
             address,
             runtime: Some(runtime),
             accept: Some(accept),
             worker: Some(worker),
+            worker_stopped: Some(worker_stopped),
         })
     }
 
@@ -133,10 +170,21 @@ impl Instance {
         self.address
     }
 
-    /// Serve until the process stops. Returns only if the accept loop panicked.
+    /// Serve until the process stops. Returns if the accept loop or SQLite
+    /// worker stops so the supervisor can restart the service.
     pub fn wait(mut self) {
-        if let (Some(runtime), Some(accept)) = (&self.runtime, self.accept.take()) {
-            let _ = runtime.block_on(accept);
+        if let (Some(runtime), Some(mut accept), Some(mut worker_stopped)) =
+            (&self.runtime, self.accept.take(), self.worker_stopped.take())
+        {
+            let _ = runtime.block_on(std::future::poll_fn(|cx| {
+                if Pin::new(&mut accept).poll(cx).is_ready()
+                    || Pin::new(&mut worker_stopped).poll(cx).is_ready()
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }));
         }
     }
 }
@@ -152,13 +200,20 @@ impl Drop for Instance {
     }
 }
 
-fn tls(config: &Config) -> Result<ServerConfig, StartError> {
+pub(crate) fn tls(config: &Config) -> Result<(ServerConfig, hub::Hash), StartError> {
     let failed = |path: &Path, error: &dyn fmt::Display| {
         StartError::Tls(format!("{}: {error}", path.display()))
     };
     let chain = CertificateDer::pem_file_iter(&config.certificate)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|error| failed(&config.certificate, &error))?;
+    use tokio_rustls::rustls::server::ParsedCertificate;
+    let leaf = chain
+        .first()
+        .ok_or_else(|| StartError::Tls("certificate chain is empty".into()))?;
+    let leaf =
+        ParsedCertificate::try_from(leaf).map_err(|error| failed(&config.certificate, &error))?;
+    let pin = newt_hub_protocol::crypto::sha256(leaf.subject_public_key_info().as_ref());
     let key = PrivateKeyDer::from_pem_file(&config.private_key)
         .map_err(|error| failed(&config.private_key, &error))?;
     let mut server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -166,25 +221,54 @@ fn tls(config: &Config) -> Result<ServerConfig, StartError> {
         .and_then(|builder| builder.with_no_client_auth().with_single_cert(chain, key))
         .map_err(|error| failed(&config.certificate, &error))?;
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(server)
+    Ok((server, pin))
 }
 
 fn worker(
     mut hub: Hub<SqliteStorage, SystemEntropy>,
-) -> io::Result<(mpsc::Sender<Job>, thread::JoinHandle<()>)> {
+    control_directory: Option<PathBuf>,
+) -> io::Result<(
+    mpsc::Sender<Job>,
+    thread::JoinHandle<()>,
+    oneshot::Receiver<()>,
+)> {
+    let mut challenges = ChallengeLimits::default();
+    start_worker(move |operation, body| {
+        let required = match operation {
+            Operation::SetupFirst | Operation::SetupJoin => control::Mode::Open,
+            _ => control::Mode::SyncOnly,
+        };
+        control::guarded(control_directory.as_deref(), required, || {
+            match SystemTime::now().duration_since(UNIX_EPOCH) {
+                Ok(now) => challenges.handle(&mut hub, operation, body, now.as_secs(), Instant::now()),
+                Err(_) => Err(hub::Error::Storage),
+            }
+        })
+    })
+}
+
+fn start_worker<F>(
+    mut handle: F,
+) -> io::Result<(
+    mpsc::Sender<Job>,
+    thread::JoinHandle<()>,
+    oneshot::Receiver<()>,
+)>
+where
+    F: FnMut(Operation, &Bytes) -> Option<hub::Result<Vec<u8>>> + Send + 'static,
+{
     let (queue, mut jobs) = mpsc::channel::<Job>(MAX_QUEUED);
+    let (alive, stopped) = oneshot::channel::<()>();
     let worker = thread::Builder::new()
         .name("newt-hub-sqlite".into())
         .spawn(move || {
+            let _alive = alive;
             while let Some(job) = jobs.blocking_recv() {
-                let result = match SystemTime::now().duration_since(UNIX_EPOCH) {
-                    Ok(now) => hub.handle(job.operation, &job.body, now.as_secs()),
-                    Err(_) => Err(hub::Error::Storage),
-                };
+                let result = handle(job.operation, &job.body);
                 let _ = job.reply.send(result);
             }
         })?;
-    Ok((queue, worker))
+    Ok((queue, worker, stopped))
 }
 
 fn app(routes: Routes) -> Router {
@@ -192,26 +276,49 @@ fn app(routes: Routes) -> Router {
         .route("/v1/{*suffix}", post(route))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(routes)
+        .layer(from_fn(log_request))
 }
 
-async fn accept(listener: TcpListener, acceptor: TlsAcceptor, app: Router, deadlines: Deadlines) {
+#[derive(Clone)]
+struct ProxyHeader(HeaderName);
+
+async fn accept(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: Router,
+    deadlines: Deadlines,
+    trusted_proxy: Option<(String, HeaderName)>,
+) {
+    let trusted_proxy = trusted_proxy.map(Arc::new);
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
+        let (stream, peer) = match listener.accept().await {
+            Ok(connection) => connection,
             // Running out of descriptors is transient; keep serving.
             Err(_) => {
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }
         };
+        // A kept connection's small reply must not wait for an acknowledgement.
+        let _ = stream.set_nodelay(true);
         // At the connection bound, close new connections at once.
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             continue;
         };
-        let (acceptor, app) = (acceptor.clone(), app.clone());
+        let (acceptor, mut app, proxy) = (acceptor.clone(), app.clone(), trusted_proxy.clone());
         tokio::spawn(async move {
             let _permit = permit;
+            if let Some(proxy) = proxy {
+                let (host, header) = proxy.as_ref();
+                if let Ok(Ok(mut addresses)) =
+                    timeout(deadlines.handshake, lookup_host((host.as_str(), 0))).await
+                    && addresses
+                        .any(|address| address.ip().to_canonical() == peer.ip().to_canonical())
+                {
+                    app = app.layer(Extension(ProxyHeader(header.clone())));
+                }
+            }
             connection(stream, acceptor, app, deadlines).await;
         });
     }
@@ -229,8 +336,17 @@ where
     let Ok(Ok(tls)) = timeout(deadlines.handshake, acceptor.accept(socket)).await else {
         return;
     };
+    let served = Arc::new(AtomicU32::new(0));
+    let app = app.layer(map_response(move |mut response: Response| {
+        if served.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_REQUESTS {
+            let close = HeaderValue::from_static("close");
+            response.headers_mut().insert(header::CONNECTION, close);
+        }
+        std::future::ready(response)
+    }));
     let _ = http1::Builder::new()
         .timer(TokioTimer::new())
+        // Also bounds how long a kept connection waits for its next request.
         .header_read_timeout(deadlines.header)
         .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
         .await;
@@ -314,40 +430,91 @@ fn cbor(headers: &HeaderMap) -> bool {
     is_cbor && values.all(|value| value == first)
 }
 
+async fn log_request(request: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let proxy = request.extensions().get::<ProxyHeader>();
+    let ip = operational_log::client_ip(request.headers(), proxy.map(|header| &header.0));
+    let response = next.run(request).await;
+    let metrics = response
+        .extensions()
+        .get::<RequestMetrics>()
+        .copied()
+        .unwrap_or_default();
+    operational_log::emit(&metrics.line(
+        response.status(),
+        start,
+        response.body().size_hint().exact(),
+        ip,
+    ));
+    response
+}
+
 /// Map each core outcome to one status code. Refused stays 403 for every
 /// unknown, forbidden, expired or replayed request.
 async fn route(
     State(Routes { queue, body }): State<Routes>,
-    Suffix(suffix): Suffix<String>,
-    headers: HeaderMap,
+    suffix: Result<Suffix<String>, axum::extract::rejection::PathRejection>,
     request: Request,
 ) -> Response {
-    let Some(operation) = Operation::from_suffix(&suffix) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let Ok(Suffix(suffix)) = suffix else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
-    if !cbor(&headers) {
+    let operation = Operation::from_suffix(&suffix);
+    let mut metrics = RequestMetrics {
+        operation,
+        ..RequestMetrics::default()
+    };
+    let mut response = match operation {
+        Some(operation) => dispatch(operation, queue, body, request, &mut metrics).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    };
+    response.extensions_mut().insert(metrics);
+    response
+}
+
+async fn dispatch(
+    operation: Operation,
+    queue: mpsc::Sender<Job>,
+    deadline: Duration,
+    request: Request,
+    metrics: &mut RequestMetrics,
+) -> Response {
+    if !cbor(request.headers()) {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    // The body limit layer still applies: an oversized body gets 413.
-    let body = match timeout(body, Bytes::from_request(request, &())).await {
+    // Rejected or partial bodies have no complete byte count.
+    let body = match timeout(deadline, Bytes::from_request(request, &())).await {
         Ok(Ok(body)) => body,
         Ok(Err(rejection)) => return rejection.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
+    metrics.request_bytes = Some(body.len());
     let (reply, result) = oneshot::channel();
-    let job = Job {
+    if let Err(error) = queue.try_send(Job {
         operation,
         body,
         reply,
-    };
-    if queue.try_send(job).is_err() {
+    }) {
+        metrics.event = Some(match error {
+            mpsc::error::TrySendError::Full(_) => Event::Overloaded,
+            mpsc::error::TrySendError::Closed(_) => Event::Unavailable,
+        });
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     match result.await {
-        Ok(Ok(body)) => ([(header::CONTENT_TYPE, CBOR)], body).into_response(),
-        Ok(Err(hub::Error::Invalid)) => StatusCode::BAD_REQUEST.into_response(),
-        Ok(Err(hub::Error::Refused)) => StatusCode::FORBIDDEN.into_response(),
-        Ok(Err(hub::Error::Entropy | hub::Error::Storage)) | Err(_) => {
+        Ok(Some(Ok(body))) => ([(header::CONTENT_TYPE, CBOR)], body).into_response(),
+        Ok(Some(Err(hub::Error::Invalid))) => StatusCode::BAD_REQUEST.into_response(),
+        Ok(Some(Err(hub::Error::Refused))) => StatusCode::FORBIDDEN.into_response(),
+        Ok(Some(Err(hub::Error::Overloaded))) => {
+            metrics.event = Some(Event::GrantRateLimited);
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Ok(None) => {
+            metrics.event = Some(Event::Fenced);
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Ok(Some(Err(hub::Error::Entropy | hub::Error::Storage))) | Err(_) => {
+            metrics.event = Some(Event::Unavailable);
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }

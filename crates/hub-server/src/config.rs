@@ -4,6 +4,8 @@ use std::{
     time::Duration,
 };
 
+use axum::http::HeaderName;
+
 /// Everything an instance needs. The origin names the public HTTPS endpoint
 /// that proofs bind to; it can differ from the bind address behind NAT.
 #[derive(Debug, Clone)]
@@ -14,6 +16,8 @@ pub struct Config {
     pub private_key: PathBuf,
     pub database: PathBuf,
     pub deadlines: Deadlines,
+    pub control_directory: Option<PathBuf>,
+    pub trusted_proxy: Option<(String, HeaderName)>,
 }
 
 /// Each phase of a connection has its own deadline, so a slow but steady
@@ -40,17 +44,20 @@ impl Default for Deadlines {
     }
 }
 
-pub const USAGE: &str = "usage: newt-hub --origin https://HOST[:PORT] --cert CHAIN.pem \
---key KEY.pem --db HUB.sqlite [--bind ADDRESS:PORT]
+pub const USAGE: &str =
+    "usage: newt-hub [add-a-newt] --origin https://HOST[:PORT] --cert CHAIN.pem \
+--key KEY.pem --db HUB.sqlite [--bind ADDRESS:PORT] [--control-dir DIR] \
+[--proxy-host HOST --proxy-ip-header HEADER]
 
 The default bind address is 127.0.0.1:8443. Pass a LAN address explicitly.";
 
 impl Config {
-    /// Parse `--name value` pairs. Every flag except `--bind` is required.
+    /// Parse `--name value` pairs. Maintenance and proxy trust are opt-in.
     pub fn from_args(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut origin = None;
         let mut bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 8443));
         let (mut certificate, mut private_key, mut database) = (None, None, None);
+        let (mut control_directory, mut proxy_host, mut proxy_ip_header) = (None, None, None);
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
             match flag.as_str() {
@@ -63,9 +70,20 @@ impl Config {
                 "--cert" => certificate = Some(value.into()),
                 "--key" => private_key = Some(value.into()),
                 "--db" => database = Some(value.into()),
+                "--control-dir" => control_directory = Some(value.into()),
+                "--proxy-host" => proxy_host = Some(value),
+                "--proxy-ip-header" => proxy_ip_header = Some(value),
                 _ => return Err(format!("unknown flag {flag}")),
             }
         }
+        let trusted_proxy = match (proxy_host, proxy_ip_header) {
+            (Some(host), Some(header)) if !host.is_empty() => Some((
+                host,
+                HeaderName::try_from(header).map_err(|_| "invalid proxy IP header name")?,
+            )),
+            (None, None) => None,
+            _ => return Err("provide both a proxy host and a valid IP header name".into()),
+        };
         let missing = |flag: &str| format!("{flag} is required");
         Ok(Self {
             origin: origin.ok_or_else(|| missing("--origin"))?,
@@ -74,6 +92,8 @@ impl Config {
             private_key: private_key.ok_or_else(|| missing("--key"))?,
             database: database.ok_or_else(|| missing("--db"))?,
             deadlines: Deadlines::default(),
+            control_directory,
+            trusted_proxy,
         })
     }
 }

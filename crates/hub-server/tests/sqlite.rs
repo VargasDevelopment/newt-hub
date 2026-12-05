@@ -13,8 +13,8 @@ use std::{
 use newt_hub_protocol::hub::{
     self, Hash,
     storage::{
-        Challenge, Collection, Grant, MemoryStorage, Receipt, ReceiptKey, Record, Relay, Scope,
-        Storage, Transaction,
+        Challenge, Collection, Cutover, Grant, MemoryStorage, PendingJoin, Receipt, ReceiptKey,
+        Record, Relay, Scope, Storage, Transaction,
     },
 };
 use newt_hub_server::sqlite::{OpenError, SqliteStorage};
@@ -196,7 +196,7 @@ fn open_refuses_foreign_or_rebound_databases_unchanged() {
         "tagged",
         "PRAGMA application_id = 7; PRAGMA user_version = 1;",
     );
-    for (name, version) in [("older", 1), ("future", 3)] {
+    for (name, version) in [("older", 1), ("future", 7)] {
         setup(
             name,
             &format!(
@@ -264,6 +264,18 @@ fn names_are_paths_and_create_refuses_existing_files() {
     let fresh = dir.0.join("fresh.sqlite");
     drop(SqliteStorage::create(&fresh, ORIGIN).unwrap());
     assert!(SqliteStorage::open(&fresh, ORIGIN).is_ok());
+
+    let missing = dir.0.join("missing.sqlite");
+    assert!(SqliteStorage::open_existing(&missing).is_err());
+    assert!(!missing.exists());
+    assert!(matches!(
+        SqliteStorage::open_existing(&existing),
+        Err(OpenError::Foreign)
+    ));
+    assert_eq!(fs::metadata(&existing).unwrap().len(), 0);
+    assert!(!dir.0.join("existing.sqlite-wal").exists());
+    let (_, origin) = SqliteStorage::open_existing(&fresh).unwrap();
+    assert_eq!(origin, ORIGIN);
 }
 
 /// One script of writes and reads, logged so two stores can be compared.
@@ -302,9 +314,13 @@ fn script<S: Storage>(store: &mut S) -> Vec<String> {
         tx.save_grant([1; 16], device)?;
         tx.save_grant([2; 16], pairing)?;
         Ok(format!(
-            "{:?} {:?}",
+            "{:?} {:?} {} {} {} {}",
             tx.grant(&[1; 16])?,
-            tx.grant(&[2; 16])?
+            tx.grant(&[2; 16])?,
+            tx.has_device_grant(&c1, &[1; 16], &[4; 65])?,
+            tx.has_device_grant(&c1, &[2; 16], &[4; 65])?,
+            tx.has_device_grant(&c1, &[1; 16], &[5; 65])?,
+            tx.has_device_grant(&c2, &[1; 16], &[4; 65])?,
         ))
     }));
     step(store.transaction(|tx| tx.save_grant([1; 16], pairing).map(|()| String::new())));
@@ -424,4 +440,240 @@ fn sqlite_and_memory_stores_agree() {
     assert_eq!(failed, ["Err(Entropy)"]);
     assert!(expected[7].starts_with("Ok(\"266 "), "{}", expected[7]);
     assert_eq!(script(&mut sqlite), expected);
+}
+
+#[test]
+fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
+    let dir = Scratch::new();
+    let path = dir.0.join("cutover.sqlite");
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    let (collection, source, _) = old();
+    let (mut frozen, staged, _) = new();
+    let mut frozen = frozen.take().unwrap();
+    frozen.successors.clear();
+    let source = source.unwrap();
+    let staged = staged.unwrap();
+    let cutover = Cutover { intent: [11; 32], core: [12; 32], fence: [13; 32] };
+    store.transaction(|tx| {
+        tx.save_collection(COLLECTION, collection.unwrap())?;
+        tx.save_record(COLLECTION, BOOK, source.clone())?;
+        tx.save_collection(COLLECTION, frozen)?;
+        tx.save_cutover(COLLECTION, Some(cutover))?;
+        tx.retire(COLLECTION, [7; 16])?;
+        tx.stage_record(COLLECTION, BOOK, staged.clone())
+    }).unwrap();
+    drop(store);
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    store.transaction(|tx| {
+        assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
+        assert!(tx.retired(&COLLECTION, &[7; 16])?);
+        assert_eq!(tx.cutover(&COLLECTION)?, Some(cutover));
+        assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source.clone()));
+        assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged.clone()));
+        Ok(())
+    }).unwrap();
+    drop(store);
+
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch("ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 5;")
+        .unwrap();
+    drop(old);
+
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    store.transaction(|tx| {
+        assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
+        assert_eq!(tx.cutover(&COLLECTION)?, Some(Cutover { fence: cutover.intent, ..cutover }));
+        assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source));
+        assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged));
+        tx.save_cutover(COLLECTION, None)?;
+        assert!(tx.retired(&COLLECTION, &[7; 16])?);
+        assert!(tx.staged_record(&COLLECTION, &BOOK)?.is_none());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn a_v2_database_keeps_its_collection_when_setup_tables_are_added() {
+    let dir = Scratch::new();
+    let path = dir.0.join("old.sqlite");
+    let input = old();
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    store.transaction(|tx| write(tx, input)).unwrap();
+    drop(store);
+    let before = read(&path);
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "DROP TABLE setup_invite; DROP TABLE pending_join; DROP TABLE setup_managed;
+         DROP TABLE cutovers; DROP TABLE retired_devices; DROP TABLE staged_records;
+         DROP TABLE setup_joins;
+         PRAGMA user_version = 2;",
+    )
+    .unwrap();
+    drop(old);
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    store
+        .transaction(|tx| {
+            assert!(tx.setup_collection()?.is_some());
+            assert!(tx.invite()?.is_none());
+            assert!(tx.pending_join()?.is_none());
+            assert!(!tx.has_setup_join(&COLLECTION, b"never")?);
+            Ok(())
+        })
+        .unwrap();
+    assert!(read(&path) == before);
+}
+
+#[test]
+fn a_v4_database_backfills_pending_join_into_setup_joins() {
+    let dir = Scratch::new();
+    let path = dir.0.join("v4.sqlite");
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    let descriptor = b"pending-device-descriptor".to_vec();
+    store
+        .transaction(|tx| {
+            tx.set_pending_join(Some(PendingJoin {
+                collection: COLLECTION,
+                grant: [9; 16],
+                expires: 100,
+                descriptor: descriptor.clone(),
+            }))?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch("DROP TABLE setup_joins; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
+        .unwrap();
+    drop(old);
+    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
+    store
+        .transaction(|tx| {
+            assert!(tx.has_setup_join(&COLLECTION, &descriptor)?);
+            assert!(!tx.has_setup_join(&COLLECTION, b"other")?);
+            tx.clear_setup_join(&COLLECTION, &descriptor)?;
+            assert!(!tx.has_setup_join(&COLLECTION, &descriptor)?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+type LogicalSnapshot = (i64, i64, Vec<(String, String, Option<String>)>, Vec<(String, Vec<String>)>);
+
+fn logical_snapshot(path: &Path) -> LogicalSnapshot {
+    use rusqlite::types::ValueRef;
+
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let app_id: i64 = conn
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .unwrap();
+    let user_version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
+        .unwrap();
+    let schema: Vec<(String, String, Option<String>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut tables = Vec::new();
+    for (kind, name, _) in &schema {
+        if kind != "table" || name.starts_with("sqlite_") {
+            continue;
+        }
+        let mut q = conn.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
+        let cols = q.column_count();
+        let mut rows: Vec<String> = q
+            .query_map([], |row| {
+                let mut parts = Vec::with_capacity(cols);
+                for idx in 0..cols {
+                    let cell = match row.get_ref(idx)? {
+                        ValueRef::Null => "N".into(),
+                        ValueRef::Integer(v) => format!("I:{v}"),
+                        ValueRef::Real(v) => format!("R:{v:?}"),
+                        ValueRef::Text(v) => format!("T:{}", String::from_utf8_lossy(v)),
+                        ValueRef::Blob(v) => {
+                            let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
+                            format!("B:{hex}")
+                        }
+                    };
+                    parts.push(cell);
+                }
+                Ok(parts.join("|"))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows.sort();
+        tables.push((name.clone(), rows));
+    }
+    (app_id, user_version, schema, tables)
+}
+
+#[test]
+fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let dir = Scratch::new();
+    let control_dir = dir.0.join("control");
+    fs::create_dir(&control_dir).unwrap();
+
+    // Case 1: a v4 database in WAL mode is refused before any write with no
+    // migration, schema change or row change.
+    let v4_path = dir.0.join("v4.sqlite");
+    drop(SqliteStorage::open(&v4_path, ORIGIN).unwrap());
+    let conn = rusqlite::Connection::open(&v4_path).unwrap();
+    conn.execute_batch("DROP TABLE setup_joins; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
+        .unwrap();
+    let v4_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert!(v4_mode.eq_ignore_ascii_case("wal"), "{v4_mode}");
+    drop(conn);
+    let v4_before = logical_snapshot(&v4_path);
+    assert_eq!(v4_before.1, 4);
+    let err = newt_hub_server::retire(&control_dir, &v4_path, &"11".repeat(32), &"22".repeat(16))
+        .unwrap_err();
+    assert!(err.to_string().contains("schema version 4"), "{err}");
+    assert_eq!(logical_snapshot(&v4_path), v4_before);
+
+    // Case 2: on a current database in WAL mode, unknown collection,
+    // unknown device and authority refusals roll back with no logical change.
+    let current_path = dir.0.join("current.sqlite");
+    let genesis = support::fixture("genesis");
+    let collection = support::provision(&current_path, ORIGIN, |hub| {
+        hub.install_collection(&genesis).unwrap()
+    });
+    let current_mode: String = rusqlite::Connection::open(&current_path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert!(current_mode.eq_ignore_ascii_case("wal"), "{current_mode}");
+    let current_before = logical_snapshot(&current_path);
+    assert_eq!(current_before.1, 6);
+    let collection_hex = hex(&collection);
+
+    let err_col =
+        newt_hub_server::retire(&control_dir, &current_path, &"aa".repeat(32), &"01".repeat(16))
+            .unwrap_err();
+    assert_eq!(err_col.kind(), io::ErrorKind::NotFound);
+    assert_eq!(logical_snapshot(&current_path), current_before);
+
+    let err_dev =
+        newt_hub_server::retire(&control_dir, &current_path, &collection_hex, &"bb".repeat(16))
+            .unwrap_err();
+    assert_eq!(err_dev.kind(), io::ErrorKind::NotFound);
+    assert_eq!(logical_snapshot(&current_path), current_before);
+
+    let err_auth =
+        newt_hub_server::retire(&control_dir, &current_path, &collection_hex, &"01".repeat(16))
+            .unwrap_err();
+    assert_eq!(err_auth.kind(), io::ErrorKind::InvalidInput);
+    assert!(
+        err_auth
+            .to_string()
+            .contains("refusing to retire the collection authority"),
+        "{err_auth}"
+    );
+    assert_eq!(logical_snapshot(&current_path), current_before);
 }

@@ -7,15 +7,13 @@ use std::{fmt, fs, io, path::Path, time::Duration};
 use newt_hub_protocol::hub::{
     Error, Hash, Id, Result,
     storage::{
-        Challenge, Collection, Grant, Receipt, ReceiptKey, Record, Relay, Scope, Storage,
-        Transaction,
+        Challenge, Collection, Cutover, Grant, Invite, PendingJoin, Receipt, ReceiptKey, Record, Relay,
+        Scope, Source, Storage, Transaction,
     },
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
-// Version 2 adds the wraps table. A version 1 database is refused, not
-// migrated: no Hub ran on one.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 6;
 // "NHUB": marks the file as a Hub database before anything changes it.
 const APPLICATION_ID: i64 = 0x4e48_5542;
 // Matches the core's per-collection receipt bound.
@@ -67,6 +65,42 @@ CREATE TABLE receipts (
 CREATE INDEX receipts_by_collection ON receipts (collection, expires);
 ";
 
+const SETUP_SCHEMA: &str = "
+CREATE TABLE setup_invite (
+    slot INTEGER PRIMARY KEY CHECK (slot = 0), digest BLOB NOT NULL,
+    collection BLOB, expires INTEGER NOT NULL
+) STRICT;
+CREATE TABLE pending_join (
+    slot INTEGER PRIMARY KEY CHECK (slot = 0), collection BLOB NOT NULL,
+    grant_id BLOB NOT NULL, expires INTEGER NOT NULL, descriptor BLOB NOT NULL
+) STRICT;
+CREATE TABLE setup_managed (
+    collection BLOB PRIMARY KEY
+) STRICT;
+";
+
+const CUTOVER_SCHEMA: &str = "
+CREATE TABLE cutovers (
+    collection BLOB PRIMARY KEY, intent BLOB NOT NULL, core BLOB NOT NULL
+) STRICT;
+CREATE TABLE retired_devices (
+    collection BLOB NOT NULL, device BLOB NOT NULL, PRIMARY KEY (collection, device)
+) STRICT;
+CREATE TABLE staged_records (
+    collection BLOB NOT NULL, book BLOB NOT NULL, revision INTEGER NOT NULL,
+    digest BLOB NOT NULL, envelope BLOB NOT NULL, PRIMARY KEY (collection, book)
+) STRICT;
+";
+
+const SETUP_JOIN_HISTORY_SCHEMA: &str = "
+CREATE TABLE setup_joins (
+    collection BLOB NOT NULL, descriptor BLOB NOT NULL,
+    PRIMARY KEY (collection, descriptor)
+) STRICT;
+INSERT OR IGNORE INTO setup_joins (collection, descriptor)
+SELECT collection, descriptor FROM pending_join;
+";
+
 pub struct SqliteStorage {
     connection: Connection,
 }
@@ -78,6 +112,9 @@ pub enum OpenError {
     Sqlite(rusqlite::Error),
     /// Neither empty nor a Hub database of this schema; left unchanged.
     Foreign,
+    /// A Hub database whose schema version does not match the current version
+    /// on a non-migrating open; left unchanged.
+    SchemaVersion(i64),
     /// A Hub database for another origin. Challenges, grants and receipts
     /// are bound to the origin they were issued under.
     Origin(String),
@@ -91,6 +128,10 @@ impl fmt::Display for OpenError {
             Self::Io(error) => write!(f, "{error}"),
             Self::Sqlite(error) => write!(f, "{error}"),
             Self::Foreign => f.write_str("not an empty or Newt Hub database; left unchanged"),
+            Self::SchemaVersion(version) => write!(
+                f,
+                "database schema version {version} is not the current version ({SCHEMA_VERSION}); left unchanged"
+            ),
             Self::Origin(bound) => write!(f, "the database belongs to {bound}"),
             Self::Durability => f.write_str("WAL with synchronous=FULL is unavailable"),
         }
@@ -117,7 +158,7 @@ fn kind(connection: &Connection) -> rusqlite::Result<Kind> {
     let objects: i64 =
         connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
     Ok(match (read("application_id")?, read("user_version")?) {
-        (APPLICATION_ID, SCHEMA_VERSION) => Kind::Hub,
+        (APPLICATION_ID, 2..=SCHEMA_VERSION) => Kind::Hub,
         (0, 0) if objects == 0 => Kind::Empty,
         _ => Kind::Foreign,
     })
@@ -166,14 +207,63 @@ impl SqliteStorage {
         // Check again under the write lock: another process may have
         // initialized the file since.
         let setup = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if check(&setup, origin)? {
+        let new = check(&setup, origin)?;
+        let version = setup.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        if new {
             setup.execute_batch(SCHEMA)?;
             setup.execute("INSERT INTO hub (origin) VALUES (?1)", [origin])?;
             setup.pragma_update(None, "application_id", APPLICATION_ID)?;
+        }
+        if version < 3 {
+            setup.execute_batch(SETUP_SCHEMA)?;
+        }
+        if version < 4 {
+            setup.execute_batch(CUTOVER_SCHEMA)?;
+        }
+        if version < 5 {
+            setup.execute_batch(SETUP_JOIN_HISTORY_SCHEMA)?;
+        }
+        if version < 6 {
+            // An existing fence has no begin challenge saved. Give it its
+            // intent digest as the identifier so it can also be abandoned.
+            setup.execute_batch(
+                "ALTER TABLE cutovers ADD COLUMN fence BLOB;
+                 UPDATE cutovers SET fence = intent;",
+            )?;
             setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         setup.commit()?;
         Ok(Self { connection })
+    }
+
+    /// Open an existing Hub database at the exact current schema version
+    /// without creating, initializing, migrating or changing its journal mode.
+    /// Returns the storage and the origin stored in the database.
+    pub fn open_existing(path: &Path) -> std::result::Result<(Self, String), OpenError> {
+        let path = std::path::absolute(path).map_err(OpenError::Io)?;
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let read = |pragma| connection.pragma_query_value(None, pragma, |row| row.get::<_, i64>(0));
+        let app_id = read("application_id")?;
+        let version = read("user_version")?;
+        if app_id != APPLICATION_ID {
+            return Err(OpenError::Foreign);
+        }
+        if version != SCHEMA_VERSION {
+            return Err(OpenError::SchemaVersion(version));
+        }
+        let origin: String =
+            connection.query_row("SELECT origin FROM hub", [], |row| row.get(0))?;
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        let synchronous: i64 =
+            connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        if synchronous != 2 {
+            return Err(OpenError::Durability);
+        }
+        Ok((Self { connection }, origin))
     }
 
     /// Initialize a new Hub database at `path`, refusing any file that
@@ -221,6 +311,169 @@ fn uint(value: i64) -> Result<u64> {
 }
 
 impl Transaction for SqliteTx<'_> {
+    fn setup_collection(&mut self) -> Result<Option<Hash>> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT id FROM collections LIMIT 2")
+            .map_err(storage)?;
+        let mut rows = stmt.query([]).map_err(storage)?;
+        let first = rows
+            .next()
+            .map_err(storage)?
+            .map(|row| row.get(0))
+            .transpose()
+            .map_err(storage)?;
+        if rows.next().map_err(storage)?.is_some() {
+            return Err(Error::Refused);
+        }
+        Ok(first)
+    }
+
+    fn invite(&mut self) -> Result<Option<Invite>> {
+        let row = self
+            .0
+            .query_row(
+                "SELECT digest, collection, expires FROM setup_invite WHERE slot = 0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        row.map(|(digest, collection, expires)| {
+            Ok(Invite {
+                digest,
+                collection,
+                expires: uint(expires)?,
+            })
+        })
+        .transpose()
+    }
+
+    fn set_invite(&mut self, invite: Option<Invite>) -> Result<()> {
+        if let Some(Invite {
+            digest,
+            collection,
+            expires,
+        }) = invite
+        {
+            self.0
+                .execute(
+                    "INSERT OR REPLACE INTO setup_invite VALUES (0, ?1, ?2, ?3)",
+                    params![digest, collection, int(expires)?],
+                )
+                .map_err(storage)?;
+        } else {
+            self.0
+                .execute("DELETE FROM setup_invite WHERE slot = 0", [])
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    fn pending_join(&mut self) -> Result<Option<PendingJoin>> {
+        let row = self
+            .0
+            .query_row(
+                "SELECT collection, grant_id, expires, descriptor FROM pending_join WHERE slot = 0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        row.map(|(collection, grant, expires, descriptor)| {
+            Ok(PendingJoin {
+                collection,
+                grant,
+                expires: uint(expires)?,
+                descriptor,
+            })
+        })
+        .transpose()
+    }
+
+    fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()> {
+        if let Some(PendingJoin {
+            collection,
+            grant,
+            expires,
+            descriptor,
+        }) = pending
+        {
+            self.0
+                .execute(
+                    "INSERT OR REPLACE INTO pending_join VALUES (0, ?1, ?2, ?3, ?4)",
+                    params![collection, grant, int(expires)?, descriptor],
+                )
+                .map_err(storage)?;
+        } else {
+            self.0
+                .execute("DELETE FROM pending_join WHERE slot = 0", [])
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    fn record_setup_join(&mut self, collection: Hash, descriptor: Vec<u8>) -> Result<()> {
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO setup_joins (collection, descriptor) VALUES (?1, ?2)",
+                params![collection, descriptor],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn has_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<bool> {
+        self.0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM setup_joins WHERE collection = ?1 AND descriptor = ?2)",
+                params![collection, descriptor],
+                |row| row.get(0),
+            )
+            .map_err(storage)
+    }
+
+    fn clear_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<()> {
+        self.0
+            .execute(
+                "DELETE FROM setup_joins WHERE collection = ?1 AND descriptor = ?2",
+                params![collection, descriptor],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn activate_join_grant(&mut self, id: &Id, device: Id) -> Result<()> {
+        let changed = self.0.execute(
+            "UPDATE grants SET scope = ?2, expires = NULL WHERE id = ?1 AND expires IS NOT NULL",
+            params![id, device],
+        ).map_err(storage)?;
+        if changed != 1 {
+            return Err(Error::Storage);
+        }
+        Ok(())
+    }
+
+    fn manage_setup(&mut self, collection: Hash) -> Result<()> {
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO setup_managed VALUES (?1)",
+                [collection],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn setup_managed(&mut self, collection: &Hash) -> Result<bool> {
+        self.0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM setup_managed WHERE collection = ?1)",
+                [collection],
+                |row| row.get(0),
+            )
+            .map_err(storage)
+    }
+
     fn collection(&mut self, id: &Hash) -> Result<Option<Collection>> {
         let Some((genesis, fenced)) = self
             .0
@@ -295,6 +548,22 @@ impl Transaction for SqliteTx<'_> {
                 },
             )
             .transpose()
+    }
+
+    fn has_device_grant(
+        &mut self,
+        collection: &Hash,
+        device: &Id,
+        service_key: &[u8; 65],
+    ) -> Result<bool> {
+        self.0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM grants
+                 WHERE collection = ?1 AND scope = ?2 AND service_key = ?3 AND expires IS NULL)",
+                params![collection, device, service_key],
+                |row| row.get(0),
+            )
+            .map_err(storage)
     }
 
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()> {
@@ -486,6 +755,63 @@ impl Transaction for SqliteTx<'_> {
                 ],
             )
             .map_err(storage)?;
+        Ok(())
+    }
+
+    fn inventory(&mut self, collection: &Hash) -> Result<Vec<Source>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT book, revision, digest FROM records WHERE collection = ?1 ORDER BY book",
+        ).map_err(storage)?;
+        statement.query_map([collection], |row| Ok(Source {
+            book: row.get(0)?, revision: row.get(1)?, digest: row.get(2)?,
+        })).and_then(Iterator::collect).map_err(storage)
+    }
+
+    fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>> {
+        self.0.query_row(
+            "SELECT intent, core, fence FROM cutovers WHERE collection = ?1", [collection],
+            |row| Ok(Cutover { intent: row.get(0)?, core: row.get(1)?, fence: row.get(2)? }),
+        ).optional().map_err(storage)
+    }
+
+    fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()> {
+        if let Some(row) = cutover {
+            self.0.execute(
+                "INSERT INTO cutovers (collection, intent, core, fence) VALUES (?1, ?2, ?3, ?4)",
+                params![collection, row.intent, row.core, row.fence],
+            ).map_err(storage)?;
+        } else {
+            self.0.execute("DELETE FROM staged_records WHERE collection = ?1", [collection]).map_err(storage)?;
+            self.0.execute("DELETE FROM cutovers WHERE collection = ?1", [collection]).map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    fn retired(&mut self, collection: &Hash, device: &Id) -> Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM retired_devices WHERE collection = ?1 AND device = ?2)",
+            params![collection, device], |row| row.get(0),
+        ).map_err(storage)
+    }
+
+    fn retire(&mut self, collection: Hash, device: Id) -> Result<()> {
+        self.0.execute("INSERT OR IGNORE INTO retired_devices VALUES (?1, ?2)", params![collection, device])
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn staged_record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>> {
+        self.0.query_row(
+            "SELECT revision, digest, envelope FROM staged_records WHERE collection = ?1 AND book = ?2",
+            params![collection, book],
+            |row| Ok(Record { revision: row.get(0)?, digest: row.get(1)?, envelope: row.get(2)? }),
+        ).optional().map_err(storage)
+    }
+
+    fn stage_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()> {
+        self.0.execute("INSERT OR REPLACE INTO staged_records VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![collection, book, record.revision, record.digest, record.envelope],
+        ).map_err(storage)?;
         Ok(())
     }
 

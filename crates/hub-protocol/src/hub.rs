@@ -3,38 +3,41 @@
 //! transactional storage and entropy.
 
 pub mod client;
+mod cutover;
 pub mod pairing;
 mod request;
+mod roster_cache;
+mod setup;
 pub mod storage;
 pub mod sync;
 
 use std::{string::String, vec, vec::Vec};
 
 use crate::{
-    Encoder,
+    Decoder, Encoder,
     crypto::sha256,
     roster::{P256, VerifiedRoster},
     verify::{p256_point, p256_prehash},
-    wire::{Codec, Form, Name, V1Bounds, next_revision, origin_host},
+    wire::{Codec, Fault, Form, MAX_ORIGIN, Name, V1Bounds, next_revision, origin_host},
 };
 
+pub use crate::client::{Hash, Id, Operation};
+pub use cutover::RetireError;
 use request::{Request, Signed};
+use roster_cache::RosterCache;
 use storage::{
     Challenge, Collection, Grant, Receipt, ReceiptKey, Record, Relay, Scope, Storage, Transaction,
 };
 
-pub type Id = [u8; 16];
-pub type Hash = [u8; 32];
 pub type Result<T> = core::result::Result<T, Error>;
 
 pub const MAX_BODY: usize = 64 * 1024;
 pub const CHALLENGE_TTL: u64 = 60;
 pub const RELAY_TTL: u64 = 10 * 60;
 const RECEIPT_TTL: u64 = 24 * 60 * 60;
-const MAX_RECORDS: usize = 200;
-const RELAY_STEPS: u64 = 11;
-pub const MAX_RELAY_MESSAGE: usize = 2048;
-const MAX_ORIGIN: usize = 267;
+const MAX_RECORDS: usize = crate::wire::MAX_ROTATION_ROWS;
+use crate::client::pairing::LAST_STEP as RELAY_STEPS;
+pub use crate::client::pairing::MAX_MESSAGE as MAX_RELAY_MESSAGE;
 
 /// Refused covers unknown, forbidden, expired and replayed requests alike, so
 /// a caller learns nothing about scopes it does not hold.
@@ -42,6 +45,7 @@ const MAX_ORIGIN: usize = 267;
 pub enum Error {
     Invalid,
     Refused,
+    Overloaded,
     Entropy,
     Storage,
 }
@@ -52,51 +56,18 @@ impl From<crate::Error> for Error {
     }
 }
 
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Form(_) => Self::Invalid,
+            Fault::Unavailable => Self::Storage,
+        }
+    }
+}
+
 pub trait Entropy {
     /// Fill the whole buffer from a cryptographic RNG or fail.
     fn fill(&mut self, output: &mut [u8]) -> Result<()>;
-}
-
-#[repr(u64)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Operation {
-    Challenge = 1,
-    Relay = 3,
-    RosterRead = 4,
-    RosterCommit = 5,
-    WrapRead = 6,
-    RecordRead = 7,
-    RecordCas = 8,
-    MutationStatus = 12,
-    RosterList = 17,
-}
-
-const ROUTES: [(Operation, &str); 9] = [
-    (Operation::Challenge, "challenge"),
-    (Operation::Relay, "pairing/relay"),
-    (Operation::RosterRead, "roster/read"),
-    (Operation::RosterCommit, "roster/commit"),
-    (Operation::WrapRead, "wrap/read"),
-    (Operation::RecordRead, "record/read"),
-    (Operation::RecordCas, "record/cas"),
-    (Operation::MutationStatus, "mutation/status"),
-    (Operation::RosterList, "roster/list"),
-];
-
-impl Operation {
-    /// The route under `/v1/`.
-    pub fn suffix(self) -> &'static str {
-        ROUTES
-            .iter()
-            .find_map(|&(operation, suffix)| (operation == self).then_some(suffix))
-            .unwrap_or_default()
-    }
-
-    pub fn from_suffix(suffix: &str) -> Option<Self> {
-        ROUTES
-            .iter()
-            .find_map(|&(operation, route)| (route == suffix).then_some(operation))
-    }
 }
 
 /// Whether a Hub can serve `origin`: a canonical `https://host[:port]`.
@@ -108,6 +79,7 @@ pub struct Hub<S, E> {
     origin: String,
     storage: S,
     entropy: E,
+    rosters: RosterCache,
 }
 
 impl<S: Storage, E: Entropy> Hub<S, E> {
@@ -119,6 +91,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             origin: origin.into(),
             storage,
             entropy,
+            rosters: RosterCache::default(),
         })
     }
 
@@ -165,7 +138,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         service_key: [u8; 65],
         now: u64,
     ) -> Result<Id> {
-        if !p256_point(&service_key) {
+        if p256_point(&service_key) != Ok(true) {
             return Err(Error::Invalid);
         }
         let entropy = &mut self.entropy;
@@ -182,27 +155,30 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
 
     /// Serve one routed POST body at trusted server time `now` (seconds).
     pub fn handle(&mut self, operation: Operation, body: &[u8], now: u64) -> Result<Vec<u8>> {
+        self.handle_with_failed_proof(operation, body, now, |_| {})
+    }
+
+    /// Report an invalid proof against a live challenge so the transport can
+    /// charge its in-memory grant budget without writing to storage.
+    pub fn handle_with_failed_proof(
+        &mut self,
+        operation: Operation,
+        body: &[u8],
+        now: u64,
+        failed_proof: impl FnOnce(Id),
+    ) -> Result<Vec<u8>> {
         if body.len() > MAX_BODY {
             return Err(Error::Invalid);
         }
+        if matches!(operation, Operation::SetupFirst | Operation::SetupJoin) {
+            return self.redeem(operation == Operation::SetupFirst, body, now);
+        }
         if operation == Operation::Challenge {
-            let id = request::challenge(body)?;
-            let entropy = &mut self.entropy;
-            return self.storage.transaction(|tx| {
-                let grant = tx.grant(&id)?.ok_or(Error::Refused)?;
-                access(tx, &grant, now)?;
-                let mut nonce = [0; 32];
-                entropy.fill(&mut nonce)?;
-                let expires = now.checked_add(CHALLENGE_TTL).ok_or(Error::Invalid)?;
-                tx.save_challenge(id, Some(Challenge { nonce, expires }))?;
-                encode(35, |out| {
-                    out.array(1)?;
-                    out.bytes(&nonce)
-                })
-            });
+            return self.handle_challenge(body, now, |_| true);
         }
         let signed = Signed::decode(operation, body)?;
         let origin = self.origin.as_str();
+        let rosters = &mut self.rosters;
         self.storage.transaction(|tx| {
             let grant = tx.grant(&signed.grant)?.ok_or(Error::Refused)?;
             let challenge = tx.challenge(&signed.grant)?.ok_or(Error::Refused)?;
@@ -219,6 +195,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 &request,
             )?;
             if !p256_prehash(&grant.service_key, &sha256(&proof), &signed.signature) {
+                failed_proof(signed.grant);
                 return Err(Error::Refused);
             }
             tx.save_challenge(signed.grant, None)?;
@@ -228,11 +205,41 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 request,
             };
             // A refusal after a valid proof still commits the consumed challenge.
-            match serve(tx, origin, now, key, &grant, signed.request) {
+            match serve(tx, rosters, origin, now, key, &grant, signed) {
                 Err(Error::Refused) => Ok(Err(Error::Refused)),
                 result => result.map(Ok),
             }
         })?
+    }
+
+    /// Issue a nonce, calling the transport's admission check only for a
+    /// known grant eligible for a challenge, before touching the nonce row.
+    pub fn handle_challenge(
+        &mut self,
+        body: &[u8],
+        now: u64,
+        admit: impl FnOnce(Id) -> bool,
+    ) -> Result<Vec<u8>> {
+        let id = request::challenge(body)?;
+        let entropy = &mut self.entropy;
+        self.storage.transaction(|tx| {
+            let grant = tx.grant(&id)?.ok_or(Error::Refused)?;
+            check_not_retired(tx, &grant)?;
+            if matches!(grant.scope, Scope::Pairing { expires, .. } if expires <= now) {
+                return Err(Error::Refused);
+            }
+            if !admit(id) {
+                return Err(Error::Overloaded);
+            }
+            let mut nonce = [0; 32];
+            entropy.fill(&mut nonce)?;
+            let expires = now.checked_add(CHALLENGE_TTL).ok_or(Error::Invalid)?;
+            tx.save_challenge(id, Some(Challenge { nonce, expires }))?;
+            encode(35, |out| {
+                out.array(1)?;
+                out.bytes(&nonce)
+            })
+        })
     }
 }
 
@@ -257,21 +264,36 @@ fn save_grant<E: Entropy>(
 }
 
 /// What an active grant may reach right now.
-enum Access {
+enum Access<'a> {
     Device {
         device: Id,
         authority: bool,
         collection: Collection,
-        chain: Vec<VerifiedRoster>,
+        chain: &'a [VerifiedRoster],
     },
     Pairing(Id),
 }
 
-fn access(tx: &mut impl Transaction, grant: &Grant, now: u64) -> Result<Access> {
+fn check_not_retired(tx: &mut impl Transaction, grant: &Grant) -> Result<()> {
+    if let Scope::Device(device) = grant.scope {
+        if tx.retired(&grant.collection, &device)? {
+            return Err(Error::Refused);
+        }
+    }
+    Ok(())
+}
+
+fn access<'a>(
+    tx: &mut impl Transaction,
+    rosters: &'a mut RosterCache,
+    grant: &Grant,
+    now: u64,
+) -> Result<Access<'a>> {
+    check_not_retired(tx, grant)?;
     match grant.scope {
         Scope::Device(device) => {
             let collection = tx.collection(&grant.collection)?.ok_or(Error::Refused)?;
-            let chain = verify_chain(&grant.collection, &collection)?;
+            let chain = rosters.verified(grant.collection, &collection)?;
             let head = chain.last().ok_or(Error::Storage)?;
             let authority = match head.device_service(&device) {
                 Some((key, authority)) if key == grant.service_key => authority,
@@ -305,13 +327,15 @@ fn unfenced(tx: &mut impl Transaction, collection: &Hash) -> Result<()> {
 
 fn serve(
     tx: &mut impl Transaction,
+    rosters: &mut RosterCache,
     origin: &str,
     now: u64,
     key: ReceiptKey,
     grant: &Grant,
-    request: Request<'_>,
+    signed: Signed<'_>,
 ) -> Result<Vec<u8>> {
-    match (access(tx, grant, now)?, request) {
+    match (access(tx, rosters, grant, now)?, signed.request) {
+        (_, Request::SetupReconcile) => encode(34, |out| out.bytes(&grant.collection)),
         (
             Access::Pairing(granted),
             Request::Relay {
@@ -320,20 +344,39 @@ fn serve(
                 message,
             },
         ) if granted == attempt => relay(tx, grant.collection, true, attempt, step, message, now),
+        (Access::Pairing(granted), Request::PairingCancel(attempt)) if granted == attempt => {
+            setup::cancel(tx, grant.collection, attempt, now)
+        }
         (Access::Pairing(_), _) => Err(Error::Refused),
         (
-            Access::Device { collection, .. },
+            Access::Device {
+                authority,
+                collection,
+                ..
+            },
             Request::Relay {
                 attempt,
                 step,
                 message,
             },
         ) => {
-            if collection.fenced {
+            if collection.fenced || (!authority && tx.setup_managed(&grant.collection)?) {
                 return Err(Error::Refused);
             }
             relay(tx, grant.collection, false, attempt, step, message, now)
         }
+        (
+            Access::Device {
+                authority: true, ..
+            },
+            Request::PairingCancel(attempt),
+        ) => setup::cancel(tx, grant.collection, attempt, now),
+        (
+            Access::Device {
+                authority: true, ..
+            },
+            Request::PairingPending,
+        ) => setup::pending(tx, grant.collection, now),
         (
             Access::Device {
                 device,
@@ -348,10 +391,11 @@ fn serve(
             key,
             scope: grant.collection,
             service_key: grant.service_key,
+            challenge: signed.challenge,
             device,
             authority,
             collection: &collection,
-            chain: &chain,
+            chain,
         }
         .dispatch(tx, request),
     }
@@ -388,6 +432,14 @@ fn relay(
             None => Ok(vec![0xf6]),
         };
     };
+    if joiner
+        && step == 2
+        && let Some(pending) = tx
+            .pending_join()?
+            .filter(|join| join.collection == collection && join.grant == attempt)
+    {
+        setup::check_hello(&pending, message)?;
+    }
     if step.is_multiple_of(2) != joiner {
         return Err(Error::Refused);
     }
@@ -417,6 +469,7 @@ struct Context<'a> {
     key: ReceiptKey,
     scope: Hash,
     service_key: [u8; 65],
+    challenge: Hash,
     device: Id,
     authority: bool,
     collection: &'a Collection,
@@ -428,7 +481,10 @@ impl Context<'_> {
         let head = self.chain.last().ok_or(Error::Storage)?;
         let current = head.checkpoint();
         match request {
-            Request::Relay { .. } => Err(Error::Refused),
+            Request::Relay { .. }
+            | Request::PairingPending
+            | Request::PairingCancel(_)
+            | Request::SetupReconcile => Err(Error::Refused),
             Request::RosterRead(after) => {
                 let from = match after {
                     None => 0,
@@ -532,29 +588,55 @@ impl Context<'_> {
                 state
                     .verify_issued(wraps.iter().copied())
                     .map_err(|_| Error::Refused)?;
-                // A refusal still commits this transaction for the consumed
-                // challenge, so the wraps are saved only with their head.
-                for wrap in wraps {
-                    let header = codec().decode(Form::Wrap, wrap)?.field(0)?;
-                    let recipient = fixed(header.view(Form::WrapHeader).field(5)?)?;
-                    tx.save_wrap(self.scope, next.head, recipient, wrap.into())?;
+                for device in state.device_ids() {
+                    let (service_key, is_authority) =
+                        state.device_service(device).ok_or(Error::Storage)?;
+                    if (is_authority || head.device_service(device).is_none())
+                        && tx.retired(&self.scope, device)?
+                    {
+                        return Err(Error::Refused);
+                    }
+                    if is_authority && !tx.has_device_grant(&self.scope, device, &service_key)? {
+                        return Err(Error::Refused);
+                    }
                 }
-                // Keep each recipient's current wrap, a carried one under the
-                // head that issued it, and release the wraps this head replaces.
-                for (recipient, version) in head.superseded(&state) {
-                    let issuing = usize::try_from(version)
-                        .ok()
-                        .and_then(|index| self.chain.get(index))
-                        .ok_or(Error::Storage)?
-                        .checkpoint()
-                        .head;
-                    tx.delete_wrap(&self.scope, &issuing, &recipient)?;
+                // A live pending join for the added device requires verified
+                // step-11 evidence before commit. Without a live promotion, a
+                // setup-managed add is accepted only for a device that
+                // redeemed a setup join for this collection (expired,
+                // cancelled or replaced), never for an unpaired device.
+                let promotion = setup::promotion(tx, head, &state, self.now)?;
+                let decoded = codec().decode(Form::SignedSuccessor, signed)?;
+                let core = decoded
+                    .field(0)?
+                    .view(Form::SignedBody)
+                    .field(0)?
+                    .view(Form::Core);
+                let added = if core.field(4)?.uint()? == 1 && tx.setup_managed(&self.scope)? {
+                    let descriptor = setup::added_device(head, &core)?;
+                    if promotion.is_none() && !tx.has_setup_join(&self.scope, descriptor)? {
+                        return Err(Error::Refused);
+                    }
+                    Some(descriptor)
+                } else {
+                    None
+                };
+                self.publish(tx, head, &state, signed, wraps, false)?;
+                if let Some((grant, device)) = promotion {
+                    tx.activate_join_grant(&grant, device)?;
+                    tx.set_pending_join(None)?;
                 }
-                let mut collection = self.collection.clone();
-                collection.successors.push(signed.into());
-                tx.save_collection(self.scope, collection)?;
+                if let Some(descriptor) = added {
+                    tx.clear_setup_join(&self.scope, descriptor)?;
+                }
                 self.remember(tx, current.epoch, Some(next.head))
             }
+            Request::CutoverBegin(intent, signature, max_sources) =>
+                self.cutover_begin(tx, head, intent, &signature, max_sources),
+            Request::CutoverStage(intent, envelope) => self.cutover_stage(tx, current, &intent, envelope),
+            Request::CutoverCommit(intent, signed, wraps) => self.cutover_commit(tx, head, &intent, signed, wraps),
+            Request::CutoverAbort(intent, fence, signature) =>
+                self.cutover_abort(tx, head, &intent, &fence, &signature),
             Request::RecordCas(base, envelope) => {
                 self.record_cas(tx, current.epoch, base, envelope)
             }
@@ -575,6 +657,29 @@ impl Context<'_> {
                 self.encode_receipt(&key, receipt)
             }
         }
+    }
+
+    fn publish(
+        &self, tx: &mut impl Transaction, parent: &VerifiedRoster, state: &VerifiedRoster,
+        signed: &[u8], wraps: Vec<&[u8]>, fenced: bool,
+    ) -> Result<()> {
+        let next = state.checkpoint();
+        for wrap in wraps {
+            let header = codec().decode(Form::Wrap, wrap)?.field(0)?;
+            let recipient = fixed(header.view(Form::WrapHeader).field(5)?)?;
+            tx.save_wrap(self.scope, next.head, recipient, wrap.into())?;
+        }
+        // A carried wrap stays under its issuing head. Retire only those
+        // that the new head no longer commits to.
+        for (recipient, version) in parent.superseded(state) {
+            let issuing = usize::try_from(version).ok().and_then(|index| self.chain.get(index))
+                .ok_or(Error::Storage)?.checkpoint().head;
+            tx.delete_wrap(&self.scope, &issuing, &recipient)?;
+        }
+        let mut collection = self.collection.clone();
+        collection.successors.push(signed.into());
+        collection.fenced = fenced;
+        tx.save_collection(self.scope, collection)
     }
 
     /// SPEC-REPLAY-1: fence, current epoch, a same-epoch writer head in the
@@ -724,18 +829,16 @@ pub fn service_proof(
     challenge: &Hash,
     request_digest: &Hash,
 ) -> Result<Vec<u8>> {
-    encode_form(Form::ServiceProof, 512, |out| {
-        out.array(9)?;
-        out.uint(31)?;
-        out.uint(1)?;
-        out.uint(1)?;
-        out.text(origin)?;
-        out.bytes(grant)?;
-        out.bytes(collection)?;
-        out.uint(operation as u64)?;
-        out.bytes(challenge)?;
-        out.bytes(request_digest)
-    })
+    let service = crate::client::Service {
+        origin,
+        grant,
+        collection,
+    };
+    let mut out = vec![0; 512];
+    let proof =
+        crate::client::service_proof(&service, operation, challenge, request_digest, &mut out)
+            .map_err(|_| Error::Invalid)?;
+    Ok(proof.into())
 }
 
 /// States after genesis and after each stored successor, in order.

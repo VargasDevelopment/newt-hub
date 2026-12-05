@@ -42,6 +42,8 @@ struct Provisioned {
 /// with its own device grant, then start the instance on loopback.
 fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
     Config {
+        control_directory: None,
+        trusted_proxy: None,
         origin: origin.into(),
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.join(format!("{host}.pem")),
@@ -70,6 +72,35 @@ fn start(dir: &Path, hub: (&str, &str)) -> Provisioned {
         a,
         o,
     }
+}
+
+#[test]
+fn an_expired_pairing_grant_gets_403_at_challenge() {
+    use newt_hub_protocol::hub::storage::{Grant, Scope, Storage, Transaction};
+    use newt_hub_server::sqlite::SqliteStorage;
+
+    let dir = Scratch::new();
+    let (origin, host) = HUB_A;
+    certificates(&dir.0, &[host]);
+    let config = config(&dir.0, HUB_A);
+    let mut store = SqliteStorage::open(&config.database, origin).unwrap();
+    let grant = [0x35; 16];
+    store.transaction(|tx| {
+        tx.save_grant(grant, Grant {
+            collection: [0x36; 32],
+            service_key: [0; 65],
+            scope: Scope::Pairing { attempt: grant, expires: 1 },
+        })
+    }).unwrap();
+    drop(store);
+
+    let instance = Instance::start(&config).unwrap();
+    let mut net = Https::new(instance.address(), host, &dir.0.join("ca.pem"));
+    let body = [&[0x81, 0x50][..], &grant].concat();
+    assert_eq!(
+        net.send("challenge", &["application/cbor"], body).unwrap(),
+        (StatusCode::FORBIDDEN, Vec::new()),
+    );
 }
 
 // TEST-S4-01. The same client and transport code serves two independent
@@ -255,6 +286,56 @@ fn https_trust_and_refusals_fail_closed() {
     assert_eq!(net.pauses, [1, 2, 4]);
 }
 
+// A connection carries no identity: two grants of two collections take turns
+// on one, with their challenges open at once, and each request is answered
+// for its own grant only.
+#[test]
+fn a_kept_connection_authorizes_each_request() {
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HUB_A.1]);
+    let (origin, host) = HUB_A;
+    let served = start(&dir.0, HUB_A);
+    let trust = ca_trust(host);
+    let client = |grant, collection, scalar| {
+        Client::new(origin, &trust, grant, collection, Key::new(scalar)).unwrap()
+    };
+    let a = client(served.a, served.collection, 2);
+    let o = client(served.o, served.other, 72);
+    let mut net = Https::new(served.instance.address(), host, &dir.0.join("ca.pem"));
+    net.keep = true;
+    let sealed = seal(state(&fixture("genesis"), &[]), [5; 16], 0x5a);
+    let request = client::record_cas(None, &sealed).unwrap();
+    assert_eq!(
+        a.mutate(&mut net, Operation::RecordCas, &request),
+        Ok(Outcome::Committed(sha256(&sealed)))
+    );
+    let read = client::record_read(&[5; 16]);
+    let [for_a, for_o] = [&a, &o].map(|client| {
+        let mut unsent = Unsent(&mut net, None);
+        assert!(
+            client
+                .call(&mut unsent, Operation::RecordRead, &read)
+                .is_err()
+        );
+        unsent.1.unwrap()
+    });
+    let mut send = |body: &[u8]| {
+        net.send("record/read", &["application/cbor"], body.to_vec())
+            .unwrap()
+    };
+    let refused = (StatusCode::FORBIDDEN, Vec::new());
+    assert_eq!(send(&for_o), (StatusCode::OK, vec![0xf6]));
+    assert_eq!(send(&for_a), (StatusCode::OK, sealed));
+    assert_eq!(send(&for_a), refused, "a replay after its own reply");
+    // A's grant with another device's key, right after A was answered.
+    let forged = client(served.a, served.collection, 72);
+    assert_eq!(
+        forged.call(&mut net, Operation::RecordRead, &read),
+        Err(client::Error::Refused)
+    );
+    assert_eq!(net.opened, 1);
+}
+
 // Two connections send the same signed request at once: the challenge is
 // consumed by exactly one. Two grants race first writes of one book from
 // their own connections: exactly one commits and the other conflicts.
@@ -385,4 +466,288 @@ fn failed_starts_leave_no_database() {
     }
     assert!(Instance::start(&good).is_ok());
     assert!(good.database.exists());
+}
+
+#[test]
+fn official_setup_file_names_the_ca_profile_instead_of_the_private_listener_pin() {
+    let dir = Scratch::new();
+    let config = config(&dir.0, ("https://hub.readnewt.com", "hub.readnewt.com"));
+    drop(newt_hub_server::sqlite::SqliteStorage::create(&config.database, &config.origin).unwrap());
+    let setup = dir.0.join("newt-sync.txt");
+    newt_hub_server::add_a_newt(&config, &setup).unwrap();
+    let text = std::fs::read_to_string(setup).unwrap();
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(&lines[..4], &["newt-sync 1", "first", "https://hub.readnewt.com", "ca"]);
+    assert_eq!(lines[4].len(), 64);
+}
+
+#[test]
+fn a_first_file_claims_one_empty_collection_across_concurrent_https_requests() {
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HUB_A.1]);
+    let config = config(&dir.0, HUB_A);
+    let instance = Instance::start(&config).unwrap();
+    let address = instance.address();
+    let setup = dir.0.join("newt-sync.txt");
+    newt_hub_server::add_a_newt(&config, &setup).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&setup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(newt_hub_server::add_a_newt(&config, &setup).is_err());
+    let text = std::fs::read_to_string(&setup).unwrap();
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(&lines[..3], &["newt-sync 1", "first", HUB_A.0]);
+    assert_eq!(lines[3].len(), 64);
+    let token =
+        std::array::from_fn(|i| u8::from_str_radix(&lines[4][2 * i..2 * i + 2], 16).unwrap());
+    let ca = dir.0.join("ca.pem");
+    let start = Barrier::new(2);
+    let results = thread::scope(|scope| {
+        let claim = |n, fixture_name| {
+            let mut net = Https::new(address, HUB_A.1, &ca);
+            let genesis = fixture(fixture_name);
+            let mut scratch = [0; 512];
+            let request =
+                newt_hub_protocol::client::setup_request(&token, &[n; 16], &genesis, &mut scratch)
+                    .unwrap();
+            start.wait();
+            net.send("setup/first", &["application/cbor"], request.to_vec())
+                .unwrap()
+                .0
+        };
+        let a = scope.spawn(move || claim(20, "genesis"));
+        let b = scope.spawn(move || claim(21, "other-genesis"));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|&&status| status == StatusCode::OK)
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|&&status| status == StatusCode::FORBIDDEN)
+            .count(),
+        1
+    );
+
+    let join = dir.0.join("join.txt");
+    newt_hub_server::add_a_newt(&config, &join).unwrap();
+    let text = std::fs::read_to_string(join).unwrap();
+    assert_eq!(text.lines().nth(1), Some("join"));
+}
+
+#[test]
+fn local_control_fences_setup_and_sync_on_a_running_hub() {
+    use std::{fs, process::Command};
+
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HUB_A.1]);
+    let mut config = config(&dir.0, HUB_A);
+    let control_dir = dir.0.join("control");
+    fs::create_dir(&control_dir).unwrap();
+    config.control_directory = Some(control_dir.clone());
+    let (collection, grant) = provision(&config.database, HUB_A.0, |hub| {
+        let collection = hub.install_collection(&fixture("genesis")).unwrap();
+        (collection, hub.issue_grant(collection, A).unwrap())
+    });
+    let instance = Instance::start(&config).unwrap();
+    let mut net = Https::new(instance.address(), HUB_A.1, &dir.0.join("ca.pem"));
+    let challenge = [0x81, 0x50].into_iter().chain(grant).collect::<Vec<_>>();
+    let post = |net: &mut Https, op, bytes: &[u8]| {
+        net.send(op, &["application/cbor"], bytes.to_vec())
+            .unwrap()
+            .0
+    };
+    let command = |command, expected: &[u8]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_newt-hub"))
+            .args(["control", command])
+            .arg(&control_dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected);
+    };
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(post(&mut net, "challenge", &challenge), unavailable);
+    command("pause-enrollment", b"closed\n");
+    assert_eq!(post(&mut net, "challenge", &challenge), unavailable);
+
+    command("open", b"open\n");
+    let invite = dir.0.join("newt-sync.txt");
+    assert!(newt_hub_server::add_a_newt(&config, &invite).is_ok());
+    assert_eq!(post(&mut net, "challenge", &challenge), StatusCode::OK);
+    assert_eq!(post(&mut net, "setup/first", &[]), StatusCode::BAD_REQUEST);
+
+    command("pause-enrollment", b"sync-only\n");
+    assert_eq!(post(&mut net, "setup/first", &[]), unavailable);
+    assert_eq!(post(&mut net, "setup/join", &[]), unavailable);
+    assert!(newt_hub_server::add_a_newt(&config, &dir.0.join("second")).is_err());
+    assert!(!dir.0.join("second").exists());
+    assert_eq!(post(&mut net, "challenge", &challenge), StatusCode::OK);
+    let reader = Client::new(HUB_A.0, &ca_trust(HUB_A.1), grant, collection, Key::new(2)).unwrap();
+    assert_eq!(
+        reader.call(
+            &mut net,
+            Operation::RecordRead,
+            &client::record_read(&[5; 16])
+        ),
+        Ok(vec![0xf6])
+    );
+
+    command("suspend-sync", b"closed\n");
+    assert_eq!(post(&mut net, "record/read", &[]), unavailable);
+    command("resume-sync", b"sync-only\n");
+    assert_eq!(post(&mut net, "challenge", &challenge), StatusCode::OK);
+    fs::write(control_dir.join("mode"), b"open\ninvalid").unwrap();
+    assert_eq!(post(&mut net, "challenge", &challenge), unavailable);
+    drop(instance);
+    let restarted = Instance::start(&config).unwrap();
+    let mut net = Https::new(restarted.address(), HUB_A.1, &dir.0.join("ca.pem"));
+    assert_eq!(
+        net.send("challenge", &["application/cbor"], challenge)
+            .unwrap()
+            .0,
+        unavailable
+    );
+}
+
+#[test]
+fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() {
+    use std::{fs, process::Command};
+
+    use newt_hub_protocol::hub::storage::{Storage, Transaction};
+
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HUB_A.1]);
+    let mut config = config(&dir.0, HUB_A);
+    let control_dir = dir.0.join("control");
+    fs::create_dir(&control_dir).unwrap();
+    config.control_directory = Some(control_dir.clone());
+    let genesis = fixture("genesis");
+    let first_add = fixture("first-add");
+    let added = state(&genesis, &["first-add"]);
+    let (collection, grant_a) = provision(&config.database, HUB_A.0, |hub| {
+        let collection = hub.install_collection(&genesis).unwrap();
+        (collection, hub.issue_grant(collection, A).unwrap())
+    });
+    let instance = Instance::start(&config).unwrap();
+    let mut net = Https::new(instance.address(), HUB_A.1, &dir.0.join("ca.pem"));
+    let trust = ca_trust(HUB_A.1);
+    let run_control = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_newt-hub"))
+            .arg("control")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let control_path = control_dir.to_str().unwrap();
+    let db_path = config.database.to_str().unwrap();
+    assert!(run_control(&["resume-sync", control_path]).status.success());
+
+    let a = Client::new(HUB_A.0, &trust, grant_a, collection, Key::new(2)).unwrap();
+    assert_eq!(
+        a.mutate(
+            &mut net,
+            Operation::RosterCommit,
+            &client::roster_commit(&first_add, &[fixture("first-wrap")]).unwrap()
+        ),
+        Ok(Outcome::Committed(added.head))
+    );
+    let grant_b = provision(&config.database, HUB_A.0, |hub| {
+        hub.issue_grant(collection, B).unwrap()
+    });
+    let b = Client::new(HUB_A.0, &trust, grant_b, collection, Key::new(4)).unwrap();
+    let read = client::record_read(&[5; 16]);
+    assert_eq!(b.call(&mut net, Operation::RecordRead, &read), Ok(vec![0xf6]));
+
+    // Obtain a live challenge and signed request for B before retiring it.
+    let pre_signed = {
+        let mut unsent = Unsent(&mut net, None);
+        assert!(b.call(&mut unsent, Operation::RecordRead, &read).is_err());
+        unsent.1.unwrap()
+    };
+
+    let collection_hex = hex(&collection);
+    let b_hex = hex(&B);
+    let missing_db = dir.0.join("missing.sqlite");
+    assert_eq!(run_control(&["retire", &collection_hex]).status.code(), Some(2));
+    assert!(!run_control(&["retire", "not-hex", &b_hex, db_path, control_path]).status.success());
+    let missing = run_control(&[
+        "retire",
+        &collection_hex,
+        &b_hex,
+        missing_db.to_str().unwrap(),
+        control_path,
+    ]);
+    assert!(!missing.status.success());
+    assert!(!missing_db.exists(), "retire must never create a new DB");
+    let bad_collection = run_control(&["retire", &"aa".repeat(32), &b_hex, db_path, control_path]);
+    assert!(!bad_collection.status.success());
+    assert!(String::from_utf8_lossy(&bad_collection.stderr).contains("unknown collection"));
+    let bad_device = run_control(&["retire", &collection_hex, &"bb".repeat(16), db_path, control_path]);
+    assert!(!bad_device.status.success());
+    assert!(String::from_utf8_lossy(&bad_device.stderr).contains("unknown device"));
+    let a_hex = hex(&A);
+    let authority = run_control(&["retire", &collection_hex, &a_hex, db_path, control_path]);
+    assert!(!authority.status.success());
+    assert!(
+        String::from_utf8_lossy(&authority.stderr)
+            .contains("refusing to retire the collection authority")
+    );
+
+    // Retire B inside the control fence; second run (uppercase hex) is idempotent.
+    let first = run_control(&["retire", &collection_hex, &b_hex, db_path, control_path]);
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert_eq!(first.stdout, b"retired\n");
+    let second = run_control(&[
+        "retire",
+        &collection_hex.to_uppercase(),
+        &b_hex.to_uppercase(),
+        db_path,
+        control_path,
+    ]);
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    assert_eq!(second.stdout, b"retired\n");
+    assert_eq!(run_control(&["status", control_path]).stdout, b"sync-only\n");
+
+    // B is denied on its pre-issued signed call and on new challenges.
+    let refused = (StatusCode::FORBIDDEN, Vec::new());
+    let cbor = "application/cbor";
+    assert_eq!(net.send("record/read", &[cbor], pre_signed).unwrap(), refused);
+    let b_challenge = [0x81, 0x50].into_iter().chain(grant_b).collect::<Vec<_>>();
+    assert_eq!(net.send("challenge", &[cbor], b_challenge).unwrap(), refused);
+    assert_eq!(
+        b.call(&mut net, Operation::RecordRead, &read),
+        Err(client::Error::Refused)
+    );
+
+    // Unretired device A keeps syncing; no cutover fence was started.
+    let sealed = seal(added, [5; 16], 0x5a);
+    assert_eq!(
+        a.mutate(
+            &mut net,
+            Operation::RecordCas,
+            &client::record_cas(None, &sealed).unwrap()
+        ),
+        Ok(Outcome::Committed(sha256(&sealed)))
+    );
+    assert_eq!(a.call(&mut net, Operation::RecordRead, &read), Ok(sealed));
+
+    let (mut store, _) = newt_hub_server::sqlite::SqliteStorage::open_existing(&config.database).unwrap();
+    store
+        .transaction(|tx| {
+            assert!(tx.retired(&collection, &B)?);
+            assert!(!tx.collection(&collection)?.unwrap().fenced);
+            assert!(tx.cutover(&collection)?.is_none());
+            Ok(())
+        })
+        .unwrap();
 }

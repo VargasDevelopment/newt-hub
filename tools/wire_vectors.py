@@ -327,6 +327,9 @@ def run():
         legal = step(parent, kind, version, epoch, devices, rec, commits, 3)
         signers += [(f"signer-{kind}-authority", legal),
                     (f"signer-{kind}-recovery", [4, legal[1], signature(legal[1], 5)])]
+        if kind == 2:
+            # The former authority is the target and can still sign as a member.
+            signers.append(("signer-2-retiring", [4, legal[1], signature(legal[1], 1)]))
     signers += [("signer-4-recovery", [4, provision[1], signature(provision[1], 5)]),
                 ("signer-5-recovery", [4, replace[1], signature(replace[1], 5)])]
 

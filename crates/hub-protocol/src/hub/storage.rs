@@ -1,6 +1,24 @@
-use std::{collections::BTreeMap, vec::Vec};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 
 use super::{Error, Hash, Id, Result};
+
+#[derive(Clone, Copy)]
+pub struct Invite {
+    pub digest: Hash,
+    pub collection: Option<Hash>,
+    pub expires: u64,
+}
+
+#[derive(Clone)]
+pub struct PendingJoin {
+    pub collection: Hash,
+    pub grant: Id,
+    pub expires: u64,
+    pub descriptor: Vec<u8>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collection {
@@ -47,6 +65,15 @@ pub struct Record {
     pub envelope: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cutover {
+    pub intent: Hash,
+    pub core: Hash,
+    pub fence: Hash,
+}
+
+pub use crate::client::cutover::Source;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReceiptKey {
     pub grant: Id,
@@ -77,9 +104,30 @@ pub trait Storage {
 }
 
 pub trait Transaction {
+    /// The private setup command serves one collection per Hub database.
+    fn setup_collection(&mut self) -> Result<Option<Hash>>;
+    fn invite(&mut self) -> Result<Option<Invite>>;
+    fn set_invite(&mut self, invite: Option<Invite>) -> Result<()>;
+    fn pending_join(&mut self) -> Result<Option<PendingJoin>>;
+    fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()>;
+    fn record_setup_join(&mut self, collection: Hash, descriptor: Vec<u8>) -> Result<()>;
+    fn has_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<bool>;
+    fn clear_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<()>;
+    fn activate_join_grant(&mut self, id: &Id, device: Id) -> Result<()>;
+    fn manage_setup(&mut self, collection: Hash) -> Result<()>;
+    fn setup_managed(&mut self, collection: &Hash) -> Result<bool>;
+
     fn collection(&mut self, id: &Hash) -> Result<Option<Collection>>;
     fn save_collection(&mut self, id: Hash, value: Collection) -> Result<()>;
     fn grant(&mut self, id: &Id) -> Result<Option<Grant>>;
+    /// Whether `collection` currently holds an active device grant for
+    /// `device` bound to `service_key` (not a pairing grant).
+    fn has_device_grant(
+        &mut self,
+        collection: &Hash,
+        device: &Id,
+        service_key: &[u8; 65],
+    ) -> Result<bool>;
     /// Refuse an ID that was ever issued.
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()>;
     fn challenge(&mut self, grant: &Id) -> Result<Option<Challenge>>;
@@ -104,6 +152,14 @@ pub trait Transaction {
     fn record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>>;
     fn record_count(&mut self, collection: &Hash) -> Result<usize>;
     fn save_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()>;
+    /// Live metadata in book-ID order. The write fence keeps it frozen.
+    fn inventory(&mut self, collection: &Hash) -> Result<Vec<Source>>;
+    fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>>;
+    fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()>;
+    fn retired(&mut self, collection: &Hash, device: &Id) -> Result<bool>;
+    fn retire(&mut self, collection: Hash, device: Id) -> Result<()>;
+    fn staged_record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>>;
+    fn stage_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()>;
     fn receipt(&mut self, key: &ReceiptKey) -> Result<Option<Receipt>>;
     /// Discard expired entries and retain at most 256 receipts per collection.
     /// Only committed outcomes are saved.
@@ -113,6 +169,10 @@ pub trait Transaction {
 /// Reference store for direct-call tests and host simulations.
 #[derive(Clone, Default)]
 pub struct MemoryStorage {
+    invite: Option<Invite>,
+    pending: Option<PendingJoin>,
+    setup_joins: BTreeSet<(Hash, Vec<u8>)>,
+    setup_managed: BTreeSet<Hash>,
     collections: BTreeMap<Hash, Collection>,
     grants: BTreeMap<Id, Grant>,
     challenges: BTreeMap<Id, Challenge>,
@@ -120,6 +180,9 @@ pub struct MemoryStorage {
     relays: BTreeMap<Hash, Relay>,
     records: BTreeMap<(Hash, Id), Record>,
     receipts: BTreeMap<ReceiptKey, Receipt>,
+    cutovers: BTreeMap<Hash, Cutover>,
+    retired: BTreeSet<(Hash, Id)>,
+    staged: BTreeMap<(Hash, Id), Record>,
 }
 
 impl Storage for MemoryStorage {
@@ -134,6 +197,63 @@ impl Storage for MemoryStorage {
 }
 
 impl Transaction for MemoryStorage {
+    fn setup_collection(&mut self) -> Result<Option<Hash>> {
+        if self.collections.len() > 1 {
+            return Err(Error::Refused);
+        }
+        Ok(self.collections.keys().next().copied())
+    }
+
+    fn invite(&mut self) -> Result<Option<Invite>> {
+        Ok(self.invite)
+    }
+
+    fn set_invite(&mut self, invite: Option<Invite>) -> Result<()> {
+        self.invite = invite;
+        Ok(())
+    }
+
+    fn pending_join(&mut self) -> Result<Option<PendingJoin>> {
+        Ok(self.pending.clone())
+    }
+
+    fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()> {
+        self.pending = pending;
+        Ok(())
+    }
+
+    fn record_setup_join(&mut self, collection: Hash, descriptor: Vec<u8>) -> Result<()> {
+        self.setup_joins.insert((collection, descriptor));
+        Ok(())
+    }
+
+    fn has_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<bool> {
+        Ok(self.setup_joins.contains(&(*collection, descriptor.to_vec())))
+    }
+
+    fn clear_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<()> {
+        self.setup_joins.remove(&(*collection, descriptor.to_vec()));
+        Ok(())
+    }
+
+    fn activate_join_grant(&mut self, id: &Id, device: Id) -> Result<()> {
+        let grant = self.grants.get_mut(id).ok_or(Error::Storage)?;
+        if !matches!(grant.scope, Scope::Pairing { .. }) {
+            return Err(Error::Storage);
+        }
+        grant.scope = Scope::Device(device);
+        Ok(())
+    }
+
+    fn manage_setup(&mut self, collection: Hash) -> Result<()> {
+        self.setup_managed.insert(collection);
+        Ok(())
+    }
+
+    fn setup_managed(&mut self, collection: &Hash) -> Result<bool> {
+        Ok(self.setup_managed.contains(collection))
+    }
+
     fn collection(&mut self, id: &Hash) -> Result<Option<Collection>> {
         Ok(self.collections.get(id).cloned())
     }
@@ -145,6 +265,19 @@ impl Transaction for MemoryStorage {
 
     fn grant(&mut self, id: &Id) -> Result<Option<Grant>> {
         Ok(self.grants.get(id).copied())
+    }
+
+    fn has_device_grant(
+        &mut self,
+        collection: &Hash,
+        device: &Id,
+        service_key: &[u8; 65],
+    ) -> Result<bool> {
+        Ok(self.grants.values().any(|grant| {
+            grant.collection == *collection
+                && grant.scope == Scope::Device(*device)
+                && grant.service_key == *service_key
+        }))
     }
 
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()> {
@@ -218,6 +351,44 @@ impl Transaction for MemoryStorage {
 
     fn save_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()> {
         self.records.insert((collection, book), record);
+        Ok(())
+    }
+
+    fn inventory(&mut self, collection: &Hash) -> Result<Vec<Source>> {
+        Ok(self.records.range((*collection, [0; 16])..=(*collection, [255; 16]))
+            .map(|((_, book), record)| Source { book: *book, revision: record.revision, digest: record.digest })
+            .collect())
+    }
+
+    fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>> {
+        Ok(self.cutovers.get(collection).copied())
+    }
+
+    fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()> {
+        if let Some(cutover) = cutover {
+            self.cutovers.insert(collection, cutover);
+        } else {
+            self.cutovers.remove(&collection);
+            self.staged.retain(|(scope, _), _| *scope != collection);
+        }
+        Ok(())
+    }
+
+    fn retired(&mut self, collection: &Hash, device: &Id) -> Result<bool> {
+        Ok(self.retired.contains(&(*collection, *device)))
+    }
+
+    fn retire(&mut self, collection: Hash, device: Id) -> Result<()> {
+        self.retired.insert((collection, device));
+        Ok(())
+    }
+
+    fn staged_record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>> {
+        Ok(self.staged.get(&(*collection, *book)).cloned())
+    }
+
+    fn stage_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()> {
+        self.staged.insert((collection, book), record);
         Ok(())
     }
 

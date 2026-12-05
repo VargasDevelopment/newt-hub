@@ -2,3 +2,6 @@
 /.tools/
 /target/
 /.dev-hub/
+
+# Local deployment inputs
+.env

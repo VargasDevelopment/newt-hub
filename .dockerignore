@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!deploy/
+!deploy/*.sh
+!tools/
+!tools/dev-tls.sh

@@ -16,6 +16,9 @@ pub(super) struct Signed<'a> {
 }
 
 pub(super) enum Request<'a> {
+    PairingPending,
+    SetupReconcile,
+    PairingCancel(Id),
     Relay {
         attempt: Id,
         step: usize,
@@ -28,6 +31,10 @@ pub(super) enum Request<'a> {
     RosterList,
     RecordRead(Id),
     RecordCas(Option<u32>, View<'a>),
+    CutoverBegin(View<'a>, [u8; 64], usize),
+    CutoverStage(Hash, View<'a>),
+    CutoverCommit(Hash, &'a [u8], Vec<&'a [u8]>),
+    CutoverAbort(Hash, Hash, [u8; 64]),
     MutationStatus(u64, Hash),
 }
 
@@ -55,16 +62,36 @@ impl<'a> Signed<'a> {
 impl<'a> Request<'a> {
     fn decode(operation: Operation, input: &mut Decoder<'a>) -> Result<Self> {
         use Operation::*;
+        if operation == CutoverBegin {
+            let count = input.array(3)?;
+            if !matches!(count, 2 | 3) {
+                return Err(Error::Invalid);
+            }
+            let intent = codec().take(Form::CutoverIntent, input)?;
+            let signature = *input.fixed()?;
+            let max_sources = if count == 3 {
+                usize::try_from(input.uint()?).map_err(|_| Error::Invalid)?
+            } else {
+                super::MAX_RECORDS
+            };
+            if max_sources > super::MAX_RECORDS {
+                return Err(Error::Invalid);
+            }
+            return Ok(Self::CutoverBegin(intent, signature, max_sources));
+        }
         let count = match operation {
-            RosterList => 0,
-            RosterCommit | WrapRead | RecordCas | MutationStatus => 2,
-            Relay => 3,
-            Challenge => return Err(Error::Invalid),
+            RosterList | PairingPending | SetupReconcile => 0,
+            RosterCommit | WrapRead | RecordCas | CutoverStage | MutationStatus => 2,
+            Relay | CutoverCommit | CutoverAbort => 3,
+            Challenge | SetupFirst | SetupJoin | CutoverBegin => return Err(Error::Invalid),
             _ => 1,
         };
         array(input, count)?;
         Ok(match operation {
             RosterList => Self::RosterList,
+            PairingPending => Self::PairingPending,
+            SetupReconcile => Self::SetupReconcile,
+            PairingCancel => Self::PairingCancel(*input.fixed()?),
             Relay => Self::Relay {
                 attempt: *input.fixed()?,
                 step: match input.uint()? {
@@ -75,13 +102,15 @@ impl<'a> Request<'a> {
             },
             RosterRead => Self::RosterRead(optional(input, |input| Ok(*input.fixed()?))?),
             RosterCommit => {
-                let successor = codec().take(Form::SignedSuccessor, input)?.encoded();
-                // At most one wrap per signed-body commitment.
-                let count = input.array(MAX_DEVICES + 1)?;
-                let wraps = (0..count)
-                    .map(|_| Ok(codec().take(Form::Wrap, input)?.encoded()))
-                    .collect::<Result<_>>()?;
+                let (successor, wraps) = package(input)?;
                 Self::RosterCommit(successor, wraps)
+            }
+            CutoverStage => Self::CutoverStage(*input.fixed()?, codec().take(Form::Envelope, input)?),
+            CutoverAbort => Self::CutoverAbort(*input.fixed()?, *input.fixed()?, *input.fixed()?),
+            CutoverCommit => {
+                let intent = *input.fixed()?;
+                let (successor, wraps) = package(input)?;
+                Self::CutoverCommit(intent, successor, wraps)
             }
             WrapRead => Self::WrapRead(*input.fixed()?, *input.fixed()?),
             RecordRead => Self::RecordRead(*input.fixed()?),
@@ -94,14 +123,25 @@ impl<'a> Request<'a> {
             ),
             MutationStatus => {
                 let original = input.uint()?;
-                if original != RosterCommit as u64 && original != RecordCas as u64 {
+                if ![RosterCommit, RecordCas, CutoverBegin, CutoverStage, CutoverCommit, CutoverAbort]
+                    .iter().any(|op| *op as u64 == original)
+                {
                     return Err(Error::Invalid);
                 }
                 Self::MutationStatus(original, *input.fixed()?)
             }
-            Challenge => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin | CutoverBegin => return Err(Error::Invalid),
         })
     }
+}
+
+fn package<'a>(input: &mut Decoder<'a>) -> Result<(&'a [u8], Vec<&'a [u8]>)> {
+    let successor = codec().take(Form::SignedSuccessor, input)?.encoded();
+    let count = input.array(MAX_DEVICES + 1)?;
+    let wraps = (0..count)
+        .map(|_| Ok(codec().take(Form::Wrap, input)?.encoded()))
+        .collect::<Result<_>>()?;
+    Ok((successor, wraps))
 }
 
 pub(super) fn challenge(bytes: &[u8]) -> Result<Id> {

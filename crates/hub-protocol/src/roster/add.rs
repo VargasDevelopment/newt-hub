@@ -3,19 +3,19 @@
 
 use zeroize::Zeroizing;
 
-use super::{Commitment, Error, Member, Result, VerifiedRoster, codec};
+use super::{Checkpoint, Commitment, Error, Member, Result, Row, VerifiedRoster};
 use crate::{
     Encoder,
-    crypto::{NetworkEntropy, TryCryptoRng, seal_wrap, sha256},
+    crypto::{self, NetworkEntropy, TryCryptoRng, seal_wrap, sha256},
     wire::{Form, MAX_SUCCESSORS},
 };
 
 // The CBOR heads of a four-field tagged array: [tag, ...3 fields].
-const BODY_HEAD: [u8; 2] = [0x84, 3];
+pub(super) const BODY_HEAD: [u8; 2] = [0x84, 3];
 const WRAP_HEAD: [u8; 2] = [0x84, 7];
 const PAYLOAD_LEN: usize = 70;
 const MAX_WRAP_HEADER: usize = 160;
-const SPACE: Error = Error::Wire(crate::Error::Space);
+pub(super) const SPACE: Error = Error::Wire(crate::Error::Space);
 
 pub struct Add<'a> {
     /// The signed body; the authority signs SHA-256 of these bytes.
@@ -23,34 +23,35 @@ pub struct Add<'a> {
     pub wrap: &'a [u8],
 }
 
-impl Member {
-    fn encode(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
+impl Row<'_> {
+    pub(super) fn encode(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
         let recovery = self.role == 3;
         out.array(if recovery { 4 } else { 5 })?;
-        out.bytes(&self.id)?;
+        out.bytes(self.id)?;
         if !recovery {
             out.uint(self.role.into())?;
         }
-        out.bytes(&self.signing)?;
-        out.bytes(&self.service)?;
-        out.bytes(&self.wrap)
+        out.bytes(self.signing)?;
+        out.bytes(self.service)?;
+        out.bytes(self.wrap)
     }
 }
 
 impl VerifiedRoster {
     /// Whether `descriptor` is a current device with exactly these keys and role.
     pub fn lists(&self, descriptor: &[u8]) -> Result<bool> {
-        let member = Member::decode(codec(self.p256).decode(Form::Device, descriptor)?)?;
-        Ok(self.devices().contains(&member))
+        let member = self.device(descriptor)?;
+        Ok(self.devices().iter().any(|device| device.row() == member))
     }
 
     /// Whether a current device has `descriptor`'s ID and keys in any role,
     /// as it may after a transfer of authority.
     pub fn lists_keys(&self, descriptor: &[u8]) -> Result<bool> {
-        let member = Member::decode(codec(self.p256).decode(Form::Device, descriptor)?)?;
+        let member = self.device(descriptor)?;
         Ok(self
             .devices()
             .iter()
+            .map(Member::row)
             .any(|device| device.id == member.id && device.keys() == member.keys()))
     }
 
@@ -72,16 +73,17 @@ impl VerifiedRoster {
         encoder.array(self.device_count + 1)?;
         let split = self
             .devices()
-            .partition_point(|member| member.id < joiner.id);
+            .partition_point(|member| member.id < *joiner.id);
         let (before, after) = self.devices().split_at(split);
-        for member in before.iter().chain([&joiner]).chain(after) {
+        let before = before.iter().map(Member::row);
+        for member in before.chain([joiner]).chain(after.iter().map(Member::row)) {
             member.encode(&mut encoder)?;
         }
         match &self.recovery {
-            Some(recovery) => recovery.encode(&mut encoder)?,
+            Some(recovery) => recovery.row().encode(&mut encoder)?,
             None => encoder.null()?,
         }
-        Ok(codec(self.p256).validate(Form::Core, encoder.finish())?)
+        Ok(self.p256.codec().validate(Form::Core, encoder.finish())?)
     }
 
     /// Build the kind 1 body for `add_core`, carrying every current
@@ -102,16 +104,18 @@ impl VerifiedRoster {
         let core_hash = sha256(&rest[..core_len]);
         let joiner = self.joiner(joiner)?;
         let version = next_version(self.checkpoint.version)?;
-        let wrap =
-            self.seal_joiner_wrap(&joiner, &core_hash, entropy, id_key, content_key, wrap)?;
+        let wrap = self.seal_issued_wrap(
+            &joiner, Checkpoint { version: next_version(self.checkpoint.version)?, ..self.checkpoint },
+            &core_hash, entropy, id_key, content_key, wrap,
+        )?;
         let issued = Commitment {
-            id: joiner.id,
+            id: *joiner.id,
             version,
             digest: sha256(wrap),
         };
 
         let carried = &self.commitments[..self.commitment_count];
-        let split = carried.partition_point(|row| row.id < joiner.id);
+        let split = carried.partition_point(|row| row.id < *joiner.id);
         let (before, after) = carried.split_at(split);
         let mut out = Encoder::new(&mut rest[core_len..]);
         out.array(carried.len() + 1)?;
@@ -123,41 +127,45 @@ impl VerifiedRoster {
         }
         out.null()?;
         let len = 2 + core_len + out.finish().len();
-        let body = codec(self.p256).validate(Form::SignedBody, &body[..len])?;
+        let body = self.p256.codec().validate(Form::SignedBody, &body[..len])?;
         Ok(Add { body, wrap })
     }
 
-    fn joiner(&self, descriptor: &[u8]) -> Result<Member> {
-        let joiner = Member::decode(codec(self.p256).decode(Form::Device, descriptor)?)?;
+    fn device<'a>(&self, descriptor: &'a [u8]) -> Result<Row<'a>> {
+        Row::decode(self.p256.codec().decode(Form::Device, descriptor)?)
+    }
+
+    fn joiner<'a>(&self, descriptor: &'a [u8]) -> Result<Row<'a>> {
+        let joiner = self.device(descriptor)?;
         if joiner.role != 2 || !self.is_fresh(&joiner) {
             return Err(Error::Transition);
         }
         Ok(joiner)
     }
 
-    fn seal_joiner_wrap<'a>(
+    pub(super) fn seal_issued_wrap<'a>(
         &self,
-        joiner: &Member,
+        joiner: &Row<'_>,
+        at: Checkpoint,
         core_hash: &[u8; 32],
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
         id_key: &[u8; 32],
         content_key: &[u8; 32],
         wrap: &'a mut [u8],
     ) -> Result<&'a [u8]> {
-        let at = self.checkpoint;
         let (head, rest) = wrap.split_at_mut_checked(2).ok_or(SPACE)?;
         head.copy_from_slice(&WRAP_HEAD);
         let mut out = Encoder::new(rest);
         out.array(9)?;
         out.uint(Form::WrapHeader as u64)?;
         out.bytes(core_hash)?;
-        out.uint(next_version(at.version)?)?;
+        out.uint(at.version)?;
         out.uint(at.epoch)?;
         out.bytes(&at.collection)?;
         out.uint(1)?;
-        out.bytes(&joiner.id)?;
+        out.bytes(joiner.id)?;
         out.uint(joiner.role.into())?;
-        out.bytes(&joiner.wrap)?;
+        out.bytes(joiner.wrap)?;
         let header_len = out.finish().len();
         let header = &rest[..header_len];
         // Wrap info is the header under its own tag, the second byte.
@@ -174,23 +182,26 @@ impl VerifiedRoster {
         out.bytes(content_key)?;
         let sealed = seal_wrap(
             entropy,
-            &joiner.wrap,
+            joiner.wrap,
             info,
             header,
             &mut payload[..PAYLOAD_LEN],
         )
-        .map_err(|_| Error::Wrap)?;
+        .map_err(|error| match error {
+            crypto::Error::Entropy | crypto::Error::ClonedState => Error::Entropy,
+            _ => Error::Wrap,
+        })?;
         payload[PAYLOAD_LEN..].copy_from_slice(&sealed.tag);
 
         let mut out = Encoder::new(&mut rest[header_len..]);
         out.bytes(&sealed.encapsulation)?;
         out.bytes(&payload[..])?;
         let len = 2 + header_len + out.finish().len();
-        Ok(codec(self.p256).validate(Form::Wrap, &wrap[..len])?)
+        Ok(self.p256.codec().validate(Form::Wrap, &wrap[..len])?)
     }
 }
 
-fn next_version(version: u64) -> Result<u64> {
+pub(super) fn next_version(version: u64) -> Result<u64> {
     version
         .checked_add(1)
         .filter(|&next| next <= MAX_SUCCESSORS)

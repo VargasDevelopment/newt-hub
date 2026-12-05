@@ -9,7 +9,7 @@ use newt_hub_protocol::{
     crypto::{NetworkEntropy, TryCryptoRng, TryRng},
     device::{
         activation::{
-            ACTIVATION_BYTES, Activation, ApprovedTrust, ForgetRole, Journal, JournalLoad, KeyChange, KeyRead, Outcome,
+            ACTIVATION_BYTES, BEFORE_JOIN, Activation, ApprovedTrust, ForgetRole, Journal, JournalLoad, KeyChange, KeyRead, Outcome,
             Radio, Refusal, Restored, Saved, SealingKey, Status, Unopened, boot_status,
             open_journal,
         },
@@ -1100,6 +1100,43 @@ fn a_sole_authority_forget_waits_for_the_warning_and_transfer_offer() {
 }
 
 #[test]
+fn private_confirmation_authorizes_forget_but_never_setup_over_a_live_key() {
+    let disk = Shared::default();
+    drop(active(&disk));
+    let original = disk.borrow().journal.clone();
+    // A blank substitute card is not evidence that the device has no key.
+    disk.borrow_mut().journal = None;
+    let key = disk.borrow().key;
+    let mut device = armed(&disk, Fault::None);
+    let confirmed = ForgetRole::AcknowledgedPrivateForget;
+    assert_eq!(
+        device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT, confirmed),
+        Outcome::Refused(Refusal::WarnSoleAuthority)
+    );
+    assert_eq!(device.forget(&mut radio_off(), ForgetRole::Member), Err(Refusal::WarnSoleAuthority));
+    assert_eq!(device.forget(&mut Wifi { on: true }, confirmed), Err(Refusal::RadioOn));
+    assert!(disk.borrow().journal.is_none());
+    assert_eq!(disk.borrow().key, key);
+    assert!(device.forget(&mut radio_off(), confirmed).unwrap().verified());
+    assert!(disk.borrow().key.is_none());
+    disk.borrow_mut().journal = original;
+    assert_eq!(armed(&disk, Fault::None).open().err(), Some(Refusal::Key));
+}
+
+#[test]
+fn private_forget_supersedes_a_newer_outer_record() {
+    let disk = Shared::default();
+    drop(active(&disk));
+    disk.borrow_mut().outer_newer = true;
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.status(), Status::Newer);
+    let report = device.forget(&mut radio_off(), ForgetRole::AcknowledgedPrivateForget).unwrap();
+    assert!(report.verified());
+    assert_eq!(armed(&disk, Fault::None).status(), Status::Off);
+    assert!(disk.borrow().key.is_none());
+}
+
+#[test]
 fn forget_then_a_fresh_join_clears_an_orphaned_pending_enrollment() {
     let disk = Shared::default();
     let mut device = pending(&disk);
@@ -1746,3 +1783,390 @@ fn verify_inner_leaves_no_secrets_in_dead_stack() {
         assert_eq!(adev.set_enabled(&mut radio_off(), true), Outcome::Saved);
     });
 }
+
+#[test]
+fn a_bootstrap_stays_pending_across_cuts_and_cannot_be_enabled_by_a_flag() {
+    let disk = Shared::default();
+    let mut first = credentials(Trust::Pin([0x62; 32]));
+    first.checkpoint = Checkpoint { head: COLLECTION, ..checkpoint(0) };
+    first.keys = Some(keys());
+    let mut random = entropy();
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(
+        device.begin_bootstrap(&mut Wifi { on: true }, &mut random, &first),
+        Outcome::Refused(Refusal::RadioOn),
+    );
+    assert_eq!(device.begin_bootstrap(&mut radio_off(), &mut random, &first), Outcome::Saved);
+    drop(device);
+    assert_eq!(boot_status(&mut Card(disk.clone(), Fault::None)), Status::Bootstrap);
+    assert!(!Status::Bootstrap.may_connect());
+    assert_eq!(
+        open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone())).err(),
+        Some(Unopened::Refused(Refusal::Status)),
+    );
+    let bootstrap = disk.borrow().journal.clone().unwrap();
+    let mut flag_changed = vec![1, 2, 1];
+    flag_changed.extend_from_slice(&bootstrap[2..]);
+    disk.borrow_mut().journal = Some(flag_changed);
+    assert_eq!(boot_status(&mut Card(disk.clone(), Fault::None)), Status::Off);
+    assert!(armed(&disk, Fault::None).open().is_err());
+    disk.borrow_mut().journal = Some(bootstrap);
+
+    let mut device = armed(&disk, Fault::CutLost);
+    let restored = device.open_bootstrap().unwrap();
+    assert_eq!(restored.grant, first.grant);
+    assert_eq!(restored.checkpoint, first.checkpoint);
+    assert_eq!(
+        device.activate_bootstrap(&mut radio_off(), &mut random, &[0; 16], &COLLECTION),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    assert_eq!(
+        device.activate_bootstrap(&mut radio_off(), &mut random, &first.grant, &[0; 32]),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    assert_eq!(
+        device.activate_bootstrap(&mut radio_off(), &mut random, &first.grant, &COLLECTION),
+        Outcome::Unconfirmed,
+    );
+    drop(device);
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.status(), Status::Bootstrap);
+    assert_eq!(
+        device.activate_bootstrap(&mut radio_off(), &mut random, &first.grant, &COLLECTION),
+        Outcome::Saved,
+    );
+    drop(device);
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.status(), Status::Active { enabled: true });
+    let restored = device.open().unwrap();
+    assert_eq!(*restored.keys.unwrap().id, *keys().id);
+}
+
+#[test]
+fn unconfirmed_bootstrap_writes_require_a_fresh_restore() {
+    let mut first = credentials(Trust::Pin([0x62; 32]));
+    first.checkpoint = Checkpoint { head: COLLECTION, ..checkpoint(0) };
+    first.keys = Some(keys());
+    let mut random = entropy();
+    for (fault, key_unconfirmed) in [(Fault::Refuse, None), (Fault::None, Some(true))] {
+        let disk = Shared::default();
+        disk.borrow_mut().key_unconfirmed = key_unconfirmed;
+        let mut device = armed(&disk, fault);
+        assert_eq!(
+            device.begin_bootstrap(&mut radio_off(), &mut random, &first),
+            Outcome::Unconfirmed,
+        );
+        assert_eq!(device.open_bootstrap().err(), Some(Refusal::Uncertain));
+        assert_eq!(
+            device.begin_bootstrap(&mut radio_off(), &mut random, &first),
+            Outcome::Refused(Refusal::Uncertain),
+        );
+        drop(device);
+        assert_eq!(boot_status(&mut Card(disk.clone(), Fault::None)), Status::Off);
+        assert_eq!(
+            armed(&disk, Fault::None).begin_bootstrap(&mut radio_off(), &mut random, &first),
+            Outcome::Refused(Refusal::WarnSoleAuthority),
+        );
+    }
+
+    let disk = Shared::default();
+    assert_eq!(
+        armed(&disk, Fault::None).begin_bootstrap(&mut radio_off(), &mut random, &first),
+        Outcome::Saved,
+    );
+    let mut device = armed(&disk, Fault::CutLanded);
+    assert_eq!(
+        device.activate_bootstrap(&mut radio_off(), &mut random, &first.grant, &COLLECTION),
+        Outcome::Unconfirmed,
+    );
+    assert_eq!(device.open().err(), Some(Refusal::Uncertain));
+    drop(device);
+    assert_eq!(armed(&disk, Fault::None).status(), Status::Active { enabled: true });
+}
+
+#[test]
+fn joining_keeps_the_grant_across_cuts_and_cannot_become_pending_without_resealing() {
+    let disk = Shared::default();
+    let mut joiner = credentials(Trust::Pin([0x62; 32]));
+    let mut random = entropy();
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(
+        device.begin_joining(&mut radio_off(), &mut random, &joiner),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    joiner.checkpoint = BEFORE_JOIN;
+    assert_eq!(
+        device.begin_joining(&mut Wifi { on: true }, &mut random, &joiner),
+        Outcome::Refused(Refusal::RadioOn),
+    );
+    assert_eq!(device.begin_joining(&mut radio_off(), &mut random, &joiner), Outcome::Saved);
+    drop(device);
+    assert_eq!(boot_status(&mut Card(disk.clone(), Fault::None)), Status::Joining);
+    assert!(!Status::Joining.may_connect());
+    assert_eq!(
+        open_journal(&mut Card(disk.clone(), Fault::None), &mut Nvs(disk.clone())).err(),
+        Some(Unopened::Refused(Refusal::Status)),
+    );
+    let sealed = disk.borrow().journal.clone().unwrap();
+    let mut relabelled = vec![1, 1];
+    relabelled.extend_from_slice(&ATTEMPT);
+    relabelled.extend_from_slice(&[0; 33]);
+    relabelled.extend_from_slice(&sealed[2..]);
+    disk.borrow_mut().journal = Some(relabelled);
+    assert_eq!(boot_status(&mut Card(disk.clone(), Fault::None)), Status::Off);
+    disk.borrow_mut().journal = Some(sealed);
+
+    let pinned = checkpoint(1);
+    let mut device = armed(&disk, Fault::CutLost);
+    let restored = device.open_joining().unwrap();
+    assert_eq!(restored.grant, joiner.grant);
+    assert_eq!(*restored.secrets.service, *joiner.secrets.service);
+    assert_eq!(restored.checkpoint, BEFORE_JOIN);
+    assert!(restored.keys.is_none());
+    assert_eq!(
+        device.pin_joining(&mut radio_off(), &mut random, &[7; 16], pinned, ATTEMPT),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    assert_eq!(
+        device.pin_joining(&mut Wifi { on: true }, &mut random, &joiner.grant, pinned, ATTEMPT),
+        Outcome::Refused(Refusal::RadioOn),
+    );
+    assert_eq!(
+        device.pin_joining(&mut radio_off(), &mut random, &joiner.grant, pinned, ATTEMPT),
+        Outcome::Unconfirmed,
+    );
+    assert_eq!(device.open_joining().err(), Some(Refusal::Uncertain));
+    drop(device);
+
+    let mut device = armed(&disk, Fault::CutLanded);
+    assert_eq!(device.status(), Status::Joining);
+    assert_eq!(
+        device.pin_joining(&mut radio_off(), &mut random, &joiner.grant, pinned, ATTEMPT),
+        Outcome::Unconfirmed,
+    );
+    drop(device);
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.status(), Status::Pending { attempt: ATTEMPT, candidate: None });
+    assert_eq!(device.open_joining().err(), Some(Refusal::Status));
+    let restored = device.open().unwrap();
+    assert_eq!(restored.checkpoint, pinned);
+    assert_eq!(restored.grant, joiner.grant);
+    assert!(restored.keys.is_none());
+}
+
+#[test]
+fn joining_must_confirm_its_local_write_before_redeeming() {
+    let mut joiner = credentials(Trust::Pin([0x62; 32]));
+    joiner.checkpoint = BEFORE_JOIN;
+    let mut random = entropy();
+    for (fault, key_unconfirmed) in [(Fault::Refuse, None), (Fault::None, Some(true))] {
+        let disk = Shared::default();
+        disk.borrow_mut().key_unconfirmed = key_unconfirmed;
+        let mut device = armed(&disk, fault);
+        assert_eq!(device.begin_joining(&mut radio_off(), &mut random, &joiner), Outcome::Unconfirmed);
+        assert_eq!(device.open_joining().err(), Some(Refusal::Uncertain));
+        drop(device);
+        let mut device = armed(&disk, Fault::None);
+        assert_eq!(device.status(), Status::Off);
+        assert_eq!(
+            device.begin_joining(&mut radio_off(), &mut random, &joiner),
+            Outcome::Refused(Refusal::WarnSoleAuthority),
+        );
+    }
+}
+
+#[test]
+fn a_join_replacement_changes_only_the_grant_in_the_joining_domain() {
+    let disk = Shared::default();
+    let mut joiner = credentials(Trust::Pin([0x62; 32]));
+    joiner.checkpoint = BEFORE_JOIN;
+    let mut random = entropy();
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.begin_joining(&mut radio_off(), &mut random, &joiner), Outcome::Saved);
+    drop(device);
+    let mut device = armed(&disk, Fault::CutLost);
+    assert_eq!(
+        device.refresh_joining(&mut Wifi { on: true }, &mut random, &joiner.grant, [8; 16]),
+        Outcome::Refused(Refusal::RadioOn),
+    );
+    assert_eq!(
+        device.refresh_joining(&mut radio_off(), &mut random, &joiner.grant, [0; 16]),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    assert_eq!(
+        device.refresh_joining(&mut radio_off(), &mut random, &joiner.grant, [8; 16]),
+        Outcome::Unconfirmed,
+    );
+    drop(device);
+    let mut device = armed(&disk, Fault::CutLanded);
+    assert_eq!(device.open_joining().unwrap().grant, joiner.grant);
+    assert_eq!(
+        device.refresh_joining(&mut radio_off(), &mut random, &[7; 16], [8; 16]),
+        Outcome::Refused(Refusal::Attempt),
+    );
+    assert_eq!(
+        device.refresh_joining(&mut radio_off(), &mut random, &joiner.grant, [8; 16]),
+        Outcome::Unconfirmed,
+    );
+    assert_eq!(device.open_joining().err(), Some(Refusal::Uncertain));
+    drop(device);
+
+    let mut device = armed(&disk, Fault::None);
+    let current = device.open_joining().unwrap();
+    assert_eq!(current.grant, [8; 16]);
+    assert_eq!(current.device, joiner.device);
+    assert_eq!(current.trust, joiner.trust);
+    assert_eq!(*current.secrets.service, *joiner.secrets.service);
+    assert_eq!(current.checkpoint, BEFORE_JOIN);
+    assert!(current.keys.is_none());
+    assert_eq!(device.open().err(), Some(Refusal::Status));
+}
+
+#[test]
+fn an_expired_pending_enrollment_can_be_restarted_with_a_new_grant() {
+    let disk = Shared::default();
+    let mut joiner = credentials(Trust::Pin([0x62; 32]));
+    joiner.checkpoint = BEFORE_JOIN;
+    let mut random = entropy();
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.begin_joining(&mut radio_off(), &mut random, &joiner), Outcome::Saved);
+    assert_eq!(device.pin_joining(&mut radio_off(), &mut random, &joiner.grant, checkpoint(1), ATTEMPT),
+        Outcome::Saved);
+    assert_eq!(device.restart_pending(&mut radio_off(), &mut random, &[7; 32], &joiner.grant, [8; 16]),
+        Outcome::Refused(Refusal::Attempt));
+    assert_eq!(device.restart_pending(&mut radio_off(), &mut random, &ATTEMPT, &joiner.grant, [8; 16]),
+        Outcome::Saved);
+    drop(device);
+    let mut device = armed(&disk, Fault::None);
+    let resumed = device.open_joining().unwrap();
+    assert_eq!(resumed.checkpoint, BEFORE_JOIN);
+    assert_eq!(resumed.grant, [8; 16]);
+    assert_eq!(resumed.device, joiner.device);
+    assert!(resumed.keys.is_none());
+    assert_eq!(device.pin_joining(&mut radio_off(), &mut random, &joiner.grant, checkpoint(1), ATTEMPT),
+        Outcome::Refused(Refusal::Attempt));
+}
+
+#[test]
+fn a_cutover_key_reopens_only_for_the_exact_saved_intent() {
+    let nvs_key = [1; 32];
+    let collection = [2; 32];
+    let intent = [3; 32];
+    let core = [4; 32];
+    let key = [5; 32];
+    let mut record = [0; seal::CUTOVER_RECORD];
+    seal::seal_cutover_key(&mut entropy(), &nvs_key, &collection, &intent, &core, &key, &mut record).unwrap();
+    let mut opened = record;
+    assert_eq!(*seal::open_cutover_key(&nvs_key, &collection, &intent, &core, &mut opened).unwrap(), key);
+    assert!(!opened.windows(key.len()).any(|bytes| bytes == key));
+    for (nvs, hub, intent_hash, core_hash) in [
+        ([9; 32], collection, intent, core),
+        (nvs_key, [9; 32], intent, core),
+        (nvs_key, collection, [9; 32], core),
+        (nvs_key, collection, intent, [9; 32]),
+    ] {
+        assert!(seal::open_cutover_key(&nvs, &hub, &intent_hash, &core_hash, &mut record.clone()).is_err());
+    }
+    record[seal::CUTOVER_RECORD - 1] ^= 1;
+    assert!(seal::open_cutover_key(&nvs_key, &collection, &intent, &core, &mut record).is_err());
+}
+
+#[cfg(feature = "host-verify")]
+#[test]
+fn an_epoch_wrap_reseals_only_the_surviving_identity_and_survives_cuts() {
+    use newt_hub_protocol::{
+        crypto::{sha256, wrap_public},
+        device::pairing::EpochKeys,
+        hub::client::Signer,
+        roster::{MAX_ROTATION_WRAP, P256, VerifiedRoster, signed_successor},
+    };
+    use epoch_fixture::{Key, cbor, member};
+    let mut credentials = credentials(Trust::Pin([8; 32]));
+    let public = wrap_public(&credentials.secrets.wrap);
+    let public: String = public.iter().map(|byte| format!("{byte:02x}")).collect();
+    let authority = Key::new(11);
+    let first = member(credentials.device, 1, &authority, &Key::new(12), &public);
+    let retired = [9; 16];
+    let other_wrap: String = wrap_public(&[9; 32]).iter().map(|byte| format!("{byte:02x}")).collect();
+    let other = member(retired, 2, &Key::new(13), &Key::new(14), &other_wrap);
+    let genesis = cbor(|out| {
+        out.array(4)?;
+        out.uint(1)?;
+        out.uint(1)?;
+        out.uint(1)?;
+        out.raw(&first)
+    });
+    let collection = sha256(&genesis);
+    let root = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap();
+    let mut random = entropy();
+    let signed = |body: &[u8]| {
+        let mut buffer = [0; 4096];
+        let signature = authority.sign_prehash(&sha256(body));
+        signed_successor(body, &signature, &mut buffer).unwrap().to_vec()
+    };
+    let mut body = [0; 4096];
+    let mut add_wrap = [0; MAX_ROTATION_WRAP];
+    let old = keys();
+    let add = root.add_device(&other, &mut random, &old.id, &old.content, &mut body, &mut add_wrap).unwrap();
+    let parent = root.advance(&signed(add.body)).unwrap();
+    let manifest = [0x82, 0x18, 24, 0x80];
+    let new_key = [42; 32];
+    let mut wraps = [[0; MAX_ROTATION_WRAP]; 1];
+    let rotation = parent.remove_device(&retired, &manifest, &mut random, &old.id, &new_key, &mut body, &mut wraps).unwrap();
+    let roster = parent.advance(&signed(rotation.body)).unwrap();
+    let wrap = rotation.issued().next().unwrap();
+    credentials.checkpoint = root.checkpoint();
+    credentials.keys = Some(old);
+    let mut wrong = wrap.to_vec();
+    *wrong.last_mut().unwrap() ^= 1;
+    assert!(EpochKeys::verify(&roster, &credentials, &wrong).is_err(), "wrong commitment");
+    let mut other_body = [0; 4096];
+    let mut other_wraps = [[0; MAX_ROTATION_WRAP]; 1];
+    let alternate = parent.remove_device(
+        &retired, &manifest, &mut random, &keys().id, &new_key, &mut other_body, &mut other_wraps,
+    ).unwrap();
+    assert!(EpochKeys::verify(&roster, &credentials, alternate.issued().next().unwrap()).is_err(),
+        "another wrap with valid ciphertext");
+    credentials.device = retired;
+    assert!(EpochKeys::verify(&roster, &credentials, wrap).is_err(), "retired recipient");
+    credentials.device = [4; 16];
+    credentials.keys.as_mut().unwrap().content = Zeroizing::new(new_key);
+    assert!(EpochKeys::verify(&roster, &credentials, wrap).is_err(), "reused content key");
+    credentials.keys = Some(keys());
+    credentials.keys.as_mut().unwrap().id[0] ^= 1;
+    assert!(EpochKeys::verify(&roster, &credentials, wrap).is_err(), "changed ID key");
+    credentials.keys = Some(keys());
+
+    let disk = Shared::default();
+    let mut device = armed(&disk, Fault::None);
+    assert_eq!(device.begin_bootstrap(&mut radio_off(), &mut random, &credentials), Outcome::Saved);
+    assert_eq!(device.activate_bootstrap(&mut radio_off(), &mut random, &credentials.grant, &collection), Outcome::Saved);
+    drop(device);
+
+    let prepare = || EpochKeys::verify(&roster, &credentials, wrap).unwrap();
+    let key = disk.borrow().key;
+    let mut device = armed(&disk, Fault::CutLost);
+    assert_eq!(device.adopt_epoch(&mut Wifi { on: true }, &mut random, prepare()), Outcome::Refused(Refusal::RadioOn));
+    assert_eq!(device.adopt_epoch(&mut radio_off(), &mut random, prepare()), Outcome::Unconfirmed);
+    drop(device);
+
+    let mut device = armed(&disk, Fault::CutLanded);
+    assert_eq!(device.open().unwrap().checkpoint, root.checkpoint());
+    assert_eq!(device.adopt_epoch(&mut radio_off(), &mut random, prepare()), Outcome::Unconfirmed);
+    drop(device);
+    let mut device = armed(&disk, Fault::None);
+    let restored = device.open().unwrap();
+    assert_eq!(restored.checkpoint, roster.checkpoint());
+    assert_eq!(restored.device, credentials.device);
+    assert_eq!(restored.grant, credentials.grant);
+    let restored_keys = restored.keys.unwrap();
+    assert_eq!(*restored_keys.id, *keys().id);
+    assert_eq!(*restored_keys.content, new_key);
+    assert_eq!(disk.borrow().key, key);
+    assert_eq!(device.adopt_epoch(&mut radio_off(), &mut random, prepare()), Outcome::Refused(Refusal::Attempt));
+}
+
+#[cfg(feature = "host-verify")]
+#[allow(dead_code)]
+#[path = "support/hub.rs"]
+mod epoch_fixture;

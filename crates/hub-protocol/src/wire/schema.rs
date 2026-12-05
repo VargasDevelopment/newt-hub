@@ -51,6 +51,8 @@ pub enum Form {
     InventoryRow,
     Inventory,
     ManifestRow,
+    // Preserve the untagged variants' discriminants above.
+    CutoverAbort = 49,
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +132,7 @@ const ONE: Field = Uint(1, 1);
 const TWO: Field = Uint(2, 2);
 const COUNT: Field = Uint(0, u64::MAX);
 const ROLE: Field = Uint(1, 2);
+const SEALING_PURPOSE: Field = Uint(1, 4);
 const REVISION: Field = Uint(1, u32::MAX as u64);
 const BEFORE_OVERFLOW: Field = Uint(1, (u32::MAX - 1) as u64);
 const ID: Field = Fixed(16);
@@ -141,14 +144,14 @@ const MAYBE_HASH: Field = Nullable(&HASH);
 const TRUST: Field = Choice(CaTrust, PinTrust);
 const ORIGIN: Field = Text(Origin);
 const TEXT: Field = Text(Exact);
-const OPERATION: Field = Uint(1, 18);
+const OPERATION: Field = Uint(1, 24);
 // Drop loss reasons: 1 missing, 2 corrupt.
 const REASON: Field = Uint(1, 2);
 
 impl Form {
     pub fn tag(self) -> Option<u64> {
         let value = self as u8;
-        (value <= SuppressionEntry as u8).then_some(u64::from(value))
+        (value <= SuppressionEntry as u8 || self == CutoverAbort).then_some(u64::from(value))
     }
 
     pub fn position(self, name: Name) -> Option<usize> {
@@ -241,6 +244,7 @@ impl Form {
             ],
             RosterCheckpoint => &[HASH, HASH, COUNT, COUNT],
             CutoverIntent => &[ONE, ONE, HASH, HASH, HASH],
+            CutoverAbort => &[ONE, HASH, HASH],
             ServiceProof => &[
                 ONE,
                 ONE,
@@ -262,8 +266,8 @@ impl Form {
                 Uint(1, 4),
                 MAYBE_HASH,
             ],
-            LocalSealingInfo => &[ONE, ONE, ROLE],
-            LocalSealingHeader => &[ONE, ONE, HASH, ROLE],
+            LocalSealingInfo => &[ONE, ONE, SEALING_PURPOSE],
+            LocalSealingHeader => &[ONE, ONE, HASH, SEALING_PURPOSE],
             LocalSealedRecord => &[
                 Nested(LocalSealingHeader),
                 NONCE,

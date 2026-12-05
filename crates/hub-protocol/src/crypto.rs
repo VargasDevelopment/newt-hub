@@ -1,19 +1,46 @@
 mod hpke_base;
+mod radio;
+#[cfg(target_os = "none")]
+#[allow(unsafe_code)]
+mod sdk;
+#[cfg(any(test, feature = "crypto-vectors"))]
+pub mod vectors;
+
+#[cfg(target_os = "none")]
+pub(crate) use sdk::Sha256 as FileHash;
+#[cfg(not(target_os = "none"))]
+#[derive(Default)]
+pub(crate) struct FileHash(Sha256);
+
+#[cfg(not(target_os = "none"))]
+impl FileHash {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+    pub(crate) fn finish(&mut self) -> [u8; 32] {
+        self.0.finalize_reset().into()
+    }
+}
 
 use aes_gcm_siv::{
     Aes256GcmSiv, Nonce, Tag,
     aead::{AeadInOut, KeyInit},
 };
+#[cfg(not(target_os = "none"))]
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
+#[cfg(not(target_os = "none"))]
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+// The pinned C3 SDK's X25519 ladders rely on blinding around variable-time
+// MPI arithmetic. Keep Dalek's constant-time implementation on the device.
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::canonical_x25519;
 
-pub use hpke::rand_core::{TryCryptoRng, TryRng};
 pub use hpke_base::{WrapSeal, open_wrap, seal_wrap};
+pub use radio::{RadioEntropy, RadioPort};
+pub use rand_core::{TryCryptoRng, TryRng};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -25,26 +52,40 @@ pub enum Error {
     Authentication,
 }
 
+// Keep the one-shot SDK context and its cleanup out of protocol callers.
+#[cfg_attr(target_os = "none", inline(never))]
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
+    let mut hash = FileHash::default();
+    hash.update(bytes);
+    hash.finish()
 }
 
-fn mac(key: &[u8], bytes: &[u8]) -> Hmac<Sha256> {
-    let mut state =
-        <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key).expect("HMAC accepts all key lengths");
-    state.update(bytes);
-    state
+pub(crate) fn hmac_parts<const N: usize>(key: &[u8], parts: [&[u8]; N], output: &mut [u8; 32]) {
+    #[cfg(not(target_os = "none"))]
+    {
+        let mut state = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key)
+            .expect("HMAC accepts all key lengths");
+        for part in parts {
+            state.update(part);
+        }
+        output.copy_from_slice(state.finalize().into_bytes().as_slice());
+    }
+    #[cfg(target_os = "none")]
+    sdk::hmac(key, parts, output);
 }
 
 pub fn hmac_sha256(key: &[u8], bytes: &[u8]) -> [u8; 32] {
-    mac(key, bytes).finalize().into_bytes().into()
+    let mut output = [0; 32];
+    hmac_parts(key, [bytes], &mut output);
+    output
 }
 
 pub fn verify_hmac_sha256(key: &[u8], bytes: &[u8], expected: &[u8; 32]) -> bool {
-    // Fixed-size verification compares through the MAC's zeroizing output.
-    mac(key, bytes).verify(expected.into()).is_ok()
+    let actual = Zeroizing::new(hmac_sha256(key, bytes));
+    bool::from(actual.ct_eq(expected))
 }
 
+#[cfg(not(target_os = "none"))]
 pub fn hkdf_sha256(
     salt: Option<&[u8]>,
     input: &[u8],
@@ -57,8 +98,36 @@ pub fn hkdf_sha256(
     expander.expand(info, output).map_err(|_| Error::Bounds)
 }
 
+#[cfg(target_os = "none")]
+pub fn hkdf_sha256(
+    salt: Option<&[u8]>,
+    input: &[u8],
+    info: &[u8],
+    output: &mut [u8],
+) -> Result<(), Error> {
+    if output.len() > 255 * 32 {
+        return Err(Error::Bounds);
+    }
+    // RFC 5869 over the same SDK SHA engine. Keep the PRK and prior block in
+    // owned, wiped storage and avoid the SDK generic HMAC's temporary digest.
+    let mut prk = Zeroizing::new([0; 32]);
+    hmac_parts(salt.unwrap_or(&[]), [input], &mut prk);
+    let mut block = Zeroizing::new([0; 32]);
+    let mut previous = Zeroizing::new([0; 32]);
+    let mut used = 0;
+    for (index, chunk) in output.chunks_mut(32).enumerate() {
+        let counter = [(index + 1) as u8];
+        hmac_parts(&prk[..], [&previous[..used], info, &counter], &mut block);
+        chunk.copy_from_slice(&block[..chunk.len()]);
+        previous.copy_from_slice(&block[..]);
+        used = block.len();
+    }
+    Ok(())
+}
+
 /// Owns entropy availability for one network boot. The firmware must open it
 /// only after validating live RF entropy or a freshly seeded CSPRNG.
+/// On the reader that is `RadioEntropy::open`.
 /// A source with secret state must provide its own cleanup on drop.
 pub struct NetworkEntropy<R> {
     source: R,
@@ -96,11 +165,62 @@ impl<R: TryCryptoRng> NetworkEntropy<R> {
         result
     }
 
+    /// Draw everything one signature blinds with. Drawn before the key is
+    /// used, so no draw runs on the signing stack, and in place, so no moved
+    /// copy outlives it.
+    pub(crate) fn blind(&mut self, blinding: &mut Blinding) -> Result<(), Error> {
+        self.fill(&mut *blinding.pool)
+    }
+
     pub fn key(&mut self) -> Result<Zeroizing<[u8; 32]>, Error> {
         let mut key = Zeroizing::new([0; 32]);
         self.fill(&mut *key)?;
         Ok(key)
     }
+}
+
+/// Live entropy for one signature. Only `NetworkEntropy` makes one.
+pub struct Blinding {
+    pool: Zeroizing<[u8; BLINDING]>,
+    used: usize,
+    failed: bool,
+}
+
+impl Blinding {
+    pub(crate) fn new() -> Self {
+        Self {
+            pool: Zeroizing::new([0; BLINDING]),
+            used: 0,
+            failed: false,
+        }
+    }
+
+    /// Take the next bytes. The pool is finite: a request it cannot meet ends
+    /// the signature rather than blind with a repeat.
+    pub fn fill(&mut self, output: &mut [u8]) -> Result<(), Error> {
+        let left = self.pool.get(self.used..).unwrap_or_default();
+        let Some(bytes) = left.get(..output.len()) else {
+            self.failed = true;
+            output.zeroize();
+            return Err(Error::Entropy);
+        };
+        output.copy_from_slice(bytes);
+        self.used += output.len();
+        Ok(())
+    }
+
+    /// Whether a request ever asked for more than it held.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    pub(crate) fn used(&self) -> bool {
+        self.used != 0
+    }
+}
+
+pub fn wrap_public(secret: &[u8; 32]) -> [u8; 32] {
+    PublicKey::from(&StaticSecret::from(*secret)).to_bytes()
 }
 
 pub struct PairingSecret(StaticSecret);
@@ -116,15 +236,23 @@ impl PairingSecret {
 
     /// Consume the ephemeral secret so one attempt can derive only one DH value.
     pub fn agree(self, public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, Error> {
-        if !canonical_x25519(public) {
-            return Err(Error::Key);
-        }
-        let shared = self.0.diffie_hellman(&PublicKey::from(*public));
-        if bool::from(shared.as_bytes().ct_eq(&[0; 32])) {
-            return Err(Error::Key);
-        }
-        Ok(Zeroizing::new(*shared.as_bytes()))
+        agree(&self.0, public)
     }
+}
+
+fn x25519_agree(secret: &[u8; 32], public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, Error> {
+    agree(&StaticSecret::from(*secret), public)
+}
+
+fn agree(secret: &StaticSecret, public: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, Error> {
+    if !canonical_x25519(public) {
+        return Err(Error::Key);
+    }
+    let shared = secret.diffie_hellman(&PublicKey::from(*public));
+    if bool::from(shared.as_bytes().ct_eq(&[0; 32])) {
+        return Err(Error::Key);
+    }
+    Ok(Zeroizing::new(*shared.as_bytes()))
 }
 
 pub struct RecordSeal {
@@ -132,6 +260,8 @@ pub struct RecordSeal {
     pub tag: [u8; 16],
 }
 
+// A signature's blinding is a few 32-byte scalars, one nonce retry included.
+const BLINDING: usize = 8 * 32;
 const MAX_RECORD_AAD: usize = 1024;
 
 /// Use this for fresh seals. A retry sends the saved nonce, ciphertext and

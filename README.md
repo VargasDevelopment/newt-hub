@@ -1,18 +1,79 @@
-# Newt Hub protocol
+# Newt Hub
+
+Newt Hub syncs encrypted reading positions. The server runs HTTPS and uses one
+persistent SQLite database. Self-hosting requires Docker with Compose, a
+stable HTTPS origin reachable by your readers, and a TLS certificate chain
+and key for that origin. No managed Newt service is required.
+
+## Run with Docker Compose
+
+1. Save the PEM chain (leaf first) and private key as `cert.pem` and
+   `key.pem` in a directory outside this repository. Your readers need to trust
+   that certificate according to their setup profile.
+2. In the repository root, set these local values in `.env`:
+
+   ```dotenv
+   HUB_ORIGIN=https://hub.example.com:8443
+   HUB_TLS_DIR=/absolute/path/to/tls
+   HUB_LISTEN_ADDRESS=0.0.0.0
+   ```
+
+   The default listener is loopback and the default published port is 8443.
+   Set `HUB_PORT` to publish another port. `HUB_ORIGIN` is the address that
+   appears in the readers' setup files and proofs. Use the port that readers
+   dial and keep this origin stable for the life of the database.
+3. Build and start the same image used for the managed deployment:
+
+   ```sh
+   docker compose up -d --build
+   docker compose logs hub
+   ```
+
+Compose mounts the TLS files read-only and keeps `/data/hub.sqlite` and its
+WAL in the named `hub-data` volume. Use one instance per volume. To update,
+check out the reviewed commit and rerun `docker compose up -d --build`.
+Use SQLite's online backup command before an update. Keep the backup outside
+the volume and verify that it opens. `docker compose down` retains the
+volume. Avoid its `--volumes` option on an installation you want to keep.
+
+For rollback, return to a known-good commit that supports the on-disk schema
+and reuse the same volume. A migration can make older builds incompatible.
+Check schema compatibility before a rollback. Keep writes stopped during any
+restore and account for changes since the backup before choosing to restore it.
+To enroll a reader, export the same `HUB_ORIGIN` in your shell and run:
+
+```sh
+docker compose exec -w /data hub newt-hub add-a-newt \
+  --origin "$HUB_ORIGIN" --cert /tls/cert.pem --key /tls/key.pem --db /data/hub.sqlite
+docker compose cp hub:/data/newt-sync.txt /path/to/card/Newt/Sync/newt-sync.txt
+docker compose exec -T hub rm /data/newt-sync.txt
+```
+
+Create the card's `Newt/Sync` directory first. Copy the file before removing
+the container's copy. The setup file is a short-lived credential. Complete
+setup before issuing another file. For details, see the
+[reader enrollment contract](docs/PROTOCOL.md).
+
+The [managed deployment](docs/FOUNDER-DEPLOY.md) has its own Railway,
+Cloudflare, and backup configuration.
+
+## Protocol library
 
 `crates/hub-protocol` provides the version 1 deterministic CBOR codec and
 cryptographic primitives. It uses caller-owned buffers and builds without
 `std` or an allocator. The default build has no external dependencies.
 
 - `client-crypto` enables AES-256-GCM-SIV, X25519, HPKE Base, SHA-256,
-  HMAC, HKDF and the roster chain verifier. Callers open an entropy
+  HMAC, HKDF, the roster chain verifier and `client`, the device side of the
+  service routes. Callers open an entropy
   session only after establishing fresh entropy in the current network
   boot. Retry by sending the saved sealed bytes. The record profile allows
   up to 2^32 fresh seals per content key with 512-byte plaintext,
   including failed and staged seals.
 - `host-verify` enables host P-256 point and prehash signature verification
-  (`roster::P256::HOST`) and the host roster store. A firmware caller
-  supplies its SDK point check and prehash verifier as `roster::P256`.
+  (`roster::P256::HOST`, `verify::HostPort`) and the host roster store. A
+  firmware caller implements `ecdsa::P256Port` over its SDK and passes
+  `roster::P256::of` it.
 - Supply limits for each variable field through `wire::Bounds`. Field
   numbers count from zero after the purpose tag. Byte and text limits
   measure payload bytes. List limits count rows. The schemas bound nesting
@@ -95,14 +156,23 @@ origin. Later starts refuse a database for another origin and any file that
 is not a Hub database, without changing it.
 
 For a device test against a running Hub, seed a new database before the
-first start. The development-only `dev-seed` example installs the generated
-genesis fixture and one device grant, and prints the origin, collection,
-grant, device ID and the fixture device key. It refuses a database that
-already exists and is not part of the `newt-hub` binary.
+first start. The development-only `dev-seed` example installs a synthetic
+collection and prints the origin, the roster head, the roster's genesis, the
+collection keys and each reader's device ID, grant and keys. `--readers 2`
+adds a second reader with a signed roster commit, which it prints as
+`successor`, and prints that reader's fields with the suffix `2`; each reader
+has its own grant, because a grant holds one live challenge. Every key
+is a public test value and the output repeats, so never use it for a real
+collection. It refuses a database that already exists and is not part of the
+`newt-hub` binary.
 
 ```sh
 cargo run --locked -p newt-hub-server --example dev-seed -- \
-  --origin https://hub.example.com:8443 --db .dev-hub/hub.sqlite > .dev-hub/device.txt
+  --origin https://hub.example.com:8443 --db .dev-hub/hub.sqlite \
+  --readers 2 > .dev-hub/device.txt
 ```
 
 The server tests run `tools/dev-tls.sh` and so need the `openssl` CLI.
+
+The private managed profile has separate [founder deployment](docs/FOUNDER-DEPLOY.md)
+and [operator instructions](docs/HUB-OPERATIONS.md).

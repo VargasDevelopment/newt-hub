@@ -1,5 +1,5 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod cbor;
 pub mod wire;
@@ -9,9 +9,13 @@ pub use cbor::{Decoder, Encoder, Error, canonical_x25519};
 #[cfg(feature = "client-crypto")]
 pub mod backup;
 #[cfg(feature = "client-crypto")]
+pub mod client;
+#[cfg(feature = "client-crypto")]
 pub mod crypto;
 #[cfg(feature = "client-crypto")]
 pub mod device;
+#[cfg(feature = "client-crypto")]
+pub mod ecdsa;
 #[cfg(all(feature = "host-verify", not(target_os = "none")))]
 pub mod verify;
 

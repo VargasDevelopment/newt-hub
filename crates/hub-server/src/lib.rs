@@ -3,11 +3,16 @@
 //! only routes bodies, bounds work and maps outcomes to status codes.
 
 mod config;
+mod control;
+mod operational_log;
 mod serve;
+mod setup;
 pub mod sqlite;
 
 pub use config::{Config, Deadlines, USAGE};
+pub use control::{control, retire};
 pub use serve::{Instance, StartError};
+pub use setup::add_a_newt;
 
 use newt_hub_protocol::hub::{self, Entropy};
 

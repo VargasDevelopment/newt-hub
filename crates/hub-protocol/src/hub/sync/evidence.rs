@@ -1120,7 +1120,7 @@ impl Chain<'_> {
             return Ok(None);
         };
         let state = state.checkpoint();
-        if self.roster.successor(state.version).map_err(store)? != Some(proof.successor) {
+        if self.roster.successor(state.version).map_err(store)? != Some(proof.successor.encoded()) {
             return Err(Error::Refused);
         }
         Ok(Some(state))

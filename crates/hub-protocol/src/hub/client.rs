@@ -5,12 +5,13 @@
 
 use std::{string::String, vec, vec::Vec};
 
-use super::{Hash, Id, Operation, codec, encode, encode_form, fixed, service_proof};
+use super::{Hash, Id, Operation, codec, encode, fixed};
+pub use crate::client::{Binding, DropProof, Outcome, Position};
 use crate::{
-    Decoder,
-    crypto::{NetworkEntropy, TryCryptoRng, open_record, seal_record, sha256},
-    roster::{Checkpoint, VerifiedRoster, durable::DurableRoster},
-    wire::{Bounds, Form, MAX_SUCCESSORS, Name, V1Bounds},
+    client::{self, Body, Challenge, Cites, MAX_ORDINARY_ENVELOPE, Read, Request, Service, Writer},
+    crypto::{NetworkEntropy, TryCryptoRng, sha256},
+    roster::{Checkpoint, P256, SignedSuccessor, VerifiedRoster, durable::DurableRoster},
+    wire::{Fault, Form, Name, RECORD_BUCKET},
 };
 
 /// Waits after consecutive retryable failures. After the last one the
@@ -39,6 +40,8 @@ pub enum Error {
     Rekey,
     /// A local durable read or write failed.
     Store,
+    /// A platform operation could not run. Nothing was judged; try again.
+    Unavailable,
 }
 
 impl From<crate::Error> for Error {
@@ -47,9 +50,27 @@ impl From<crate::Error> for Error {
     }
 }
 
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Self {
+        client::Error::from(fault).into()
+    }
+}
+
 impl From<super::Error> for Error {
     fn from(_: super::Error) -> Self {
         Self::Invalid
+    }
+}
+
+impl From<client::Error> for Error {
+    fn from(error: client::Error) -> Self {
+        match error {
+            client::Error::Wire(_) | client::Error::Invalid => Self::Invalid,
+            client::Error::Refused => Self::Refused,
+            client::Error::Ahead => Self::Ahead,
+            client::Error::Unavailable => Self::Unavailable,
+            client::Error::Crypto | client::Error::Sign(_) => Self::Crypto,
+        }
     }
 }
 
@@ -73,13 +94,6 @@ pub enum Failure {
     Retryable,
     Refused,
     Invalid,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Committed(Hash),
-    Conflict,
-    Pending,
 }
 
 pub struct Client<S> {
@@ -111,10 +125,9 @@ impl<S: Signer> Client<S> {
         operation: Operation,
         request: &[u8],
     ) -> Result<Vec<u8>> {
-        let digest = sha256(request);
         let mut delays = RETRY_DELAYS.into_iter();
         loop {
-            match self.attempt(transport, operation, request, &digest) {
+            match self.attempt(transport, operation, request) {
                 Ok(reply) => return Ok(reply),
                 Err(Failure::Retryable) => match delays.next() {
                     Some(seconds) => transport.pause(seconds),
@@ -124,6 +137,17 @@ impl<S: Signer> Client<S> {
                 Err(Failure::Invalid) => return Err(Error::Invalid),
             }
         }
+    }
+
+    /// Begin or resume the exact frozen write set for a signed removal.
+    pub fn begin_cutover(
+        &self, transport: &mut impl Transport, intent: &[u8], signature: &[u8; 64],
+    ) -> Result<Vec<client::cutover::Source>> {
+        let request = encode(intent.len() + 70, |out| client::cutover::write_begin(out, intent, signature))?;
+        let reply = self.call(transport, Operation::CutoverBegin, &request)?;
+        let service = Service { origin: &self.origin, grant: &self.grant, collection: &self.collection };
+        Ok(client::cutover::began(&service, &sha256(&request), intent, &reply)?
+            .sources()?.collect::<client::Result<_>>()?)
     }
 
     /// Send a mutation and check that the receipt answers exactly it.
@@ -159,153 +183,105 @@ impl<S: Signer> Client<S> {
         transport: &mut impl Transport,
         operation: Operation,
         request: &[u8],
-        digest: &Hash,
     ) -> core::result::Result<Vec<u8>, Failure> {
-        let ask = encode(19, |out| {
-            out.array(1)?;
-            out.bytes(&self.grant)
-        })
-        .map_err(|_| Failure::Invalid)?;
-        let reply = transport.post(Operation::Challenge, &ask)?;
-        let mut input = Decoder::new(&reply);
-        let challenge = match (input.array(1), input.fixed::<32>()) {
-            (Ok(1), Ok(challenge)) if input.remaining().is_empty() => *challenge,
-            _ => return Err(Failure::Invalid),
-        };
-        let proof = service_proof(
-            &self.origin,
-            &self.grant,
-            &self.collection,
-            operation,
-            &challenge,
-            digest,
-        )
-        .map_err(|_| Failure::Invalid)?;
-        let signature = self.signer.sign_prehash(&sha256(&proof));
-        let mut body = encode(52, |out| {
-            out.array(4)?;
-            out.bytes(&self.grant)?;
-            out.bytes(&challenge)
-        })
-        .map_err(|_| Failure::Invalid)?;
-        body.extend_from_slice(request);
-        body.extend(encode(66, |out| out.bytes(&signature)).map_err(|_| Failure::Invalid)?);
-        transport.post(operation, &body)
+        let service = self.service();
+        let reply = transport.post(Operation::Challenge, &service.ask())?;
+        let challenge = Challenge::decode(&reply).map_err(|_| Failure::Invalid)?;
+        let mut buffer = vec![0; request.len() + Body::OVERHEAD];
+        let mut body = Body::write(operation, &mut buffer, |out| out.raw(request))
+            .map_err(|_| Failure::Invalid)?;
+        let body = body
+            .sign(&service, challenge, |digest| {
+                Ok(self.signer.sign_prehash(digest))
+            })
+            .map_err(|_| Failure::Invalid)?;
+        transport.post(operation, body)
     }
 
     fn outcome(&self, reply: &[u8], operation: Operation, request: &Hash) -> Result<Outcome> {
-        let receipt = codec().decode(Form::Receipt, reply)?;
-        let field = |index| receipt.field(index);
-        let text = field(2)?.text()?;
-        let scoped = text == self.origin
-            && fixed::<16>(field(3)?).ok() == Some(self.grant)
-            && fixed::<32>(field(4)?).ok() == Some(self.collection)
-            && field(5)?.uint().ok() == Some(operation as u64)
-            && fixed::<32>(field(6)?).ok().as_ref() == Some(request);
-        if !scoped {
-            return Err(Error::Invalid);
-        }
-        let identity = field(8)?;
-        match (field(7)?.uint()?, identity.is_null()) {
-            (1, false) => Ok(Outcome::Committed(fixed(identity)?)),
-            (2, true) => Ok(Outcome::Conflict),
-            (3, true) => Ok(Outcome::Pending),
-            (4, true) => Err(Error::Refused),
-            _ => Err(Error::Invalid),
+        Ok(self.service().outcome(reply, operation, request)?)
+    }
+
+    fn service(&self) -> Service<'_> {
+        Service {
+            origin: &self.origin,
+            grant: &self.grant,
+            collection: &self.collection,
         }
     }
 }
 
 /// Request arrays for the record and roster routes.
 pub fn record_read(book: &Id) -> Vec<u8> {
-    let mut request = vec![0x81, 0x50];
-    request.extend_from_slice(book);
-    request
+    request(&Request::RecordRead { book }).expect("fits")
 }
 
 pub fn record_cas(base: Option<u32>, envelope: &[u8]) -> Result<Vec<u8>> {
-    let mut request = encode(6, |out| {
-        out.array(2)?;
-        match base {
-            Some(revision) => out.uint(revision.into()),
-            None => out.null(),
-        }
-    })?;
-    request.extend_from_slice(envelope);
-    Ok(request)
+    request(&Request::RecordCas { base, envelope })
 }
 
 pub fn roster_read(after: Option<&Hash>) -> Vec<u8> {
-    match after {
-        Some(head) => [&[0x81, 0x58, 0x20][..], head].concat(),
-        None => vec![0x81, 0xf6],
-    }
+    request(&Request::RosterRead { after }).expect("fits")
+}
+
+fn request(request: &Request<'_>) -> Result<Vec<u8>> {
+    let size = match request {
+        Request::RecordCas { envelope, .. } => envelope.len(),
+        _ => 0,
+    };
+    Ok(encode(size + 40, |out| request.write(out))?)
 }
 
 /// A pairing/relay request: write `message` at `step`, or read it with None.
 pub fn relay(attempt: &Id, step: usize, message: Option<&[u8]>) -> Result<Vec<u8>> {
-    Ok(encode(message.map_or(0, <[u8]>::len) + 32, |out| {
-        out.array(3)?;
-        out.bytes(attempt)?;
-        out.uint(step as u64)?;
-        match message {
-            Some(message) => out.bytes(message),
-            None => out.null(),
-        }
-    })?)
+    let mut output = [0; client::pairing::MAX_MESSAGE + 32];
+    let request = client::pairing::PairingRequest::Relay {
+        attempt,
+        step: step as u64,
+        message,
+    };
+    Ok(request.encode(&mut output)?.into())
 }
 
 /// A relay read reply: the step's message, or None while it is unwritten.
 pub fn relay_message(reply: &[u8]) -> Result<Option<&[u8]>> {
-    let mut input = Decoder::new(reply);
-    let message = if input.next()? == 0xf6 {
-        input.null()?;
-        None
-    } else {
-        Some(input.bytes(super::MAX_RELAY_MESSAGE)?)
-    };
-    if !input.remaining().is_empty() {
-        return Err(Error::Invalid);
-    }
-    Ok(message)
+    Ok(client::pairing::relay_message(reply)?)
 }
 
 /// A roster/commit request: the signed successor and the wraps it issues,
 /// in recipient order.
 pub fn roster_commit(signed: &[u8], wraps: &[impl AsRef<[u8]>]) -> Result<Vec<u8>> {
-    commit(None, signed, wraps)
+    let size = wraps.iter().map(|wrap| wrap.as_ref().len()).sum::<usize>() + signed.len() + 48;
+    Ok(encode(size, |out| {
+        client::pairing::write_commit(out, signed, wraps.iter().map(AsRef::as_ref))
+    })?)
+}
+
+/// A cutover/stage request for one sealed replacement.
+pub fn cutover_stage(intent: &Hash, envelope: &[u8]) -> Result<Vec<u8>> {
+    Ok(encode(envelope.len() + 35, |out| client::cutover::write_stage(out, intent, envelope))?)
 }
 
 /// A cutover/commit request for the staged intent with this digest.
 pub fn cutover_commit(intent: &Hash, signed: &[u8], wraps: &[impl AsRef<[u8]>]) -> Result<Vec<u8>> {
-    commit(Some(intent), signed, wraps)
-}
-
-fn commit(intent: Option<&Hash>, signed: &[u8], wraps: &[impl AsRef<[u8]>]) -> Result<Vec<u8>> {
     let size = wraps.iter().map(|wrap| wrap.as_ref().len()).sum::<usize>() + signed.len() + 48;
     Ok(encode(size, |out| {
-        out.array(2 + usize::from(intent.is_some()))?;
-        if let Some(intent) = intent {
-            out.bytes(intent)?;
-        }
-        out.raw(signed)?;
-        out.array(wraps.len())?;
-        wraps.iter().try_for_each(|wrap| out.raw(wrap.as_ref()))
+        client::cutover::write_commit(out, intent, signed, wraps.iter().map(AsRef::as_ref))
     })?)
 }
 
 /// A wrap/read request for this device's wrap at its verified head.
 pub fn wrap_read(head: &Hash, recipient: &Id) -> Vec<u8> {
-    [&[0x82, 0x58, 0x20][..], head, &[0x50], recipient].concat()
+    encode(52, |out| {
+        client::pairing::write_wrap_read(out, head, recipient)
+    })
+    .expect("fits")
 }
 
 /// A wrap/read reply: the committed wrap, or None when the head commits
 /// none to this device. Verify it against the head before opening it.
 pub fn wrap(reply: &[u8]) -> Result<Option<&[u8]>> {
-    if reply == [0xf6] {
-        return Ok(None);
-    }
-    Ok(Some(codec().decode(Form::Wrap, reply)?.encoded()))
+    Ok(client::pairing::wrap(reply)?)
 }
 
 /// A roster/read reply: genesis (null for a suffix) and signed successors.
@@ -316,191 +292,36 @@ pub struct Chain<'a> {
 }
 
 pub fn chain(reply: &[u8]) -> Result<Chain<'_>> {
-    let codec = codec();
-    let mut input = Decoder::new(reply);
-    if input.array(2)? != 2 {
-        return Err(Error::Invalid);
-    }
-    let genesis = if input.next()? == 0xf6 {
-        input.null()?;
-        None
-    } else {
-        Some(codec.take(Form::Genesis, &mut input)?.encoded())
-    };
-    let count = input.array(MAX_SUCCESSORS as usize)?;
-    let successors = (0..count)
-        .map(|_| Ok(codec.take(Form::SignedSuccessor, &mut input)?.encoded()))
-        .collect::<Result<_>>()?;
-    if !input.remaining().is_empty() {
-        return Err(Error::Invalid);
-    }
+    let chain = client::chain(P256::HOST, reply)?;
     Ok(Chain {
-        genesis,
-        successors,
+        genesis: chain.genesis,
+        successors: chain
+            .map(|signed| signed.map(|signed| signed.encoded()))
+            .collect::<client::Result<_>>()?,
     })
-}
-
-/// A record/read drop proof: the signed rotation whose manifest drops the
-/// book, the hash of its signed body (the state it adopts) and the book ID.
-/// None of it counts until the rotation is found in the durable chain.
-pub struct DropProof<'a> {
-    pub successor: &'a [u8],
-    pub head: Hash,
-    pub book: Id,
 }
 
 pub fn drop_proof(reply: &[u8]) -> Result<DropProof<'_>> {
-    let codec = codec();
-    let mut input = Decoder::new(reply);
-    if input.array(2)? != 2 {
-        return Err(Error::Invalid);
-    }
-    let successor = codec.take(Form::SignedSuccessor, &mut input)?;
-    let book = *input.fixed()?;
-    if !input.remaining().is_empty() {
-        return Err(Error::Invalid);
-    }
-    Ok(DropProof {
-        successor: successor.encoded(),
-        head: successor_head(successor.encoded())?,
-        book,
-    })
+    Ok(client::drop_proof(P256::HOST, reply)?)
 }
 
-/// The one gate every record/read reply passes before anything else reads
-/// it: a record or drop proof for another collection or book is refused
-/// outright, never re-read as if it only cited newer roster state. An
-/// envelope names both in its header; a drop proof names its book and its
-/// rotation's core names the collection. An absent reply names nothing.
 pub fn scoped(reply: &[u8], collection: &Hash, book: &Id) -> Result<()> {
-    let codec = codec();
-    let named: (Hash, Id) = match reply.first() {
-        Some(0xf6) if reply.len() == 1 => return Ok(()),
-        Some(0x82) => {
-            let proof = drop_proof(reply)?;
-            let core = codec
-                .decode(Form::SignedSuccessor, proof.successor)?
-                .field(0)?
-                .view(Form::SignedBody)
-                .field(0)?
-                .view(Form::Core);
-            (fixed(core.field(2)?)?, proof.book)
-        }
-        _ => {
-            let header = codec
-                .decode(Form::Envelope, reply)?
-                .field(0)?
-                .view(Form::RecordHeader);
-            (fixed(header.field(2)?)?, fixed(header.field(3)?)?)
-        }
-    };
-    if named != (*collection, *book) {
-        return Err(Error::Refused);
-    }
+    Read::decode(P256::HOST, reply, collection, book)?;
     Ok(())
 }
 
-/// The head of the state a signed successor adopts: the hash of its signed
-/// body.
 pub fn successor_head(signed: &[u8]) -> Result<Hash> {
-    let successor = codec().decode(Form::SignedSuccessor, signed)?;
-    Ok(sha256(successor.field(0)?.encoded()))
+    Ok(SignedSuccessor::decode(P256::HOST, signed)?.head()?)
 }
 
-/// The roster state a record is bound to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Binding {
-    /// An ordinary write by the verified writer state.
-    Writer(Checkpoint),
-    /// A rotation's replacement of the predecessor: `target` is the adopting
-    /// state, `parent` its parent and `core` the hash of its core.
-    Migration {
-        parent: Checkpoint,
-        target: Checkpoint,
-        core: Hash,
-    },
-}
-
-impl Binding {
-    /// The state the record was written in: the writer, or the adopting
-    /// rotation.
-    pub fn state(&self) -> Checkpoint {
-        match *self {
-            Self::Writer(writer) => writer,
-            Self::Migration { target, .. } => target,
-        }
-    }
-}
-
-/// A reading position for one book under `binding`.
-pub struct Position<'a> {
-    pub book: Id,
-    pub revision: u32,
-    pub predecessor: Option<Hash>,
-    pub binding: Binding,
-    pub locator: &'a [u8],
-}
-
-/// Seal a fresh envelope. A retry sends the saved bytes, never a new seal.
-/// A migration seals the original locator over its source, the predecessor.
 pub fn seal_position(
     entropy: &mut NetworkEntropy<impl TryCryptoRng>,
     content_key: &[u8; 32],
     position: &Position<'_>,
 ) -> Result<Vec<u8>> {
-    let state = position.binding.state();
-    let header = encode_form(Form::RecordHeader, 256, |out| {
-        out.array(9)?;
-        out.uint(20)?;
-        out.uint(1)?;
-        out.uint(1)?;
-        out.bytes(&state.collection)?;
-        out.bytes(&position.book)?;
-        out.uint(position.revision.into())?;
-        out.uint(state.epoch)?;
-        match &position.predecessor {
-            Some(digest) => out.bytes(digest)?,
-            None => out.null()?,
-        }
-        match (position.binding, &position.predecessor) {
-            (Binding::Writer(writer), _) => {
-                out.array(3)?;
-                out.uint(21)?;
-                out.uint(writer.version)?;
-                out.bytes(&writer.head)
-            }
-            (
-                Binding::Migration {
-                    parent,
-                    target,
-                    core,
-                },
-                Some(source),
-            ) => {
-                out.array(6)?;
-                out.uint(22)?;
-                out.uint(parent.version)?;
-                out.bytes(&parent.head)?;
-                out.uint(target.version)?;
-                out.bytes(&core)?;
-                out.bytes(source)
-            }
-            (Binding::Migration { .. }, None) => Err(crate::Error::Schema),
-        }
-    })?;
-    let mut bucket = vec![0; V1Bounds.record_bucket()];
-    codec().pad_locator(position.locator, &mut bucket)?;
-    let seal =
-        seal_record(entropy, content_key, &header, &mut bucket).map_err(|_| Error::Crypto)?;
-    let mut envelope = vec![0x84];
-    envelope.extend_from_slice(&header);
-    envelope.extend(encode(bucket.len() + 64, |out| {
-        out.bytes(&seal.nonce)?;
-        out.bytes(&bucket)?;
-        out.bytes(&seal.tag)
-    })?);
-    codec().validate(Form::Envelope, &envelope)?;
-    Ok(envelope)
+    // A migration binding is longer than an ordinary one.
+    let mut out = vec![0; MAX_ORDINARY_ENVELOPE + 128];
+    Ok(client::seal_position(entropy, content_key, position, &mut out)?.into())
 }
 
 pub struct Opened {
@@ -523,80 +344,70 @@ pub fn open_position(
     bytes: &[u8],
 ) -> Result<Opened> {
     let head = roster.verified().map_err(|_| Error::Refused)?.checkpoint();
-    scoped(bytes, &head.collection, book)?;
-    let envelope = codec().decode(Form::Envelope, bytes)?;
-    let digest = sha256(bytes);
-    let header = envelope.field(0)?.view(Form::RecordHeader);
-    let field = |index| header.field(index);
-    let epoch = field(5)?.uint()?;
-    if epoch > head.epoch {
-        return Err(Error::Ahead);
-    }
-    if epoch != head.epoch {
-        return Err(Error::Refused);
-    }
-    let revision = u32::try_from(field(4)?.uint()?).map_err(|_| Error::Invalid)?;
-    let predecessor = field(6)?;
-    let predecessor = if predecessor.is_null() {
-        None
-    } else {
-        Some(fixed(predecessor)?)
+    let Read::Record(envelope) = Read::decode(P256::HOST, bytes, &head.collection, book)? else {
+        return Err(Error::Invalid);
     };
-    let binding = header.named(Name::Binding)?;
-    let binding = if Some(binding.tag()?) == Form::OrdinaryBinding.tag() {
-        let binding = binding.view(Form::OrdinaryBinding);
-        let writer = known(roster, &fixed(binding.field(1)?)?)?.checkpoint();
-        if writer.epoch != epoch || binding.field(0)?.uint()? != writer.version {
-            return Err(Error::Refused);
+    let epoch = envelope.current(&head)?;
+    let digest = envelope.digest();
+    let revision = envelope.revision()?;
+    let predecessor = envelope.predecessor()?;
+    let mut bucket = [0; RECORD_BUCKET];
+    let (binding, locator) = match envelope.cites()? {
+        Cites::Writer(_) => {
+            let record = envelope.admit(&head, |writer| cited(roster, writer))?;
+            let locator = record.open(content_key, &mut bucket)?;
+            (Binding::Writer(record.writer()), locator)
         }
-        Binding::Writer(writer)
-    } else {
-        let binding = binding.view(Form::MigrationBinding);
-        let parent = known(roster, &fixed(binding.field(1)?)?)?;
-        let core: Hash = fixed(binding.field(3)?)?;
-        let version = binding.field(2)?.uint()?;
-        if binding.field(0)?.uint()? != parent.checkpoint().version
-            || parent.checkpoint().version.checked_add(1) != Some(version)
-        {
-            return Err(Error::Refused);
-        }
-        let signed = roster
-            .successor(version)
-            .map_err(|_| Error::Refused)?
-            .ok_or(Error::Ahead)?;
-        let state = parent.advance(signed).map_err(|_| Error::Refused)?;
-        let target = state.checkpoint();
-        // The source equals the predecessor; the codec has checked that.
-        let source = (
-            book,
-            revision.checked_sub(1).ok_or(Error::Refused)?,
-            predecessor.ok_or(Error::Refused)?,
-        );
-        if state.core_hash() != Some(core)
-            || target.epoch != epoch
-            || !replaces(signed, source, &digest)?
-        {
-            return Err(Error::Refused);
-        }
-        Binding::Migration {
-            parent: parent.checkpoint(),
-            target,
-            core,
+        Cites::Migration(binding) => {
+            let parent = known(roster, &fixed(binding.field(1)?)?)?;
+            let core: Hash = fixed(binding.field(3)?)?;
+            let version = binding.field(2)?.uint()?;
+            if binding.field(0)?.uint()? != parent.checkpoint().version
+                || parent.checkpoint().version.checked_add(1) != Some(version)
+            {
+                return Err(Error::Refused);
+            }
+            let signed = roster
+                .successor(version)
+                .map_err(|_| Error::Refused)?
+                .ok_or(Error::Ahead)?;
+            let state = parent.advance(signed).map_err(|_| Error::Refused)?;
+            let target = state.checkpoint();
+            // The source equals the predecessor; the codec has checked that.
+            let source = (
+                book,
+                revision.checked_sub(1).ok_or(Error::Refused)?,
+                predecessor.ok_or(Error::Refused)?,
+            );
+            if state.core_hash() != Some(core)
+                || target.epoch != epoch
+                || !replaces(signed, source, &digest)?
+            {
+                return Err(Error::Refused);
+            }
+            let binding = Binding::Migration {
+                parent: parent.checkpoint(),
+                target,
+                core,
+            };
+            (binding, envelope.open(content_key, &mut bucket)?)
         }
     };
-    let nonce: [u8; 12] = fixed(envelope.field(1)?)?;
-    let tag: [u8; 16] = fixed(envelope.field(3)?)?;
-    let mut bucket = envelope.field(2)?.bytes()?.to_vec();
-    open_record(content_key, &nonce, header.encoded(), &tag, &mut bucket)
-        .map_err(|_| Error::Crypto)?;
-    let locator = codec().unpad_locator(&bucket)?.to_vec();
     Ok(Opened {
         revision,
         predecessor,
         binding,
-        locator,
+        locator: locator.to_vec(),
         digest,
     })
+}
+
+fn cited(roster: &DurableRoster, writer: &Writer) -> client::Result<Checkpoint> {
+    match roster.find(&writer.head) {
+        Ok(Some(state)) => Ok(state.checkpoint()),
+        Ok(None) => Err(client::Error::Ahead),
+        Err(_) => Err(client::Error::Refused),
+    }
 }
 
 /// A cited state at or before the durable head, or `Ahead` for one this

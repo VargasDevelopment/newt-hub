@@ -1,10 +1,19 @@
 #![cfg(all(feature = "client-crypto", feature = "host-verify"))]
 
+#[allow(dead_code)]
+mod support;
+
+use std::cell::Cell;
+
 use newt_hub_protocol::{
     crypto::sha256,
-    roster::{Error, P256, VerifiedRoster},
-    verify::p256_point,
+    ecdsa::{self, Blinding, Nonces, P256Port, Unavailable},
+    roster::{Checkpoint, Error, P256, VerifiedRoster, signed_successor},
+    verify::{HostPort, p256_point},
+    wire::{Codec, Form, V1Bounds},
 };
+
+use support::hub::fresh;
 
 fn hex(line: &str) -> Vec<u8> {
     line.as_bytes()
@@ -175,6 +184,15 @@ fn authority_signs_kinds_one_to_six_and_recovery_signs_only_kind_seven() {
             "{kind}"
         );
     }
+    let legal = fixture("signer-2-authority");
+    let retiring = fixture("signer-2-retiring");
+    assert_eq!(&legal[..legal.len() - 64], &retiring[..retiring.len() - 64]);
+    assert!(newt_hub_protocol::verify::HostPort::verify(
+        &support::hub::Key::new(1).public(),
+        &sha256(&retiring[2..retiring.len() - 66]),
+        retiring[retiring.len() - 64..].try_into().unwrap(),
+    ).unwrap());
+    assert_eq!(provision.advance(&retiring).err(), Some(Error::Signature));
     // Kind 4 is signed by the recovery key it provisions. Kind 7 is signed by
     // the parent authority.
     for (parent, legal, forged) in [
@@ -205,16 +223,272 @@ fn the_chain_accepts_its_sixty_fourth_successor_and_refuses_the_next() {
     assert_eq!(last.advance(&limit[64]).err(), Some(Error::Counter));
 }
 
-fn accept_any(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {
-    true
+thread_local! {
+    static POINTS: Cell<usize> = const { Cell::new(0) };
+    static VERIFIES: Cell<usize> = const { Cell::new(0) };
 }
 
-fn reject_any(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {
-    false
+/// The host's port, counting what the roster asks of it.
+struct Counted;
+
+impl P256Port for Counted {
+    fn point(encoded: &[u8; 65]) -> Result<bool, Unavailable> {
+        POINTS.set(POINTS.get() + 1);
+        HostPort::point(encoded)
+    }
+
+    fn verify(
+        public: &[u8; 65],
+        digest: &[u8; 32],
+        signature: &[u8; 64],
+    ) -> Result<bool, Unavailable> {
+        VERIFIES.set(VERIFIES.get() + 1);
+        HostPort::verify(public, digest, signature)
+    }
+
+    fn sign(
+        secret: &[u8; 32],
+        digest: &[u8; 32],
+        nonces: &mut Nonces,
+        blinding: &mut Blinding,
+        signature: &mut [u8; 64],
+    ) -> Result<(), Unavailable> {
+        HostPort::sign(secret, digest, nonces, blinding, signature)
+    }
+
+    fn scrub() {}
 }
 
-fn reject_point(_: &[u8; 65]) -> bool {
-    false
+/// (point checks, signature checks) that `work` asks for.
+fn counts(work: impl FnOnce()) -> (usize, usize) {
+    let before = (POINTS.get(), VERIFIES.get());
+    work();
+    (POINTS.get() - before.0, VERIFIES.get() - before.1)
+}
+
+fn signed_body(signed: &[u8]) -> Vec<u8> {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let signed = codec.decode(Form::SignedSuccessor, signed).unwrap();
+    signed.field(0).unwrap().encoded().to_vec()
+}
+
+/// A successor over `body` by a fixture key, whose scalar is a small integer.
+fn resign(body: &[u8], scalar: u8) -> Vec<u8> {
+    let mut secret = [0; 32];
+    secret[31] = scalar;
+    let signature = ecdsa::sign::<HostPort>(&secret, &sha256(body), &mut fresh(1)).unwrap();
+    let mut out = vec![0; body.len() + 68];
+    signed_successor(body, &signature, &mut out)
+        .unwrap()
+        .to_vec()
+}
+
+// The device verifies a whole chain in one roster. A forged link is refused
+// where it stands, and changes nothing: the true link still follows.
+#[test]
+fn a_whole_chain_verifies_in_place_and_a_forged_link_at_any_position_does_not() {
+    const SIGNERS: [u8; 2] = [1, 3];
+    let genesis = fixture("genesis");
+    let chain: Vec<_> = include_str!("fixtures/roster-limit.txt")
+        .lines()
+        .map(hex)
+        .take(64)
+        .collect();
+    let p256 = P256::of::<Counted>();
+    let start = || VerifiedRoster::genesis(p256, &sha256(&genesis), &genesis).unwrap();
+
+    let mut state = None;
+    let of_genesis = counts(|| state = Some(start()));
+    assert_eq!(of_genesis, (2, 0));
+    let mut state = state.unwrap();
+    for (index, link) in chain.iter().enumerate() {
+        // Two devices, with two P-256 keys each, and one signature.
+        let cost = counts(|| state.advance_in_place(link).unwrap());
+        assert_eq!(cost, (4, 1), "{index}");
+    }
+    let head = state.checkpoint();
+    assert_eq!(head.version, 64);
+
+    let mut state = start();
+    for (index, link) in chain.iter().enumerate() {
+        let body = signed_body(link);
+        // The first two links are the first authority's, then the two take turns.
+        let signer = usize::from(index >= 2 && index % 2 == 0);
+        assert_eq!(resign(&body, SIGNERS[signer]), *link, "{index}");
+
+        let mut signature = link.clone();
+        *signature.last_mut().unwrap() ^= 1;
+        let other = resign(&body, SIGNERS[1 - signer]);
+        let mut altered = link.clone();
+        // The last commitment's digest ends the body, before its null manifest.
+        let digest = link.len() - 66 - 2;
+        altered[digest] ^= 1;
+        for (forged, label) in [
+            (signature, "signature"),
+            (other, "signer"),
+            (altered, "body"),
+        ] {
+            let before = state.checkpoint();
+            assert_eq!(
+                state.advance_in_place(&forged),
+                Err(Error::Signature),
+                "{label} at {index}"
+            );
+            assert_eq!(state.checkpoint(), before);
+        }
+        // Skipping, repeating or reordering a link finds another parent.
+        for (at, other) in chain.iter().enumerate() {
+            if at != index {
+                let refused = state.advance_in_place(other);
+                assert_eq!(refused, Err(Error::Parent), "{at} at {index}");
+            }
+        }
+        state.advance_in_place(link).unwrap();
+    }
+    assert_eq!(state.checkpoint(), head);
+}
+
+#[test]
+fn a_successor_of_a_full_roster_costs_eighteen_point_checks_and_one_signature() {
+    let genesis = fixture("genesis");
+    let chain: Vec<_> = include_str!("fixtures/roster-maximal.txt")
+        .lines()
+        .map(hex)
+        .collect();
+    let p256 = P256::of::<Counted>();
+    let mut state = VerifiedRoster::genesis(p256, &sha256(&genesis), &genesis).unwrap();
+    let mut cost = (0, 0);
+    for link in &chain {
+        cost = counts(|| state.advance_in_place(link).unwrap());
+    }
+    assert_eq!(cost, (18, 1));
+}
+
+#[test]
+fn a_refused_successor_changes_nothing() {
+    let chain = main_chain();
+    let objects: Vec<_> = include_str!("fixtures/roster.txt")
+        .lines()
+        .map(|line| hex(line.split_once(' ').unwrap().1))
+        .collect();
+    let mut state = verify(&chain[0], []);
+    let mut refused = 0;
+    for link in &chain[1..] {
+        for object in &objects {
+            if state.advance(object).is_err() {
+                let before = (state.checkpoint(), state.core_hash());
+                assert!(state.advance_in_place(object).is_err());
+                assert_eq!((state.checkpoint(), state.core_hash()), before);
+                refused += 1;
+            }
+        }
+        let next = state.advance(link).unwrap();
+        state.advance_in_place(link).unwrap();
+        assert_eq!(state.checkpoint(), next.checkpoint());
+        assert_eq!(state.core_hash(), next.core_hash());
+    }
+    assert!(refused > 300, "{refused}");
+}
+
+// A stored body is the roster of its checkpoint, and of no other. The rebuilt
+// state judges every successor as the verified one does.
+#[test]
+fn a_body_rebuilds_only_the_state_whose_head_it_is() {
+    let chain = main_chain();
+    let objects: Vec<_> = include_str!("fixtures/roster.txt")
+        .lines()
+        .map(|line| hex(line.split_once(' ').unwrap().1))
+        .collect();
+    let result = |state: &VerifiedRoster, object: &[u8]| {
+        state
+            .advance(object)
+            .map(|next| (next.checkpoint(), next.core_hash()))
+    };
+    let mut state = verify(&chain[0], []);
+    for link in &chain[1..] {
+        state.advance_in_place(link).unwrap();
+        let body = signed_body(link);
+        let at = state.checkpoint();
+        // The slot starts with a good state, which no error may leave behind.
+        let load = |at: &Checkpoint, body: &[u8]| {
+            let mut slot = Some(state.clone());
+            let built = VerifiedRoster::from_body_into(&mut slot, P256::HOST, at, body);
+            assert_eq!(slot.is_some(), built.is_ok());
+            built.map(|()| slot.unwrap())
+        };
+        let rebuilt = load(&at, &body).unwrap();
+        assert_eq!(rebuilt.checkpoint(), at);
+        assert_eq!(rebuilt.core_hash(), state.core_hash());
+        for object in &objects {
+            assert_eq!(result(&rebuilt, object), result(&state, object));
+        }
+
+        for wrong in [
+            Checkpoint {
+                head: [0; 32],
+                ..at
+            },
+            Checkpoint {
+                collection: [0; 32],
+                ..at
+            },
+            Checkpoint {
+                version: at.version + 1,
+                ..at
+            },
+            Checkpoint {
+                epoch: at.epoch + 1,
+                ..at
+            },
+        ] {
+            assert_eq!(load(&wrong, &body).err(), Some(Error::Anchor));
+        }
+        for index in 0..body.len() {
+            let mut altered = body.clone();
+            altered[index] ^= 1;
+            assert!(load(&at, &altered).is_err(), "{index}");
+            assert!(load(&at, &body[..index]).is_err(), "{index}");
+        }
+        assert!(load(&at, &[&body[..], &[0]].concat()).is_err());
+        assert!(load(&at, link).is_err(), "a successor is not a body");
+    }
+    let mut slot = Some(verify(&chain[0], []));
+    let genesis = slot.as_ref().unwrap().checkpoint();
+    assert!(VerifiedRoster::from_body_into(&mut slot, P256::HOST, &genesis, &chain[0]).is_err());
+    slot = Some(state);
+    let wrong = VerifiedRoster::genesis_into(&mut slot, P256::HOST, &[0; 32], &chain[0]);
+    assert_eq!(wrong, Err(Error::Anchor));
+    assert!(slot.is_none());
+}
+
+const NO: u8 = 0;
+const YES: u8 = 1;
+
+/// A port with fixed answers; any other number must not be asked for.
+struct Says<const POINT: u8, const VERIFY: u8>;
+
+impl<const POINT: u8, const VERIFY: u8> P256Port for Says<POINT, VERIFY> {
+    fn point(_: &[u8; 65]) -> Result<bool, Unavailable> {
+        assert!(POINT <= YES, "a point reached the port");
+        Ok(POINT == YES)
+    }
+
+    fn verify(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> Result<bool, Unavailable> {
+        assert!(VERIFY <= YES, "a signature reached the port");
+        Ok(VERIFY == YES)
+    }
+
+    fn sign(
+        _: &[u8; 32],
+        _: &[u8; 32],
+        _: &mut Nonces,
+        _: &mut Blinding,
+        _: &mut [u8; 64],
+    ) -> Result<(), Unavailable> {
+        Err(Unavailable)
+    }
+
+    fn scrub() {}
 }
 
 // The device supplies its own P-256 port. The roster must consult it for both
@@ -224,17 +498,7 @@ fn injected_p256_port_decides_signatures_but_cannot_admit_high_s() {
     let genesis = fixture("genesis");
     let collection = sha256(&genesis);
     let high_s = fixture("high-s");
-    let anchor = |prehash| {
-        VerifiedRoster::genesis(
-            P256 {
-                point: p256_point,
-                prehash,
-            },
-            &collection,
-            &genesis,
-        )
-        .unwrap()
-    };
+    let anchor = |port| VerifiedRoster::genesis(port, &collection, &genesis).unwrap();
     assert_eq!(
         VerifiedRoster::genesis(P256::HOST, &collection, &genesis)
             .unwrap()
@@ -242,17 +506,16 @@ fn injected_p256_port_decides_signatures_but_cannot_admit_high_s() {
             .err(),
         Some(Error::Signature)
     );
-    let lenient = anchor(accept_any);
+    let lenient = anchor(P256::of::<Says<YES, YES>>());
     assert!(lenient.advance(&fixture("wrong-signer")).is_ok());
     assert_eq!(lenient.advance(&high_s).err(), Some(Error::Signature));
     assert_eq!(
-        anchor(reject_any).advance(&fixture("first-add")).err(),
+        anchor(P256::of::<Says<YES, NO>>())
+            .advance(&fixture("first-add"))
+            .err(),
         Some(Error::Signature)
     );
-    let no_points = P256 {
-        point: reject_point,
-        prehash: accept_any,
-    };
+    let no_points = P256::of::<Says<NO, YES>>();
     assert_eq!(
         VerifiedRoster::genesis(no_points, &collection, &genesis).err(),
         Some(Error::Wire(newt_hub_protocol::Error::Key))
@@ -287,27 +550,13 @@ fn halve(scalar: [u8; 32]) -> [u8; 32] {
     out
 }
 
-fn never_called(_: &[u8; 65], _: &[u8; 32], _: &[u8; 64]) -> bool {
-    panic!("an out-of-profile scalar reached the port");
-}
-
 // In-profile boundaries go to a port that accepts anything, so only the shared
 // scalar checks decide. Out-of-profile scalars go to a port that panics if
 // called. The signature is outside the signed body, so the head stays the same.
 #[test]
 fn scalars_outside_the_profile_never_reach_the_port() {
     let genesis = fixture("genesis");
-    let anchor = |prehash| {
-        VerifiedRoster::genesis(
-            P256 {
-                point: p256_point,
-                prehash,
-            },
-            &sha256(&genesis),
-            &genesis,
-        )
-        .unwrap()
-    };
+    let anchor = |port| VerifiedRoster::genesis(port, &sha256(&genesis), &genesis).unwrap();
     let mut successor = fixture("first-add");
     let signature = successor.len() - 64;
     let zero = [0; 32];
@@ -322,7 +571,11 @@ fn scalars_outside_the_profile_never_reach_the_port() {
     ] {
         successor[signature..signature + 32].copy_from_slice(&r);
         successor[signature + 32..].copy_from_slice(&s);
-        let port = if accepted { accept_any } else { never_called };
+        let port = if accepted {
+            P256::of::<Says<YES, YES>>()
+        } else {
+            P256::of::<Says<YES, 2>>()
+        };
         assert_eq!(
             anchor(port).advance(&successor).err(),
             (!accepted).then_some(Error::Signature),

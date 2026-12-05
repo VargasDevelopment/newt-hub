@@ -2,14 +2,98 @@ use std::process::ExitCode;
 
 use newt_hub_server::{Config, Instance};
 
+fn panic_notice(info: &std::panic::PanicHookInfo<'_>) -> String {
+    match info.location() {
+        Some(at) => format!("newt-hub: panic at {}:{}:{}", at.file(), at.line(), at.column()),
+        None => "newt-hub: panic".into(),
+    }
+}
+
+fn install_panic_hook() {
+    // Log only the panic location (never raw panic payloads) and abort so
+    // start-hub.sh and Railway restart the service instead of serving 503s.
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{}", panic_notice(info));
+        std::process::abort();
+    }));
+}
+
 fn main() -> ExitCode {
-    let config = match Config::from_args(std::env::args().skip(1)) {
+    install_panic_hook();
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "control") {
+        args.next();
+        let Some(command) = args.next() else {
+            eprintln!(
+                "usage: newt-hub control COMMAND DIRECTORY\n       \
+                 newt-hub control retire COLLECTION DEVICE DATABASE DIRECTORY"
+            );
+            return ExitCode::from(2);
+        };
+        if command == "retire" {
+            let (Some(collection), Some(device), Some(database), Some(directory), None) =
+                (args.next(), args.next(), args.next(), args.next(), args.next())
+            else {
+                eprintln!("usage: newt-hub control retire COLLECTION DEVICE DATABASE DIRECTORY");
+                return ExitCode::from(2);
+            };
+            return match newt_hub_server::retire(
+                directory.as_ref(),
+                database.as_ref(),
+                &collection,
+                &device,
+            ) {
+                Ok(status) => {
+                    println!("{status}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("newt-hub control: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        let (Some(directory), None) = (args.next(), args.next()) else {
+            eprintln!("usage: newt-hub control COMMAND DIRECTORY");
+            return ExitCode::from(2);
+        };
+        return match newt_hub_server::control(directory.as_ref(), &command) {
+            Ok(mode) => {
+                println!("{mode}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("newt-hub control: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let add = args.peek().is_some_and(|arg| arg == "add-a-newt");
+    if add {
+        args.next();
+    }
+    let config = match Config::from_args(args) {
         Ok(config) => config,
         Err(message) => {
             eprintln!("{message}\n\n{}", newt_hub_server::USAGE);
             return ExitCode::from(2);
         }
     };
+    if add {
+        return match newt_hub_server::add_a_newt(&config, std::path::Path::new("newt-sync.txt")) {
+            Ok(()) => {
+                println!(
+                    "Copy newt-sync.txt to /Newt/Sync/ on your Newt's card. Use it within 10 minutes."
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Add a Newt: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let instance = match Instance::start(&config) {
         Ok(instance) => instance,
         Err(error) => {
@@ -17,12 +101,33 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    eprintln!(
-        "newt-hub: serving {} on {}",
-        config.origin,
-        instance.address()
-    );
+    eprintln!("newt-hub: serving on {}", instance.address());
     instance.wait();
-    eprintln!("newt-hub: the accept loop stopped");
+    eprintln!("newt-hub: service loop stopped");
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install_panic_hook;
+
+    #[test]
+    #[ignore = "child process of production_panic_hook_aborts_and_omits_payload"]
+    fn panic_hook_child() {
+        install_panic_hook();
+        panic!("sensitive-request-payload");
+    }
+
+    #[test]
+    fn production_panic_hook_aborts_and_omits_payload() {
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args(["--ignored", "--exact", "tests::panic_hook_child", "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "hook must terminate nonzero");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("newt-hub: panic at "), "{stderr}");
+        assert!(!stderr.contains("sensitive-request-payload"), "{stderr}");
+    }
 }

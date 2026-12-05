@@ -2,7 +2,7 @@
 //! its own HKDF subkey of the dedicated NVS key, with the sealing header as
 //! AAD, so a record for one purpose or collection never opens as another.
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{Error, codec};
 use crate::{
@@ -17,6 +17,8 @@ use crate::{
 pub enum Purpose {
     Credentials = 1,
     CutoverKey = 2,
+    Bootstrap = 3,
+    Joining = 4,
 }
 
 /// The v1 bound on local ciphertext, excluding the tag.
@@ -24,6 +26,58 @@ pub const MAX_PLAINTEXT: usize = 874;
 /// The largest canonical sealed record: array and tag (3), header (40),
 /// nonce (13), ciphertext head (3) and body, and the tag (17).
 pub const MAX_RECORD: usize = 3 + 40 + 13 + 3 + MAX_PLAINTEXT + 17;
+const CUTOVER_PLAINTEXT: usize = 106;
+/// Exact sealed tag-37 size. It fits in the cutover journal's first sector.
+pub const CUTOVER_RECORD: usize = 3 + 40 + 13 + 2 + CUTOVER_PLAINTEXT + 17;
+
+/// Bind a fresh content key to the exact signed intent and its rotation
+/// core. The caller must confirm the cutover journal write before staging.
+pub fn seal_cutover_key(
+    entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+    nvs_key: &[u8; 32],
+    collection: &Hash,
+    intent: &Hash,
+    core: &Hash,
+    key: &[u8; 32],
+    output: &mut [u8; CUTOVER_RECORD],
+) -> Result<(), Error> {
+    let mut plain = Zeroizing::new([0; CUTOVER_PLAINTEXT]);
+    let mut out = Encoder::new(&mut plain[..]);
+    out.array(5)?;
+    out.uint(Form::CutoverKey as u64)?;
+    out.uint(1)?;
+    out.bytes(intent)?;
+    out.bytes(core)?;
+    out.bytes(key)?;
+    let sealed = seal(entropy, nvs_key, collection, Purpose::CutoverKey, &mut plain[..], output)?;
+    if sealed.len() != CUTOVER_RECORD {
+        return Err(Error::Bounds);
+    }
+    Ok(())
+}
+
+/// The resumed cutover can use only the saved key for its exact intent.
+/// Always wipe the in-place plaintext after reading it.
+pub fn open_cutover_key(
+    nvs_key: &[u8; 32],
+    collection: &Hash,
+    intent: &Hash,
+    core: &Hash,
+    record: &mut [u8; CUTOVER_RECORD],
+) -> Result<Zeroizing<[u8; 32]>, Error> {
+    let plain = open(nvs_key, collection, Purpose::CutoverKey, record)?;
+    let result = (|| {
+        let fields = codec().decode(Form::CutoverKey, plain)?;
+        if fields.field(1)?.bytes()? != intent || fields.field(2)?.bytes()? != core {
+            return Err(Error::Mismatch);
+        }
+        let key = fields.field(3)?;
+        Ok(Zeroizing::new(*Decoder::new(key.encoded()).fixed()?))
+    })();
+    plain.zeroize();
+    result
+}
+
 
 /// Canonical [34, 1, 1, collection, purpose].
 fn header(collection: &Hash, purpose: Purpose) -> [u8; 40] {
@@ -52,7 +106,7 @@ pub fn seal<'a>(
     output: &'a mut [u8],
 ) -> Result<&'a [u8], Error> {
     if plaintext.len() > MAX_PLAINTEXT
-        || (purpose == Purpose::CutoverKey && plaintext.len() != 106)
+        || (purpose == Purpose::CutoverKey && plaintext.len() != CUTOVER_PLAINTEXT)
     {
         return Err(Error::Bounds);
     }
@@ -90,6 +144,10 @@ fn is_newer_sealed(record: &[u8]) -> bool {
 
 /// The collection a sealed record names, read before any key is loaded.
 pub fn collection(record: &[u8]) -> Result<Hash, Error> {
+    Ok(describe(record)?.0)
+}
+
+pub(crate) fn describe(record: &[u8]) -> Result<(Hash, Purpose), Error> {
     let view = match codec().decode(Form::LocalSealedRecord, record) {
         Ok(view) => view,
         Err(error) => {
@@ -97,7 +155,15 @@ pub fn collection(record: &[u8]) -> Result<Hash, Error> {
         }
     };
     let header = view.field(0)?.view(Form::LocalSealingHeader);
-    Ok(*Decoder::new(header.field(2)?.encoded()).fixed::<32>()?)
+    let collection = *Decoder::new(header.field(2)?.encoded()).fixed::<32>()?;
+    let purpose = match header.field(3)?.uint()? {
+        1 => Purpose::Credentials,
+        2 => Purpose::CutoverKey,
+        3 => Purpose::Bootstrap,
+        4 => Purpose::Joining,
+        _ => return Err(Error::Mismatch),
+    };
+    Ok((collection, purpose))
 }
 
 /// Open a record for `purpose` in place, returning the plaintext within
