@@ -51,6 +51,8 @@ pub enum Form {
     InventoryRow,
     Inventory,
     ManifestRow,
+    // Preserve the untagged variants' discriminants above.
+    CutoverAbort = 49,
 }
 
 #[derive(Clone, Copy)]
@@ -149,7 +151,7 @@ const REASON: Field = Uint(1, 2);
 impl Form {
     pub fn tag(self) -> Option<u64> {
         let value = self as u8;
-        (value <= SuppressionEntry as u8).then_some(u64::from(value))
+        (value <= SuppressionEntry as u8 || self == CutoverAbort).then_some(u64::from(value))
     }
 
     pub fn position(self, name: Name) -> Option<usize> {
@@ -242,6 +244,7 @@ impl Form {
             ],
             RosterCheckpoint => &[HASH, HASH, COUNT, COUNT],
             CutoverIntent => &[ONE, ONE, HASH, HASH, HASH],
+            CutoverAbort => &[ONE, HASH, HASH],
             ServiceProof => &[
                 ONE,
                 ONE,

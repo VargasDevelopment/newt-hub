@@ -27,6 +27,23 @@ const CONTENT: [u8; 32] = [2; 32];
 const REVISIONS: [u32; 8] = [1, 23, 24, 255, 256, 65_535, 65_536, u32::MAX];
 const VERSIONS: [u64; 4] = [0, 1, 24, 64];
 
+#[test]
+fn the_abort_signature_pins_its_tag_and_version() {
+    // Canonical [49, 1, b32(0x11...), b32(0x22...)].
+    let preimage = [
+        &[0x84, 0x18, 0x31, 0x01, 0x58, 0x20][..],
+        &[0x11; 32],
+        &[0x58, 0x20],
+        &[0x22; 32],
+    ].concat();
+    let form = newt_hub_protocol::wire::Form::CutoverAbort;
+    codec().validate(form, &preimage).unwrap();
+    assert_eq!(
+        client::cutover::abort_digest(&[0x11; 32], &[0x22; 32]).unwrap(),
+        sha256(&preimage),
+    );
+}
+
 fn checkpoint(version: u64, epoch: u64) -> Checkpoint {
     Checkpoint {
         collection: [0xcc; 32],

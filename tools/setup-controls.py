@@ -29,6 +29,10 @@ MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
 CLIENT = "crates/hub-protocol/src/client.rs"
 
 CONTROLS = (
+    ("client", "crates/hub-protocol/src/client/cutover.rs",
+     "out.array(4)?;\n        out.uint(Form::CutoverAbort as u64)?;\n        out.uint(1)?;",
+     "out.array(3)?;\n        out.uint(Form::CutoverAbort as u64)?;",
+     "the_abort_signature_pins_its_tag_and_version"),
     ("hub", CUTOVER, "|| !head.permits_cutover(&digest, signature).map_err(|_| Error::Refused)?",
      "", ABORT),
     ("hub", CUTOVER, "active.fence != *fence || ", "", ABORT),

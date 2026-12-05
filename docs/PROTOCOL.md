@@ -97,9 +97,15 @@ Before signing a roster successor, the main Newt MAY explicitly abandon its
 cutover with `cutover/abort`. The Hub atomically clears the matching fence
 and its staging, leaving the current roster, records and keys in use and the
 target device retired from Hub access. The expired pairing attempt and invite
-stay closed. Sync and fresh enrollment may proceed. Abort does not rotate the
-keys or remove the device from the signed roster. Once the main Newt has signed
-a successor, it MUST keep and reconcile that exact commit instead of aborting.
+stay closed. Sync and fresh enrollment may proceed. Abort leaves the keys and
+signed roster in use.
+
+Any cutover writer MUST allow abort only from the pre-signing state. Once it
+has signed a successor, it MUST keep and reconcile that exact commit and MUST
+NOT authorize abort, including after a lost reply or restart. Aborting after
+signing could let the writer sign a different successor at the same roster
+version while the first signed successor still exists. Readers could then see
+two valid successors for one parent and freeze sync (the H1 failure class).
 
 ## SPEC-CUTOVER-2 · Missing records, old copies and pre-fence writes
 
@@ -283,6 +289,7 @@ The origin is ASCII `https://host[:port]` with lowercase ASCII hostname (IDNs in
 | 38 | pairing hello | role, challenge b32, device descriptor |
 | 39 | enroll approval | enrollment attestation, candidate core hash |
 | 40 | suppression entry | sequence uint, previous hash or null, collection, denial kind, target ID or null |
+| 49 | cutover abort | version (1), intent digest b32, fence ID b32 |
 
 Positional nested arrays are as follows.
 
@@ -339,8 +346,8 @@ fence ID is the challenge of the request that first opened that fence and stays
 the same across begin retries. For a fence migrated from an older Hub database,
 it is the intent digest. Older Hubs return just [receipt, inventory] and lack
 abort support. Abort requires the current authority's service proof and its
-roster signing key's signature over SHA-256(canonical CBOR [24, intent digest,
-fence ID]). Both digests must match the active fence. A committed abort receipt
+roster signing key's signature over SHA-256(canonical CBOR [49, 1, intent
+digest, fence ID]). Both digests must match the active fence. A committed abort receipt
 identifies the fence ID. An exact retry in the receipt window can report that
 commit and leaves any later fence in place. After receipt expiry or eviction,
 a retry against an absent or different fence is refused.

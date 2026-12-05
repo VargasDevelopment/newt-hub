@@ -220,13 +220,15 @@ pub fn began<'a>(
 
 /// Digest signed by the current roster authority to abandon one fence.
 pub fn abort_digest(intent: &Hash, fence: &Hash) -> Result<Hash> {
-    let mut bytes = [0; 71];
-    let mut out = Encoder::new(&mut bytes);
-    out.array(3)?;
-    out.uint(Operation::CutoverAbort as u64)?;
-    out.bytes(intent)?;
-    out.bytes(fence)?;
-    Ok(sha256(out.finish()))
+    let mut bytes = [0; 72];
+    let preimage = crate::wire::encode(&codec(), Form::CutoverAbort, &mut bytes, |out| {
+        out.array(4)?;
+        out.uint(Form::CutoverAbort as u64)?;
+        out.uint(1)?;
+        out.bytes(intent)?;
+        out.bytes(fence)
+    })?;
+    Ok(sha256(preimage))
 }
 
 pub fn abort<'a>(
