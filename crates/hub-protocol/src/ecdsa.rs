@@ -11,6 +11,7 @@
 
 use core::marker::PhantomData;
 
+#[cfg(not(target_os = "none"))]
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroizing;
@@ -255,8 +256,12 @@ impl Nonces {
     }
 }
 
+#[cfg(target_os = "none")]
+use crate::crypto::nonce_mac as mac;
+
 /// HMAC-SHA-256 of `value ‖ data`. The `hmac` crate leaves its padded key on
 /// the stack; this one's are wiped, and its frame ends before the next MAC.
+#[cfg(not(target_os = "none"))]
 #[inline(never)]
 fn mac(key: &[u8; 32], value: &[u8; 32], data: &[&[u8]], out: &mut [u8; 32]) {
     let mut pad = Zeroizing::new([0x36; 64]);

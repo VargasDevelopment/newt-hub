@@ -3,7 +3,6 @@
 //! `hub::sync`, which judges records and saved uploads against the signed
 //! chain.
 
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -43,7 +42,7 @@ pub fn initial_keys(setup_root: &[u8; 32], genesis: &Hash) -> Result<InitialKeys
 /// Streaming SHA-256 of the complete local book file. The raw digest stays
 /// on the reader.
 #[derive(Default)]
-pub struct FileDigest(Sha256);
+pub struct FileDigest(crypto::FileHash);
 
 impl FileDigest {
     pub fn update(&mut self, bytes: &[u8]) {
@@ -51,7 +50,7 @@ impl FileDigest {
     }
 
     pub fn finish(self) -> Hash {
-        self.0.finalize().into()
+        self.0.finish()
     }
 }
 
