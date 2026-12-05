@@ -88,8 +88,9 @@ closed, confirm the 503 and the application `fenced` event separately.
 
 Run the probe after a deployment, TLS change or recovery and during the
 Lead's routine checks. Hand off exceptions to the backup operator in the
-existing private channel. Confirm each UTC day has a `backup_ok` and a matching
-object; page the Lead for a missing copy or failure. Check both services'
+existing private channel. Confirm each UTC day has a `backup_ok` (recording the `object` key and
+ciphertext `sha256`) and a matching object; page the Lead for a missing copy, a
+`backup_exists` without an earlier `backup_ok`, or a failure. Check both services'
 CPU, RAM and egress and the SQLite volume's disk usage
 (`railway metrics --all --since 1d`; add `--raw` for the series). Measure
 volume use with `df` over Railway SSH, since the volume metric lags. Review workspace
@@ -127,8 +128,10 @@ is uncertain.
 The server container checks every 15 minutes for the current UTC day's
 snapshot once the database contains an enrollment. It uses SQLite's online backup API via `.backup`, confirms
 `quick_check`, encrypts to the offline age recipient, and creates the object only when
-that key is absent. A retry after loss of the local completion stamp preserves
-the day's existing copy. It uploads one independent object
+that key is absent, logging `backup_ok` with the uploaded `object` key and
+ciphertext `sha256`. A retry after loss of the local completion stamp preserves
+the day's existing copy and logs `backup_exists` with the `object` key (never a
+new digest). It uploads one independent object
 per UTC day per dataset under `backups/<dataset>/YYYY-MM-DD.sqlite.age`.
 The 64 MiB limit per object bounds the two daily streams to about 4 GiB
 over 30 days. Watch growth well before the per-object limit. The Railway
@@ -148,13 +151,17 @@ snapshot, including after rotation.
 umask 077
 export HUB_ORIGIN=https://hub.example.com
 deploy/backup.sh drill backups/synthetic/YYYY-MM-DD.sqlite.age \
-  /path/to/age-identity /private/drill/new-hub.sqlite
+  /path/to/age-identity /private/drill/new-hub.sqlite \
+  <expected-sha256>
 ```
 
-The drill verifies age authentication, SQLite integrity, Hub application ID
-and origin binding before publishing a new output file. Confirm that the
-object came from the expected deployment and backup run. A wrong key, wrong
-origin, corrupt input or existing destination fails. Measure elapsed time
+Because age encrypts to a public recipient without authenticating the sender,
+pass the exact ciphertext `sha256` from the `backup_ok` log event for the
+expected deployment and backup run. The drill refuses any downloaded object
+whose SHA-256 differs from `<expected-sha256>` before decrypting, then
+verifies age decryption, SQLite integrity, Hub application ID and origin
+binding before publishing a new output file. A digest mismatch, wrong key,
+wrong origin, corrupt input or existing destination fails. Measure elapsed time
 and check the snapshot date. Keep controlled temporary artifacts only for
 the drill. Keep the decryption identity off Railway.
 

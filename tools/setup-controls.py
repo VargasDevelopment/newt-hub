@@ -1,8 +1,10 @@
 """Prove the private onboarding tests notice missing protocol guards."""
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -211,18 +213,131 @@ def check_server(work, source_path, guard, replacement, test):
         path.write_text(original)
 
 
+def check_backup_sha256_control(work):
+    script = work / "deploy" / "backup.sh"
+    original = script.read_text()
+    guard = '[[ ${checksum%% *} == "$expected_sha256" ]] || exit 1'
+    if original.count(guard) != 1:
+        raise RuntimeError(f"deploy/backup.sh: expected one occurrence of {guard}")
+
+    sandbox = work / "backup-control"
+    bindir = sandbox / "bin"
+    bindir.mkdir(parents=True)
+
+    # Stand-in curl and age let us test a validly encrypted swapped DB offline.
+    fake_curl = bindir / "curl"
+    fake_curl.write_text(
+        "#!/bin/bash\n"
+        "set -eu\n"
+        "IFS= read -r auth\n"
+        '[[ $auth == \'user = "SyntheticKey:SyntheticSecret"\' ]]\n'
+        "while (( $# )); do\n"
+        '    case "$1" in\n'
+        "        --output) output=$2; shift ;;\n"
+        "        --header)\n"
+        '            case "$2" in \'x-amz-content-sha256: \'*) checksum=$2 ;; esac\n'
+        "            shift ;;\n"
+        "    esac\n"
+        "    shift\n"
+        "done\n"
+        '[[ -v checksum ]] || exit 22\n'
+        'cp "$TEST_R2_OBJECT" "$output"\n'
+    )
+    fake_age = bindir / "age"
+    fake_age.write_text(
+        "#!/bin/bash\n"
+        "set -eu\n"
+        "out=\n"
+        "while (( $# )); do\n"
+        '    case "$1" in\n'
+        "        -d) ;;\n"
+        "        -i) shift ;;\n"
+        "        -o) out=$2; shift ;;\n"
+        "        *) src=$1 ;;\n"
+        "    esac\n"
+        "    shift\n"
+        "done\n"
+        'cp "$src" "$out"\n'
+    )
+    for binary in (fake_curl, fake_age):
+        binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+
+    def make_db(path, marker):
+        subprocess.run(
+            [
+                "sqlite3", "-batch", "-bail", str(path),
+                'PRAGMA application_id=1313363266; '
+                'CREATE TABLE hub (origin TEXT); '
+                'INSERT INTO hub VALUES ("https://hub.example.com"); '
+                'CREATE TABLE marker (value TEXT); '
+                f'INSERT INTO marker VALUES ("{marker}");',
+            ],
+            check=True,
+        )
+
+    good_db = sandbox / "good.age"
+    swapped_db = sandbox / "swapped.age"
+    make_db(good_db, "good-snapshot")
+    make_db(swapped_db, "swapped-snapshot")
+    good_sha = hashlib.sha256(good_db.read_bytes()).hexdigest()
+    identity = sandbox / "identity"
+    identity.write_text("mock-identity\n")
+
+    base_env = dict(
+        os.environ,
+        PATH=f"{bindir}:{os.environ['PATH']}",
+        HUB_ORIGIN="https://hub.example.com",
+        HUB_R2_ACCOUNT="0123456789abcdef0123456789abcdef",
+        HUB_R2_BUCKET="test-bucket",
+        HUB_R2_ACCESS_KEY_ID="SyntheticKey",
+        HUB_R2_SECRET_ACCESS_KEY="SyntheticSecret",
+    )
+    object_key = "backups/live/2026-12-05.sqlite.age"
+
+    def run_drill(r2_file, output_name, expected_sha):
+        out = sandbox / output_name
+        env = dict(base_env, TEST_R2_OBJECT=str(r2_file))
+        res = subprocess.run(
+            ["bash", str(script), "drill", object_key, str(identity), str(out), expected_sha],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        return res, out
+
+    # Positive baseline: matching digest succeeds, swapped valid snapshot refuses.
+    res_ok, out_ok = run_drill(good_db, "ok.sqlite", good_sha)
+    if res_ok.returncode != 0 or not out_ok.exists():
+        raise RuntimeError(f"backup drill baseline failed\n{res_ok.stdout}")
+    res_refused, out_refused = run_drill(swapped_db, "refused.sqlite", good_sha)
+    if res_refused.returncode == 0 or out_refused.exists():
+        raise RuntimeError(f"backup drill accepted swapped object\n{res_refused.stdout}")
+
+    # Negative control: removing the sha256 guard lets the swapped DB pass.
+    script.write_text(original.replace(guard, "true"))
+    try:
+        res_bypassed, out_bypassed = run_drill(swapped_db, "bypassed.sqlite", good_sha)
+        if res_bypassed.returncode != 0 or not out_bypassed.exists():
+            raise RuntimeError(
+                f"backup drill did not accept swapped object when guard was bypassed\n{res_bypassed.stdout}"
+            )
+        print(f"PASS: backup_drill_refuses_swapped_sha256 detected the missing guard {guard}", flush=True)
+    finally:
+        script.write_text(original)
+
+
 def main():
     scratch = ROOT / ".tools"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="setup-controls-", dir=scratch) as name:
         work = Path(name)
         shutil.copytree(ROOT / "crates", work / "crates")
+        shutil.copytree(ROOT / "deploy", work / "deploy")
         for file in ("Cargo.toml", "Cargo.lock"):
             shutil.copyfile(ROOT / file, work / file)
         for control in CONTROLS:
             check(work, *control)
         for control in SERVER_CONTROLS:
             check_server(work, *control)
+        check_backup_sha256_control(work)
 
 
 if __name__ == "__main__":

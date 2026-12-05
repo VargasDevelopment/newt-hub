@@ -80,26 +80,49 @@ for _ in {1..100}; do
 done
 if TEST_REJECT_UPLOAD=yes backup.sh once; then exit 1; fi
 [[ ! -e /data/synthetic/backup-day && ! -e "$TEST_R2_OBJECT" ]]
-backup.sh once
+backup_log=$(backup.sh once)
 [[ -f /data/synthetic/backup-day && -f "$TEST_R2_OBJECT" ]]
+object="backups/synthetic/$(cat /data/synthetic/backup-day).sqlite.age"
 before=$(sha256sum "$TEST_R2_OBJECT")
+expected_sha256=${before%% *}
+[[ $backup_log =~ ^\{\"timestamp_unix_ms\":[0-9]+,\"event\":\"backup_ok\",\"object\":\"backups/synthetic/[0-9]{4}-[0-9]{2}-[0-9]{2}[.]sqlite[.]age\",\"sha256\":\"[0-9a-f]{64}\"\}$ &&
+   $backup_log == *"\"object\":\"$object\",\"sha256\":\"$expected_sha256\"}" ]]
 rm /data/synthetic/backup-day
-backup.sh once
+retry_log=$(backup.sh once)
 [[ $(sha256sum "$TEST_R2_OBJECT") == "$before" ]]
+[[ $retry_log =~ ^\{\"timestamp_unix_ms\":[0-9]+,\"event\":\"backup_exists\",\"object\":\"backups/synthetic/[0-9]{4}-[0-9]{2}-[0-9]{2}[.]sqlite[.]age\"\}$ &&
+   $retry_log == *"\"object\":\"$object\"}" ]]
+[[ $retry_log != *backup_ok* && $retry_log != *sha256* ]]
 exec 8>&-
 wait "$writer"
 ! grep -a -q synthetic-canary "$TEST_R2_OBJECT"
 
-object="backups/synthetic/$(cat /data/synthetic/backup-day).sqlite.age"
 work_db="$workspace/restored.sqlite"
-if backup.sh drill "$object" "$workspace/wrong" "$work_db"; then exit 1; fi
-[[ ! -e "$work_db" ]]
-if HUB_ORIGIN=https://unrelated.example.com backup.sh drill "$object" "$workspace/identity" "$work_db"; then exit 1; fi
-[[ ! -e "$work_db" ]]
-backup.sh drill "$object" "$workspace/identity" "$work_db"
-[[ $(sqlite3 -batch -bail -readonly "$work_db" 'SELECT value FROM marker;') == synthetic-canary ]]
 if backup.sh drill "$object" "$workspace/identity" "$work_db"; then exit 1; fi
+[[ ! -e "$work_db" ]]
+if backup.sh drill "$object" "$workspace/identity" "$work_db" not-a-sha; then exit 1; fi
+[[ ! -e "$work_db" ]]
+# A second valid snapshot encrypted to the same public recipient and origin
+# must be refused when its ciphertext sha256 does not match backup_ok.
+sqlite3 -batch -bail "$workspace/swapped.sqlite" \
+    'PRAGMA application_id=1313363266; CREATE TABLE hub (origin TEXT);
+     INSERT INTO hub VALUES ("https://hub.example.com");
+     CREATE TABLE marker (value TEXT); INSERT INTO marker VALUES ("swapped-snapshot");'
+age -r "$HUB_BACKUP_RECIPIENT" -o "$workspace/swapped.age" "$workspace/swapped.sqlite"
+cp "$TEST_R2_OBJECT" "$workspace/original.age"
+cp "$workspace/swapped.age" "$TEST_R2_OBJECT"
+if backup.sh drill "$object" "$workspace/identity" "$work_db" "$expected_sha256"; then exit 1; fi
+[[ ! -e "$work_db" ]]
+cp "$workspace/original.age" "$TEST_R2_OBJECT"
+
+if backup.sh drill "$object" "$workspace/wrong" "$work_db" "$expected_sha256"; then exit 1; fi
+[[ ! -e "$work_db" ]]
+if HUB_ORIGIN=https://unrelated.example.com backup.sh drill "$object" "$workspace/identity" "$work_db" "$expected_sha256"; then exit 1; fi
+[[ ! -e "$work_db" ]]
+backup.sh drill "$object" "$workspace/identity" "$work_db" "$expected_sha256"
+[[ $(sqlite3 -batch -bail -readonly "$work_db" 'SELECT value FROM marker;') == synthetic-canary ]]
+if backup.sh drill "$object" "$workspace/identity" "$work_db" "$expected_sha256"; then exit 1; fi
 truncate -s -1 "$TEST_R2_OBJECT"
-if backup.sh drill "$object" "$workspace/identity" "$workspace/corrupt.sqlite"; then exit 1; fi
+if backup.sh drill "$object" "$workspace/identity" "$workspace/corrupt.sqlite" "$expected_sha256"; then exit 1; fi
 [[ ! -e "$workspace/corrupt.sqlite" ]]
 echo 'PASS encrypted SQLite WAL backup and restore'

@@ -6,7 +6,12 @@ umask 077
 max_snapshot_bytes=$((64 * 1024 * 1024))
 
 backup_log() {
-    printf '{"timestamp_unix_ms":%s,"event":"%s"}\n' "$(date +%s%3N)" "$1"
+    case $# in
+        1) printf '{"timestamp_unix_ms":%s,"event":"%s"}\n' "$(date +%s%3N)" "$1" ;;
+        2) printf '{"timestamp_unix_ms":%s,"event":"%s","object":"%s"}\n' "$(date +%s%3N)" "$1" "$2" ;;
+        3) printf '{"timestamp_unix_ms":%s,"event":"%s","object":"%s","sha256":"%s"}\n' "$(date +%s%3N)" "$1" "$2" "$3" ;;
+        *) exit 1 ;;
+    esac
 }
 
 # Each object is a complete age-encrypted snapshot, so R2 can expire it
@@ -27,7 +32,7 @@ r2_object() {
 
 snapshot() (
     set -e
-    local database="$1" object="$2" checksum status
+    local database="$1" object="$2" checksum digest status
     [[ -s "$database" ]] || exit 1
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
@@ -38,11 +43,13 @@ snapshot() (
     age -r "${HUB_BACKUP_RECIPIENT:?}" -o snapshot.age snapshot.sqlite
     [[ $(stat -c %s snapshot.age) -le $max_snapshot_bytes ]] || exit 1
     checksum=$(sha256sum snapshot.age)
+    digest=${checksum%% *}
     # Protect the day's copy even when the local completion stamp is lost.
-    if status=$(r2_object "$object" --header "x-amz-content-sha256: ${checksum%% *}" \
+    if status=$(r2_object "$object" --header "x-amz-content-sha256: $digest" \
         --header 'If-None-Match: *' --upload-file snapshot.age --output /dev/null \
         --write-out '%{http_code}'); then
         [[ $status == 200 ]]
+        printf '%s\n' "$digest"
     else
         [[ $status == 412 ]]
     fi
@@ -50,26 +57,29 @@ snapshot() (
 
 restore() (
     set -e
-    local object="$1" identity="$2" output="$3"
+    local object="$1" identity="$2" output="$3" expected_sha256="$4" checksum
     [[ $object =~ ^backups/(live|synthetic)/[0-9]{4}-[0-9]{2}-[0-9]{2}[.]sqlite[.]age$ ]] || exit 1
+    [[ $expected_sha256 =~ ^[0-9a-f]{64}$ ]] || exit 1
     work=$(mktemp -d -- "$(dirname -- "$output")/.restore.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     # R2 rejects a signed GET without this header. Newer curl adds it itself;
     # bookworm's curl 7.88, used by the Hub image, does not.
     r2_object "$object" --header 'x-amz-content-sha256: UNSIGNED-PAYLOAD' \
         --max-filesize "$max_snapshot_bytes" --output "$work/snapshot.age"
+    checksum=$(sha256sum "$work/snapshot.age")
+    [[ ${checksum%% *} == "$expected_sha256" ]] || exit 1
     age -d -i "$identity" -o "$work/hub.sqlite" "$work/snapshot.age"
     [[ $(sqlite3 -batch -bail -readonly "$work/hub.sqlite" 'PRAGMA integrity_check;') == ok &&
        $(sqlite3 -batch -bail -readonly "$work/hub.sqlite" 'PRAGMA application_id;') == 1313363266 &&
        $(sqlite3 -batch -bail -readonly "$work/hub.sqlite" 'SELECT origin FROM hub;') == "${HUB_ORIGIN:?}" ]] || exit 1
-    # Refuse to overwrite any existing file. Publish only after authentication
-    # and all SQLite checks pass.
+    # Refuse to overwrite any existing file. Publish only after the expected
+    # ciphertext digest, decryption and all SQLite checks pass.
     ln -T -- "$work/hub.sqlite" "$output"
 )
 
 daily() (
     set -e
-    local directory="/data/$HUB_DATASET" today populated
+    local directory="/data/$HUB_DATASET" today populated object digest
     exec 9>"$directory/backup.lock"
     flock -n 9
     today=$(date -u +%F)
@@ -79,9 +89,16 @@ daily() (
     populated=$(sqlite3 -batch -bail -readonly -cmd '.timeout 5000' \
         "$directory/hub.sqlite" 'SELECT EXISTS (SELECT 1 FROM collections);')
     [[ $populated == 1 ]] || exit 0
-    snapshot "$directory/hub.sqlite" "backups/$HUB_DATASET/$today.sqlite.age"
-    printf '%s\n' "$today" > "$directory/backup-day"
-    backup_log backup_ok
+    object="backups/$HUB_DATASET/$today.sqlite.age"
+    digest=$(snapshot "$directory/hub.sqlite" "$object")
+    if [[ -n $digest ]]; then
+        [[ $digest =~ ^[0-9a-f]{64}$ ]] || exit 1
+        printf '%s\n' "$today" > "$directory/backup-day"
+        backup_log backup_ok "$object" "$digest"
+    else
+        printf '%s\n' "$today" > "$directory/backup-day"
+        backup_log backup_exists "$object"
+    fi
 )
 
 case "${1:-}" in
@@ -101,10 +118,10 @@ case "${1:-}" in
         done
         ;;
     drill)
-        [[ $# == 4 ]] || exit 2
+        [[ $# == 5 ]] || exit 2
         trap 'backup_log restore_drill_failed' ERR
-        (restore "$2" "$3" "$4") 2>/dev/null
+        (restore "$2" "$3" "$4" "$5") 2>/dev/null
         backup_log restore_drill_ok
         ;;
-    *) echo 'usage: backup.sh once | schedule | drill OBJECT AGE_IDENTITY NEW_OUTPUT' >&2; exit 2 ;;
+    *) echo 'usage: backup.sh once | schedule | drill OBJECT AGE_IDENTITY NEW_OUTPUT EXPECTED_SHA256' >&2; exit 2 ;;
 esac
