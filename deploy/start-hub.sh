@@ -32,7 +32,7 @@ unset HUB_R2_ACCESS_KEY_ID HUB_R2_SECRET_ACCESS_KEY
 newt-hub --origin "$HUB_ORIGIN" --bind '[::]:8443' \
     --cert /run/hub/cert.pem --key /run/hub/key.pem --db "/data/$HUB_DATASET/hub.sqlite" \
     --control-dir /data/control --proxy-host "$HUB_TUNNEL_HOST" \
-    --proxy-ip-header CF-Connecting-IP &
+    --proxy-ip-header CF-Connecting-IP --max-records "${HUB_MAX_RECORDS-4096}" &
 hub_pid=$!
 trap 'kill "$backup_pid" "$hub_pid" 2>/dev/null || true; wait || true; exit 0' TERM INT
 status=0

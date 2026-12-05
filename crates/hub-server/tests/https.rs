@@ -52,6 +52,7 @@ fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
         private_key: dir.join(format!("{host}.key")),
         database: dir.join(format!("{host}.sqlite")),
         deadlines: Deadlines::default(),
+        max_records: newt_hub_protocol::hub::MAX_RECORDS.try_into().unwrap(),
     }
 }
 

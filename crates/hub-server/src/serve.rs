@@ -62,7 +62,7 @@ use challenges::ChallengeLimits;
 const CBOR: HeaderValue = HeaderValue::from_static("application/cbor");
 const MAX_CONNECTIONS: usize = 64;
 // A kept connection carries a device's whole pass; the last reply closes it.
-const MAX_REQUESTS: u32 = 256;
+const MAX_REQUESTS: u32 = 2 * challenges::BURST;
 // Requests waiting for the single SQLite worker; more get 503 at once.
 const MAX_QUEUED: usize = 32;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -186,7 +186,8 @@ impl Instance {
         let storage =
             SqliteStorage::open(&config.database, &config.origin).map_err(StartError::Database)?;
         let mut hub =
-            Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?;
+            Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?
+                .with_max_records(config.max_records);
         hub.set_enrollment_capacity(config.enrollment_capacity);
         let device_log = config.log_device_key.clone().map(|key| DeviceLog {
             key,

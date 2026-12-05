@@ -55,7 +55,7 @@ pub fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// The first independent wire vector of a form.
-fn vector(form: &str) -> Vec<u8> {
+pub fn vector(form: &str) -> Vec<u8> {
     hex(
         include_str!("../../../hub-protocol/tests/fixtures/wire.txt")
             .lines()

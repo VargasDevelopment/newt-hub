@@ -183,6 +183,7 @@ fn https_policy_errors_and_signed_reconcile_leave_existing_readers_working() {
         control_directory: Some(controls.clone()),
         trusted_proxy: None,
         log_device_key: None,
+        max_records: newt_hub_protocol::hub::MAX_RECORDS.try_into().unwrap(),
     };
     let bytes = request(ORIGIN, 10, &genesis(1), 2);
     let instance = Instance::start(&config).unwrap();

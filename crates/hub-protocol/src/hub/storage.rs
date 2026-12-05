@@ -85,9 +85,17 @@ pub struct Cutover {
     pub intent: Hash,
     pub core: Hash,
     pub fence: Hash,
+    pub inventory: Option<crate::merkle::Root>,
 }
 
 pub use crate::client::cutover::Source;
+
+/// Drop rows are deferred; every persisted row has a live replacement.
+#[derive(Clone, Copy)]
+pub struct ManifestEntry {
+    pub source: Source,
+    pub replacement: Hash,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReceiptKey {
@@ -179,6 +187,8 @@ pub trait Transaction {
     fn inventory(&mut self, collection: &Hash) -> Result<Vec<Source>>;
     fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>>;
     fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()>;
+    fn manifest(&mut self, collection: &Hash, version: u64) -> Result<Vec<ManifestEntry>>;
+    fn save_manifest(&mut self, collection: Hash, version: u64, rows: Vec<ManifestEntry>) -> Result<()>;
     fn retired(&mut self, collection: &Hash, device: &Id) -> Result<bool>;
     fn retire(&mut self, collection: Hash, device: Id) -> Result<()>;
     fn staged_record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>>;
@@ -207,6 +217,7 @@ pub struct MemoryStorage {
     cutovers: BTreeMap<Hash, Cutover>,
     retired: BTreeSet<(Hash, Id)>,
     staged: BTreeMap<(Hash, Id), Record>,
+    manifests: BTreeMap<(Hash, u64), Vec<ManifestEntry>>,
 }
 
 impl Storage for MemoryStorage {
@@ -431,6 +442,15 @@ impl Transaction for MemoryStorage {
             self.cutovers.remove(&collection);
             self.staged.retain(|(scope, _), _| *scope != collection);
         }
+        Ok(())
+    }
+
+    fn manifest(&mut self, collection: &Hash, version: u64) -> Result<Vec<ManifestEntry>> {
+        Ok(self.manifests.get(&(*collection, version)).cloned().unwrap_or_default())
+    }
+
+    fn save_manifest(&mut self, collection: Hash, version: u64, rows: Vec<ManifestEntry>) -> Result<()> {
+        self.manifests.insert((collection, version), rows);
         Ok(())
     }
 

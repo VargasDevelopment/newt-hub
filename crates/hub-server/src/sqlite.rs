@@ -7,7 +7,7 @@ use std::{fmt, fs, io, path::Path, time::Duration};
 use newt_hub_protocol::hub::{
     Error, Hash, Id, Result,
     storage::{
-        Challenge, Collection, Cutover, Grant, Invite, PendingJoin, Receipt, ReceiptKey, Record, Relay, Rendezvous, RendezvousJoiner,
+        Challenge, Collection, Cutover, Grant, Invite, ManifestEntry, PendingJoin, Receipt, ReceiptKey, Record, Relay, Rendezvous, RendezvousJoiner,
         Scope, Source, Storage, Transaction,
     },
 };
@@ -16,7 +16,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 mod downgrade;
 pub use downgrade::downgrade_v6;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 // "NHUB": marks the file as a Hub database before anything changes it.
 const APPLICATION_ID: i64 = 0x4e48_5542;
 // Matches the core's per-collection receipt bound.
@@ -112,6 +112,23 @@ CREATE TABLE pairing_rendezvous (
     code INTEGER NOT NULL UNIQUE CHECK (code BETWEEN 0 AND 999999),
     expires INTEGER NOT NULL, grant_id BLOB, descriptor BLOB,
     CHECK ((grant_id IS NULL) = (descriptor IS NULL))
+) STRICT;
+";
+
+const MERKLE_SCHEMA: &str = "
+ALTER TABLE cutovers ADD COLUMN inventory_root BLOB;
+ALTER TABLE cutovers ADD COLUMN source_count INTEGER
+    CHECK ((inventory_root IS NULL) = (source_count IS NULL));
+CREATE TABLE manifest_versions (
+    collection BLOB NOT NULL, version INTEGER NOT NULL,
+    PRIMARY KEY (collection, version)
+) STRICT;
+CREATE TABLE manifest_rows (
+    collection BLOB NOT NULL, version INTEGER NOT NULL, idx INTEGER NOT NULL,
+    book BLOB NOT NULL, source_rev INTEGER NOT NULL, source_digest BLOB NOT NULL,
+    replacement_digest BLOB NOT NULL,
+    PRIMARY KEY (collection, version, idx),
+    UNIQUE (collection, version, book)
 ) STRICT;
 ";
 
@@ -245,6 +262,9 @@ impl SqliteStorage {
         }
         if version < 7 {
             setup.execute_batch(RENDEZVOUS_SCHEMA)?;
+        }
+        if version < 8 {
+            setup.execute_batch(MERKLE_SCHEMA)?;
             setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         setup.commit()?;
@@ -871,20 +891,58 @@ impl Transaction for SqliteTx<'_> {
 
     fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>> {
         self.0.query_row(
-            "SELECT intent, core, fence FROM cutovers WHERE collection = ?1", [collection],
-            |row| Ok(Cutover { intent: row.get(0)?, core: row.get(1)?, fence: row.get(2)? }),
+            "SELECT intent, core, fence, source_count, inventory_root FROM cutovers WHERE collection = ?1",
+            [collection],
+            |row| Ok(Cutover {
+                intent: row.get(0)?, core: row.get(1)?, fence: row.get(2)?,
+                inventory: match row.get::<_, Option<u32>>(3)? {
+                    Some(count) => Some(newt_hub_protocol::merkle::Root { count, hash: row.get(4)? }),
+                    None => None,
+                },
+            }),
         ).optional().map_err(storage)
     }
 
     fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()> {
         if let Some(row) = cutover {
             self.0.execute(
-                "INSERT INTO cutovers (collection, intent, core, fence) VALUES (?1, ?2, ?3, ?4)",
-                params![collection, row.intent, row.core, row.fence],
+                "INSERT INTO cutovers (collection, intent, core, fence, source_count, inventory_root)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![collection, row.intent, row.core, row.fence,
+                        row.inventory.map(|root| root.count), row.inventory.map(|root| root.hash)],
             ).map_err(storage)?;
         } else {
             self.0.execute("DELETE FROM staged_records WHERE collection = ?1", [collection]).map_err(storage)?;
             self.0.execute("DELETE FROM cutovers WHERE collection = ?1", [collection]).map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    fn manifest(&mut self, collection: &Hash, version: u64) -> Result<Vec<ManifestEntry>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT book, source_rev, source_digest, replacement_digest
+             FROM manifest_rows WHERE collection = ?1 AND version = ?2 ORDER BY idx",
+        ).map_err(storage)?;
+        statement.query_map(params![collection, i64::try_from(version).map_err(|_| Error::Storage)?], |row| Ok(ManifestEntry {
+            source: Source { book: row.get(0)?, revision: row.get(1)?, digest: row.get(2)? },
+            replacement: row.get(3)?,
+        })).and_then(Iterator::collect).map_err(storage)
+    }
+
+    fn save_manifest(&mut self, collection: Hash, version: u64, rows: Vec<ManifestEntry>) -> Result<()> {
+        let version = i64::try_from(version).map_err(|_| Error::Storage)?;
+        self.0.execute(
+            "INSERT INTO manifest_versions VALUES (?1, ?2)",
+            params![collection, version],
+        ).map_err(storage)?;
+        let mut insert = self.0.prepare_cached(
+            "INSERT INTO manifest_rows
+             (collection, version, idx, book, source_rev, source_digest, replacement_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        ).map_err(storage)?;
+        for (index, entry) in rows.into_iter().enumerate() {
+            insert.execute(params![collection, version, index as u32, entry.source.book,
+                entry.source.revision, entry.source.digest, entry.replacement]).map_err(storage)?;
         }
         Ok(())
     }

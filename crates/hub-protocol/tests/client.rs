@@ -594,6 +594,44 @@ fn the_largest_forms_fit_their_constants_exactly() {
 }
 
 #[test]
+fn widest_migration_batches_fit_the_device_and_server_body_bounds() {
+    use client::merkle::{BATCH, Fence, MAX_MIGRATION_ENVELOPE, read_capacity, stage_batch};
+    use newt_hub_protocol::merkle::Root;
+
+    let mut buffer = [0; 16_000];
+    for (version, envelope_size, post_size) in [(64, 750, 12_188), (u64::MAX, 771, 12_524)] {
+        let target = checkpoint(version, version);
+        let parent = checkpoint(version - 1, version - 1);
+        let mut envelope_bytes = [0; MAX_MIGRATION_ENVELOPE];
+        let envelope = client::seal_position(
+            &mut fresh(1),
+            &CONTENT,
+            &Position {
+                revision: u32::MAX,
+                predecessor: Some([9; 32]),
+                binding: Binding::Migration { parent, target, core: [7; 32] },
+                ..ordinary()
+            },
+            &mut envelope_bytes,
+        ).unwrap();
+        assert_eq!(envelope.len(), envelope_size);
+        let batch = stage_batch(
+            Fence { intent: [1; 32], fence: [2; 32] },
+            [envelope; BATCH].into_iter(),
+            &mut buffer,
+        ).unwrap();
+        assert_eq!(batch.request().len() + Body::OVERHEAD, post_size);
+    }
+    assert_eq!(MAX_MIGRATION_ENVELOPE, 771);
+    for count in [4_096, 65_536] {
+        let root = Root { count, hash: [3; 32] };
+        assert_eq!(read_capacity(root, Some(root)), BATCH);
+    }
+    let biggest = Root { count: u32::MAX, hash: [3; 32] };
+    assert!((1..BATCH).contains(&read_capacity(biggest, Some(biggest))));
+}
+
+#[test]
 fn a_receipt_names_an_identity_only_when_it_committed() {
     let service = Service {
         origin: ORIGIN,

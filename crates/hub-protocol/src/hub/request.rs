@@ -1,3 +1,5 @@
+use crate::client::merkle::{BATCH, PAGE, Fence};
+use crate::wire::MAX_ROTATION_ROWS;
 use std::vec::Vec;
 
 use crate::{
@@ -33,6 +35,11 @@ pub(super) enum Request<'a> {
     RecordRead(Id),
     RecordCas(Option<u32>, View<'a>),
     CutoverBegin(View<'a>, [u8; 64], usize),
+    CutoverBeginMerkle(View<'a>, [u8; 64]),
+    CutoverReadBatch(Fence, u32, usize),
+    CutoverStageBatch(Fence, Vec<View<'a>>),
+    ManifestPage(Hash, u32, usize),
+    ManifestProof(Hash, Id),
     CutoverStage(Hash, View<'a>),
     CutoverCommit(Hash, &'a [u8], Vec<&'a [u8]>),
     CutoverAbort(Hash, Hash, [u8; 64]),
@@ -73,21 +80,23 @@ impl<'a> Request<'a> {
             let max_sources = if count == 3 {
                 usize::try_from(input.uint()?).map_err(|_| Error::Invalid)?
             } else {
-                super::MAX_RECORDS
+                MAX_ROTATION_ROWS
             };
-            if max_sources > super::MAX_RECORDS {
+            if max_sources > MAX_ROTATION_ROWS {
                 return Err(Error::Invalid);
             }
             return Ok(Self::CutoverBegin(intent, signature, max_sources));
         }
-        let count = match operation {
+        let fields = match operation {
             RosterList | PairingOpen | PairingPending | SetupReconcile => 0,
-            RosterCommit | WrapRead | RecordCas | CutoverStage | MutationStatus => 2,
-            Relay | CutoverCommit | CutoverAbort => 3,
+            RosterCommit | WrapRead | RecordCas | CutoverStage | MutationStatus
+            | CutoverBeginMerkle | ManifestProof => 2,
+            Relay | CutoverCommit | CutoverAbort | CutoverStageBatch | ManifestPage => 3,
+            CutoverReadBatch => 4,
             Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem | CutoverBegin => return Err(Error::Invalid),
             _ => 1,
         };
-        array(input, count)?;
+        array(input, fields)?;
         Ok(match operation {
             RosterList => Self::RosterList,
             PairingOpen => Self::PairingOpen,
@@ -107,6 +116,23 @@ impl<'a> Request<'a> {
                 let (successor, wraps) = package(input)?;
                 Self::RosterCommit(successor, wraps)
             }
+            CutoverBeginMerkle =>
+                Self::CutoverBeginMerkle(codec().take(Form::CutoverIntent, input)?, *input.fixed()?),
+            CutoverReadBatch =>
+                Self::CutoverReadBatch(fence(input)?, read_index(input)?, count(input, BATCH)?),
+            CutoverStageBatch => {
+                let fence = fence(input)?;
+                let size = input.array(BATCH)?;
+                if size == 0 {
+                    return Err(Error::Invalid);
+                }
+                let envelopes = (0..size)
+                    .map(|_| codec().take(Form::Envelope, input).map_err(Error::from))
+                    .collect::<Result<_>>()?;
+                Self::CutoverStageBatch(fence, envelopes)
+            }
+            ManifestPage => Self::ManifestPage(*input.fixed()?, read_index(input)?, count(input, PAGE)?),
+            ManifestProof => Self::ManifestProof(*input.fixed()?, *input.fixed()?),
             CutoverStage => Self::CutoverStage(*input.fixed()?, codec().take(Form::Envelope, input)?),
             CutoverAbort => Self::CutoverAbort(*input.fixed()?, *input.fixed()?, *input.fixed()?),
             CutoverCommit => {
@@ -125,17 +151,29 @@ impl<'a> Request<'a> {
             ),
             MutationStatus => {
                 let original = input.uint()?;
-                if ![RosterCommit, RecordCas, CutoverBegin, CutoverStage, CutoverCommit, CutoverAbort]
+                if ![RosterCommit, RecordCas, CutoverBegin, CutoverStage, CutoverCommit, CutoverAbort, CutoverBeginMerkle, CutoverStageBatch]
                     .iter().any(|op| *op as u64 == original)
                 {
                     return Err(Error::Invalid);
                 }
                 Self::MutationStatus(original, *input.fixed()?)
             }
-            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem | CutoverBegin | CutoverBeginMerkle
-            | CutoverReadBatch | CutoverStageBatch | ManifestPage | ManifestProof => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem | CutoverBegin => return Err(Error::Invalid),
         })
     }
+}
+
+fn fence(input: &mut Decoder<'_>) -> Result<Fence> {
+    Ok(Fence { intent: *input.fixed()?, fence: *input.fixed()? })
+}
+
+fn read_index(input: &mut Decoder<'_>) -> Result<u32> {
+    u32::try_from(input.uint()?).map_err(|_| Error::Invalid)
+}
+
+fn count(input: &mut Decoder<'_>, max: usize) -> Result<usize> {
+    let value = read_index(input)? as usize;
+    (1..=max).contains(&value).then_some(value).ok_or(Error::Invalid)
 }
 
 fn package<'a>(input: &mut Decoder<'a>) -> Result<(&'a [u8], Vec<&'a [u8]>)> {

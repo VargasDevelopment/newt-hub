@@ -5,10 +5,15 @@ use std::vec::Vec;
 use super::{
     Context, Entropy, Error, Form, Hash, Hub, Id, Name, Result, Storage, Transaction,
     VerifiedRoster, codec, encode, encode_form, fixed, next_revision, sha256,
-    storage::{Cutover, Record, Source},
+    storage::{Cutover, ManifestEntry, Record, Source},
     verify_chain,
 };
-use crate::{client::cutover::abort_digest, roster::Checkpoint, wire::View};
+use crate::{
+    client::{cutover::abort_digest, merkle::Fence},
+    merkle::Root,
+    roster::Checkpoint,
+    wire::View,
+};
 
 /// Why an operator device retirement was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +75,7 @@ impl Context<'_> {
         head: &VerifiedRoster,
         intent: View<'_>,
         signature: &[u8; 64],
-        max_sources: usize,
+        max_sources: Option<usize>,
     ) -> Result<Vec<u8>> {
         let at = head.checkpoint();
         let digest = sha256(intent.encoded());
@@ -84,29 +89,36 @@ impl Context<'_> {
             return Err(Error::Refused);
         }
         let core = fixed(intent.field(4)?)?;
-        let (active, target) = match tx.cutover(&self.scope)? {
-            Some(saved) if self.collection.fenced && saved.intent == digest && saved.core == core => {
-                (saved, None)
+        let existing = tx.cutover(&self.scope)?;
+        let (active, target) = match existing {
+            Some(saved) if self.collection.fenced && saved.intent == digest && saved.core == core
+                && saved.inventory.is_none() == max_sources.is_some() => (saved, None),
+            None if !self.collection.fenced => {
+                let target = head.removal_target(&core, &mut [0; 2048]).ok_or(Error::Refused)?;
+                let inventory = if max_sources.is_none() {
+                    Some(super::merkle::inventory_root(&tx.inventory(&self.scope)?)?)
+                } else {
+                    None
+                };
+                (Cutover { intent: digest, core, fence: self.challenge, inventory }, Some(target))
             }
-            None if !self.collection.fenced => (
-                Cutover { intent: digest, core, fence: self.challenge },
-                Some(head.removal_target(&core, &mut [0; 2048]).ok_or(Error::Refused)?),
-            ),
             _ => return Err(Error::Refused),
         };
-        let sources = tx.inventory(&self.scope)?;
-        if sources.len() > max_sources
-            || sources.iter().any(|entry| entry.revision == u32::MAX)
-        {
-            return Err(Error::Refused);
-        }
-        let inventory = encode_form(Form::Inventory, 64 * sources.len() + 8, |out| {
-            out.array(sources.len())?;
-            for source in &sources {
-                source.write(out)?;
+        let inventory = if let Some(limit) = max_sources {
+            let sources = tx.inventory(&self.scope)?;
+            if sources.len() > limit || sources.iter().any(|entry| entry.revision == u32::MAX) {
+                return Err(Error::Refused);
             }
-            Ok(())
-        })?;
+            encode_form(Form::Inventory, 64 * sources.len() + 8, |out| {
+                out.array(sources.len())?;
+                for source in &sources {
+                    source.write(out)?;
+                }
+                Ok(())
+            })?
+        } else {
+            Vec::new()
+        };
         if let Some(target) = target {
             let mut collection = self.collection.clone();
             collection.fenced = true;
@@ -122,11 +134,19 @@ impl Context<'_> {
             }
         }
         let receipt = self.remember(tx, at.epoch, Some(digest))?;
-        encode(receipt.len() + inventory.len() + 35, |out| {
-            out.array(3)?;
-            out.raw(&receipt)?;
-            out.raw(&inventory)?;
-            out.bytes(&active.fence)
+        encode(receipt.len() + inventory.len() + 74, |out| {
+            if let Some(root) = active.inventory {
+                out.array(4)?;
+                out.raw(&receipt)?;
+                out.bytes(&active.fence)?;
+                out.uint(root.count.into())?;
+                out.bytes(&root.hash)
+            } else {
+                out.array(3)?;
+                out.raw(&receipt)?;
+                out.raw(&inventory)?;
+                out.bytes(&active.fence)
+            }
         })
     }
 
@@ -157,7 +177,7 @@ impl Context<'_> {
         self.remember(tx, epoch, Some(*fence))
     }
 
-    fn active_cutover(&self, tx: &mut impl Transaction, intent: &Hash) -> Result<Cutover> {
+    pub(super) fn active_cutover(&self, tx: &mut impl Transaction, intent: &Hash) -> Result<Cutover> {
         if !self.authority || !self.collection.fenced {
             return Err(Error::Refused);
         }
@@ -174,26 +194,40 @@ impl Context<'_> {
         envelope: View<'_>,
     ) -> Result<Vec<u8>> {
         let cutover = self.active_cutover(tx, intent)?;
+        if cutover.inventory.is_some() {
+            return Err(Error::Refused);
+        }
+        let (book, record) = self.staging_record(tx, &cutover, &at, envelope)?;
+        let digest = record.digest;
+        tx.stage_record(self.scope, book, record)?;
+        self.remember(tx, at.epoch, Some(digest))
+    }
+
+    pub(super) fn active_merkle(
+        &self, tx: &mut impl Transaction, fence: Fence,
+    ) -> Result<(Cutover, Root)> {
+        let active = self.active_cutover(tx, &fence.intent)?;
+        let root = active.inventory.filter(|_| active.fence == fence.fence).ok_or(Error::Refused)?;
+        Ok((active, root))
+    }
+
+    pub(super) fn staging_record(
+        &self,
+        tx: &mut impl Transaction,
+        cutover: &Cutover,
+        at: &Checkpoint,
+        envelope: View<'_>,
+    ) -> Result<(Id, Record)> {
         let header = envelope.field(0)?.view(Form::RecordHeader);
         let book = fixed(header.field(3)?)?;
         let source = tx.record(&self.scope, &book)?.ok_or(Error::Refused)?;
-        let source = Source {
-            book,
-            revision: source.revision,
-            digest: source.digest,
-        };
-        let revision = migration(header, &cutover, &at, &source)?;
-        let digest = sha256(envelope.encoded());
-        tx.stage_record(
-            self.scope,
-            book,
-            Record {
-                revision,
-                digest,
-                envelope: envelope.encoded().into(),
-            },
-        )?;
-        self.remember(tx, at.epoch, Some(digest))
+        let source = Source { book, revision: source.revision, digest: source.digest };
+        let revision = migration(header, cutover, at, &source)?;
+        Ok((book, Record {
+            revision,
+            digest: sha256(envelope.encoded()),
+            envelope: envelope.encoded().into(),
+        }))
     }
 
     pub(super) fn cutover_commit(
@@ -222,50 +256,62 @@ impl Context<'_> {
             .map_err(|_| Error::Refused)?;
         let signed = codec().decode(Form::SignedSuccessor, signed)?;
         let body = signed.field(0)?.view(Form::SignedBody);
-        let manifest = body.field(2)?.view(Form::RotationManifest);
-        let mut rows = manifest.named(Name::Rows)?.items()?;
+        let manifest = body.field(2)?;
         let sources = tx.inventory(&self.scope)?;
-        // Every live source must be carried through this operation. Repair is
-        // required if a source can't be authenticated by the main Newt.
-        let mut replacements = Vec::with_capacity(sources.len());
-        for source in sources {
-            let row = rows.next().ok_or(Error::Refused)??.view(Form::ManifestRow);
-            let cited = Source::read(row.named(Name::Source)?.view(Form::InventoryRow))
-                .map_err(|_| Error::Invalid)?;
-            let digest = row.named(Name::Replacement)?;
-            if cited != source || digest.is_null() {
-                return Err(Error::Refused);
+        if let Some(root) = cutover.inventory {
+            if super::merkle::inventory_root(&sources)? != root {
+                return Err(Error::Storage);
             }
-            let staged = tx
-                .staged_record(&self.scope, &source.book)?
-                .ok_or(Error::Refused)?;
-            let envelope = codec().decode(Form::Envelope, &staged.envelope)?;
-            if staged.digest != sha256(&staged.envelope)
-                || staged.digest != fixed(digest)?
-                || staged.revision
-                    != migration(
-                        envelope.field(0)?.view(Form::RecordHeader),
-                        &cutover,
-                        &at,
-                        &source,
-                    )?
-            {
-                return Err(Error::Refused);
-            }
-            replacements.push((source.book, staged));
+            self.verify_carried_sources(tx, &at, &sources)?;
         }
-        if rows.next().is_some() {
-            return Err(Error::Refused);
+        let replacements = self.replacements(tx, &cutover, &at, sources)?;
+        let entries = replacements.iter().map(|(entry, _)| *entry);
+        if cutover.inventory.is_some() {
+            let claimed = Root::decode(manifest.encoded()).map_err(|_| Error::Refused)?;
+            if super::merkle::manifest_root(entries.clone())? != claimed {
+                return Err(Error::Refused);
+            }
+            tx.save_manifest(self.scope, next.checkpoint().version, entries.collect())?;
+        } else {
+            let expected = encode_form(Form::RotationManifest, 5 + 93 * entries.len(), |out| {
+                out.array(2)?;
+                out.uint(Form::RotationManifest as u64)?;
+                out.array(entries.len())?;
+                for entry in entries {
+                    super::merkle::write_entry(entry, out)?;
+                }
+                Ok(())
+            })?;
+            if expected != manifest.encoded() {
+                return Err(Error::Refused);
+            }
         }
         // Refusals still commit the consumed challenge, so complete
         // validation before changing any live roster, wrap or place.
-        for (book, staged) in replacements {
-            tx.save_record(self.scope, book, staged)?;
+        for (entry, staged) in replacements {
+            tx.save_record(self.scope, entry.source.book, staged)?;
         }
         self.publish(tx, head, &next, signed.encoded(), wraps, false)?;
         tx.save_cutover(self.scope, None)?;
         let next = next.checkpoint();
         self.remember(tx, next.epoch, Some(next.head))
+    }
+
+    fn replacements(
+        &self, tx: &mut impl Transaction, cutover: &Cutover, at: &Checkpoint, sources: Vec<Source>,
+    ) -> Result<Vec<(ManifestEntry, Record)>> {
+        sources.into_iter().map(|source| {
+            let staged = tx.staged_record(&self.scope, &source.book)?.ok_or(Error::Refused)?;
+            let envelope = codec().decode(Form::Envelope, &staged.envelope)?;
+            if staged.digest != sha256(&staged.envelope)
+                || staged.revision != migration(
+                    envelope.field(0)?.view(Form::RecordHeader), cutover, at, &source,
+                )?
+            {
+                return Err(Error::Refused);
+            }
+            Ok((ManifestEntry { source, replacement: staged.digest }, staged))
+        }).collect()
     }
 }
 

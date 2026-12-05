@@ -76,7 +76,7 @@ CONTROLS = (
     ("device", "crates/hub-protocol/src/device/seal.rs",
      "fields.field(1)?.bytes()? != intent || fields.field(2)?.bytes()? != core",
      "fields.field(1)?.bytes()? != intent", "a_cutover_key_reopens_only_for_the_exact_saved_intent"),
-    ("hub", CUTOVER, "sources.len() > max_sources", "sources.len() > super::MAX_RECORDS",
+    ("hub", CUTOVER, "sources.len() > limit", "sources.len() > crate::wire::MAX_ROTATION_ROWS",
      "a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced"),
 
     ("device", COMPARISON, "old.id.ct_eq(&new.id[..]) & !old.content.ct_eq(&new.content[..])",
@@ -115,7 +115,7 @@ CONTROLS = (
      "private_confirmation_authorizes_forget_but_never_setup_over_a_live_key"),
     ("hub", CUTOVER, "if !self.authority\n            || intent.field(2)?.bytes()? != self.scope",
      "if intent.field(2)?.bytes()? != self.scope", "only_the_main_newt_can_freeze_a_removal"),
-    ("hub", CUTOVER, "|| staged.digest != fixed(digest)?", "",
+    ("hub", CUTOVER, "if expected != manifest.encoded() {", "if expected != manifest.encoded() && false {",
      "removal_rejects_a_changed_later_replacement_without_publishing_earlier_books"),
     ("pairing", SETUP, "|| invite.collection != tx.setup_collection()?", "",
      "a_first_file_cannot_claim_a_collection_initialized_in_the_meantime"),
@@ -205,7 +205,27 @@ CONTROLS = (
      "transfer_to_an_unactivated_joiner_is_refused"),
 )
 
+MERKLE = "crates/hub-protocol/src/merkle.rs"
+BATCHES = "crates/hub-protocol/src/hub/merkle.rs"
+ATOMIC = "invalid_batch_and_root_leave_live_places_intact_and_abort_releases_staging"
+MERKLE_CONTROLS = (
+    ("merkle", MERKLE, "actual == Some(self.hash)", "actual.is_some()",
+     "odd_tail_range_matches_independent_vectors"),
+    ("merkle", MERKLE, "self.last >= *row.book()", "false",
+     "odd_tail_range_matches_independent_vectors"),
+    ("merkle", MERKLE, "l.checked_add(1) == Some(r) && ", "let _ = (l, r); ",
+     "absence_requires_adjacent_rows_or_authenticated_endpoints"),
+)
+
 SERVER_CONTROLS = (
+    ("--test=merkle", CUTOVER, "if super::merkle::manifest_root(entries.clone())? != claimed {",
+     "if super::merkle::manifest_root(entries.clone())? != claimed && false {", ATOMIC),
+    ("--test=merkle", CUTOVER, "self.verify_carried_sources(tx, &at, &sources)?;", "",
+     "a_second_rotation_requires_the_prior_replacement_even_if_inventory_and_root_agree"),
+    ("--test=merkle", CUTOVER, "retire(tx, self.scope, target)?;", "let _ = target;", ATOMIC),
+    ("--test=merkle", CUTOVER, "active.fence == fence.fence", "true", ATOMIC),
+    ("--test=merkle", BATCHES, "records.push((book, record));",
+     "tx.stage_record(self.scope, book, record.clone())?; records.push((book, record));", ATOMIC),
     ("--lib", SERVICE, "failed_proof(signed.grant);", "let _ = failed_proof;",
      "serve::tests::a_failed_proof_spends_a_grant_token_without_writing"),
     ("--test=https", SERVICE,
@@ -399,7 +419,9 @@ def main():
         shutil.copytree(ROOT / "deploy", work / "deploy")
         for file in ("Cargo.toml", "Cargo.lock"):
             shutil.copyfile(ROOT / file, work / file)
-        for control in CONTROLS:
+        (work / "tools").mkdir()
+        shutil.copy2(ROOT / "tools" / "dev-tls.sh", work / "tools" / "dev-tls.sh")
+        for control in (*CONTROLS, *MERKLE_CONTROLS):
             check(work, *control)
         for control in SERVER_CONTROLS:
             check_server(work, *control)

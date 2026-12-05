@@ -7,9 +7,8 @@ use newt_hub_protocol::hub::{Hub, Id, Operation, RequestReport, Result};
 
 use crate::{SystemEntropy, sqlite::SqliteStorage};
 
-// A full cutover can read and stage 200 records. Leave room for both
-// passes and their control requests, above the handful used by normal sync.
-pub(super) const BURST: u32 = 512;
+// A 4,096-row removal uses up to 546 challenges including a prior manifest.
+pub(super) const BURST: u32 = 1_024;
 pub(super) const REFILL_EVERY: Duration = Duration::from_millis(250);
 
 /// Each stored instant is when that grant's bucket will be full again.

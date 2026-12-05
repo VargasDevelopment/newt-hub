@@ -19,6 +19,17 @@ pub const MAX_BATCH_REPLY: usize = 24_576;
 pub const MAX_MIGRATION_ENVELOPE: usize = super::MAX_ORDINARY_ENVELOPE + 9 + 34 + 34;
 pub const MAX_MANIFEST_ROW: usize = 93;
 
+/// Conservative reply-safe batch limit even above the initial server policy.
+/// A range needs at most two disjoint siblings per tree level.
+pub fn read_capacity(inventory: Root, prior: Option<Root>) -> usize {
+    let depth = |count: u32| (u32::BITS - count.saturating_sub(1).leading_zeros()) as usize;
+    let outer = 4 + 2 * depth(inventory.count) * 34;
+    let witness = prior.map_or(1, |root| {
+        1 + MAX_MANIFEST_ROW + 5 + 2 + depth(root.count) * 34
+    });
+    BATCH.min((MAX_BATCH_REPLY - outer) / (1 + MAX_MIGRATION_ENVELOPE + witness))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Fence {
     pub intent: Hash,

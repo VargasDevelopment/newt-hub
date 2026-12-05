@@ -4,6 +4,7 @@
 
 pub mod client;
 mod cutover;
+mod merkle;
 pub mod pairing;
 mod rendezvous;
 mod request;
@@ -36,7 +37,7 @@ pub const MAX_BODY: usize = 64 * 1024;
 pub const CHALLENGE_TTL: u64 = 60;
 pub const RELAY_TTL: u64 = 10 * 60;
 const RECEIPT_TTL: u64 = 24 * 60 * 60;
-const MAX_RECORDS: usize = crate::wire::MAX_ROTATION_ROWS;
+pub const MAX_RECORDS: u32 = 4_096;
 use crate::client::pairing::LAST_STEP as RELAY_STEPS;
 pub use crate::client::pairing::MAX_MESSAGE as MAX_RELAY_MESSAGE;
 
@@ -104,6 +105,7 @@ pub struct Hub<S, E> {
     entropy: E,
     rosters: RosterCache,
     enrollment_capacity: Option<usize>,
+    max_records: u32,
 }
 
 impl<S: Storage, E: Entropy> Hub<S, E> {
@@ -117,7 +119,13 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             entropy,
             rosters: RosterCache::default(),
             enrollment_capacity: None,
+            max_records: MAX_RECORDS,
         })
+    }
+
+    pub fn with_max_records(mut self, max_records: core::num::NonZeroU32) -> Self {
+        self.max_records = max_records.get();
+        self
     }
 
     /// Trusted provisioning boundary until setup lands. Never route it.
@@ -224,6 +232,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         let signed = Signed::decode(operation, body)?;
         let origin = self.origin.as_str();
         let rosters = &mut self.rosters;
+        let max_records = self.max_records;
         let entropy = &mut self.entropy;
         let mut observed = RequestReport::default();
         let result = self.storage.transaction(|tx| {
@@ -253,7 +262,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 request,
             };
             // A refusal after a valid proof still commits the consumed challenge.
-            match serve(tx, rosters, origin, now, key, &grant, signed, &mut observed, entropy) {
+            match serve(tx, rosters, origin, now, key, &grant, signed, &mut observed, entropy, max_records) {
                 Err(Error::Refused) => Ok(Err(Error::Refused)),
                 result => result.map(Ok),
             }
@@ -395,6 +404,7 @@ fn serve(
     signed: Signed<'_>,
     report: &mut RequestReport,
     entropy: &mut impl Entropy,
+    max_records: u32,
 ) -> Result<Vec<u8>> {
     let access = access(tx, rosters, grant, now)?;
     if let Access::Device { device, .. } = &access {
@@ -472,6 +482,7 @@ fn serve(
             authority,
             collection: &collection,
             chain,
+            max_records,
         }
         .dispatch(tx, request, report),
     }
@@ -549,6 +560,7 @@ struct Context<'a> {
     authority: bool,
     collection: &'a Collection,
     chain: &'a [VerifiedRoster],
+    max_records: u32,
 }
 
 impl Context<'_> {
@@ -719,7 +731,17 @@ impl Context<'_> {
                 self.remember(tx, current.epoch, Some(next.head))
             }
             Request::CutoverBegin(intent, signature, max_sources) =>
-                self.cutover_begin(tx, head, intent, &signature, max_sources),
+                self.cutover_begin(tx, head, intent, &signature, Some(max_sources)),
+            Request::CutoverBeginMerkle(intent, signature) =>
+                self.cutover_begin(tx, head, intent, &signature, None),
+            Request::CutoverReadBatch(fence, start, count) =>
+                self.cutover_read_batch(tx, current, fence, start, count),
+            Request::CutoverStageBatch(fence, envelopes) =>
+                self.cutover_stage_batch(tx, current, fence, &envelopes),
+            Request::ManifestPage(head, start, count) =>
+                self.manifest_page(tx, &head, start, count),
+            Request::ManifestProof(head, book) =>
+                self.manifest_proof(tx, &head, &book),
             Request::CutoverStage(intent, envelope) => self.cutover_stage(tx, current, &intent, envelope),
             Request::CutoverCommit(intent, signed, wraps) => self.cutover_commit(tx, head, &intent, signed, wraps),
             Request::CutoverAbort(intent, fence, signature) =>
@@ -835,7 +857,7 @@ impl Context<'_> {
             }
             None => {
                 let creates = base.is_none() && predecessor.is_null() && revision == 1;
-                if creates && tx.record_count(&collection)? >= MAX_RECORDS {
+                if creates && tx.record_count(&collection)? >= self.max_records as usize {
                     return Err(Error::Refused);
                 }
                 creates

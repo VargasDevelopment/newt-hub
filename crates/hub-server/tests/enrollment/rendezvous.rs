@@ -125,6 +125,7 @@ fn https_config(dir: &Path) -> Config {
         control_directory: None,
         trusted_proxy: None,
         log_device_key: None,
+        max_records: newt_hub_protocol::hub::MAX_RECORDS.try_into().unwrap(),
     }
 }
 
@@ -135,27 +136,26 @@ fn two_public_collections_pair_independently_over_https_after_v6_migration() {
     let instance = Instance::start(&config).unwrap();
     let mut net = Https::new(instance.address(), HOST, &dir.0.join("ca.pem"));
     let a = enrollment(&mut net, 42, 10);
-    let b = enrollment(&mut net, 43, 11);
     let book = [1; 16];
-    for (main, id) in [(&a, 42), (&b, 43)] {
+    let write = |net: &mut Https, main: &Client<Key>, id| {
         let sealed = seal(state(&genesis(id), &[]), book, id);
         assert_eq!(
             main.mutate(
-                &mut net,
+                net,
                 Operation::RecordCas,
                 &host::record_cas(None, &sealed).unwrap()
             ),
             Ok(Outcome::Committed(sha256(&sealed))),
         );
-    }
+    };
+    write(&mut net, &a, 42);
     drop((net, instance));
 
-    let old = rusqlite::Connection::open(&config.database).unwrap();
-    old.execute_batch("DROP TABLE pairing_rendezvous; PRAGMA user_version = 6")
-        .unwrap();
-    drop(old);
+    newt_hub_server::sqlite::downgrade_v6(&config.database).unwrap();
     let instance = Instance::start(&config).unwrap();
     let mut net = Https::new(instance.address(), HOST, &dir.0.join("ca.pem"));
+    let b = enrollment(&mut net, 43, 11);
+    write(&mut net, &b, 43);
     let a_open = open(&mut net, &a);
     let b_open = open(&mut net, &b);
     assert_ne!(a_open.code, b_open.code);

@@ -77,7 +77,7 @@ fn preserves_every_v6_table_and_row() {
         INSERT INTO setup_invite VALUES (0, x'aa', NULL, 600);
         INSERT INTO pending_join VALUES (0, x'aa', x'02', 600, x'ee');
         INSERT INTO setup_managed VALUES (x'aa');
-        INSERT INTO cutovers VALUES (x'aa', x'22', x'33', x'44');
+        INSERT INTO cutovers (collection, intent, core, fence) VALUES (x'aa', x'22', x'33', x'44');
         INSERT INTO retired_devices VALUES (x'aa', x'44');
         INSERT INTO staged_records VALUES (x'aa', x'33', 1, x'44', x'55');
         INSERT INTO setup_joins VALUES (x'aa', x'ee');
@@ -86,6 +86,11 @@ fn preserves_every_v6_table_and_row() {
     ").unwrap();
     let mut expected = rows(&db);
     assert_eq!(expected.remove("pairing_rendezvous").unwrap().len(), 1);
+    assert!(expected.remove("manifest_rows").unwrap().is_empty());
+    assert!(expected.remove("manifest_versions").unwrap().is_empty());
+    for row in expected.get_mut("cutovers").unwrap() {
+        row.truncate(4);
+    }
     assert_eq!(expected.len(), 17);
     assert!(expected.values().all(|rows| !rows.is_empty()));
     drop(db);
@@ -107,9 +112,38 @@ fn preserves_every_v6_table_and_row() {
 }
 
 #[test]
-fn refuses_non_v7_versions_even_with_v7_schema() {
+fn refuses_state_that_v6_cannot_preserve() {
     let dir = Scratch::new();
-    for version in [5, 6, 8] {
+    for (name, sql, reason) in [
+        (
+            "pairing",
+            "INSERT INTO pairing_rendezvous VALUES (x'aa', x'bb', 123456, unixepoch()+600, NULL, NULL)",
+            "active file-free pairing",
+        ),
+        (
+            "fence",
+            "INSERT INTO cutovers VALUES (x'aa', x'bb', x'cc', x'dd', x'ee', 1)",
+            "Merkle cutover state",
+        ),
+        (
+            "empty-rotation",
+            "INSERT INTO manifest_versions VALUES (x'aa', 1)",
+            "Merkle cutover state",
+        ),
+    ] {
+        let path = dir.0.join(format!("{name}.sqlite"));
+        hub(&path);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(sql).unwrap();
+        drop(db);
+        refused(&path, reason);
+    }
+}
+
+#[test]
+fn refuses_non_unified_versions_even_with_unified_schema() {
+    let dir = Scratch::new();
+    for version in [5, 6, 7, 9] {
         let path = dir.0.join(format!("v{version}.sqlite"));
         hub(&path);
         let db = Connection::open(&path).unwrap();
@@ -117,7 +151,7 @@ fn refuses_non_v7_versions_even_with_v7_schema() {
         drop(db);
         refused(
             &path,
-            &format!("expected schema version 7, found {version}"),
+            &format!("expected schema version 8, found {version}"),
         );
     }
 
@@ -125,7 +159,7 @@ fn refuses_non_v7_versions_even_with_v7_schema() {
     let db = Connection::open(&path).unwrap();
     db.execute_batch("DROP TABLE pairing_rendezvous").unwrap();
     drop(db);
-    refused(&path, "expected schema version 7, found 6");
+    refused(&path, "expected schema version 8, found 6");
 }
 
 #[test]

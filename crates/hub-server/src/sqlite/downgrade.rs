@@ -3,11 +3,11 @@ use std::{fs, io, path::Path, time::Duration};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, config::DbConfig};
 
 use super::{
-    APPLICATION_ID, CUTOVER_SCHEMA, FENCE_SCHEMA, RENDEZVOUS_SCHEMA, SCHEMA,
+    APPLICATION_ID, CUTOVER_SCHEMA, FENCE_SCHEMA, MERKLE_SCHEMA, RENDEZVOUS_SCHEMA, SCHEMA, SCHEMA_VERSION,
     SETUP_JOIN_HISTORY_SCHEMA, SETUP_SCHEMA,
 };
 
-/// Remove the v7 rendezvous table from a stopped Hub's database. Keep the
+/// Remove the unified schema additions from a stopped Hub's database. Keep the
 /// database and its WAL together until the previous binary opens them.
 pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let path = fs::canonicalize(path)?;
@@ -39,8 +39,8 @@ pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         return Err("not a Newt Hub database".into());
     }
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 7 {
-        return Err(format!("expected schema version 7, found {version}").into());
+    if version != SCHEMA_VERSION {
+        return Err(format!("expected schema version {SCHEMA_VERSION}, found {version}").into());
     }
 
     let reference = Connection::open_in_memory()?;
@@ -55,13 +55,39 @@ pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
     let v6 = schema(&reference)?;
     reference.execute_batch(RENDEZVOUS_SCHEMA)?;
+    reference.execute_batch(MERKLE_SCHEMA)?;
     if schema(&tx)? != schema(&reference)? {
-        return Err("unexpected schema objects or definitions in v7 database".into());
+        return Err("unexpected schema objects or definitions in unified database".into());
     }
     check_integrity(&tx)?;
     let _: String = tx.query_one("SELECT origin FROM hub", [], |row| row.get(0))?;
 
-    tx.execute_batch("DROP TABLE pairing_rendezvous; PRAGMA user_version = 6;")?;
+    let active_pairing: bool = tx.query_one(
+        "SELECT EXISTS(SELECT 1 FROM pairing_rendezvous WHERE expires > unixepoch())",
+        [],
+        |row| row.get(0),
+    )?;
+    if active_pairing {
+        return Err("active file-free pairing prevents downgrade".into());
+    }
+    let merkle_state: bool = tx.query_one(
+        "SELECT EXISTS(SELECT 1 FROM cutovers WHERE inventory_root IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM manifest_versions)
+             OR EXISTS(SELECT 1 FROM manifest_rows)",
+        [],
+        |row| row.get(0),
+    )?;
+    if merkle_state {
+        return Err("Merkle cutover state prevents downgrade".into());
+    }
+    tx.execute_batch(
+        "DROP TABLE pairing_rendezvous;
+         DROP TABLE manifest_rows;
+         DROP TABLE manifest_versions;
+         ALTER TABLE cutovers DROP COLUMN source_count;
+         ALTER TABLE cutovers DROP COLUMN inventory_root;
+         PRAGMA user_version = 6;",
+    )?;
     check_integrity(&tx)?;
     if schema(&tx)? != v6 {
         return Err("resulting schema does not match v6".into());

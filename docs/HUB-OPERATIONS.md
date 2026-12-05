@@ -34,10 +34,9 @@ founder authorizes either reopening command.
 
 ## Challenge admission
 
-The SQLite worker gives each grant a burst of 512 challenges and refills at
-four challenges per second. A sync normally needs a handful. The burst also
-covers reading and staging all 200 records in one cutover pass plus its
-control requests. A depleted bucket returns HTTP 503 with a `grant_rate_limited`
+The SQLite worker gives each grant a burst of 1,024 challenges and refills at
+four challenges per second. A full 4,096-record Merkle removal uses up to 546
+challenges, including the previous manifest. A depleted bucket returns HTTP 503 with a `grant_rate_limited`
 event and preserves the outstanding nonce. An invalid signature against a live
 challenge also spends a token if available, without writing to the database.
 Buckets start full after restart.

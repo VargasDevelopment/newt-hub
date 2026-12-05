@@ -453,7 +453,7 @@ fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
     frozen.successors.clear();
     let source = source.unwrap();
     let staged = staged.unwrap();
-    let cutover = Cutover { intent: [11; 32], core: [12; 32], fence: [13; 32] };
+    let cutover = Cutover { intent: [11; 32], core: [12; 32], fence: [13; 32], inventory: None };
     store.transaction(|tx| {
         tx.save_collection(COLLECTION, collection.unwrap())?;
         tx.save_record(COLLECTION, BOOK, source.clone())?;
@@ -475,7 +475,23 @@ fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
     drop(store);
 
     let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch("DROP TABLE pairing_rendezvous; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 5;")
+    old.execute_batch(
+        "DROP TABLE pairing_rendezvous; DROP TABLE manifest_rows; DROP TABLE manifest_versions;
+         ALTER TABLE cutovers DROP COLUMN source_count;
+         ALTER TABLE cutovers DROP COLUMN inventory_root;
+         PRAGMA user_version = 6;",
+    ).unwrap();
+    drop(old);
+    let mut upgraded = SqliteStorage::open(&path, ORIGIN).unwrap();
+    upgraded.transaction(|tx| {
+        assert_eq!(tx.cutover(&COLLECTION)?, Some(cutover));
+        assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged.clone()));
+        Ok(())
+    }).unwrap();
+    drop(upgraded);
+
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch("DROP TABLE pairing_rendezvous; DROP TABLE manifest_rows; DROP TABLE manifest_versions; ALTER TABLE cutovers DROP COLUMN source_count; ALTER TABLE cutovers DROP COLUMN inventory_root; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 5;")
         .unwrap();
     drop(old);
 
@@ -504,7 +520,7 @@ fn a_v2_database_keeps_its_collection_when_setup_tables_are_added() {
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
         "DROP TABLE setup_invite; DROP TABLE pending_join; DROP TABLE setup_managed;
-         DROP TABLE cutovers; DROP TABLE retired_devices; DROP TABLE staged_records;
+         DROP TABLE manifest_rows; DROP TABLE manifest_versions; DROP TABLE cutovers; DROP TABLE retired_devices; DROP TABLE staged_records;
          DROP TABLE setup_joins; DROP TABLE pairing_rendezvous;
          PRAGMA user_version = 2;",
     )
@@ -542,7 +558,7 @@ fn a_v4_database_backfills_pending_join_into_setup_joins() {
         .unwrap();
     drop(store);
     let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch("DROP TABLE pairing_rendezvous; DROP TABLE setup_joins; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
+    old.execute_batch("DROP TABLE setup_joins; DROP TABLE pairing_rendezvous; DROP TABLE manifest_rows; DROP TABLE manifest_versions; ALTER TABLE cutovers DROP COLUMN source_count; ALTER TABLE cutovers DROP COLUMN inventory_root; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
         .unwrap();
     drop(old);
     let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
@@ -623,7 +639,7 @@ fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
     let v4_path = dir.0.join("v4.sqlite");
     drop(SqliteStorage::open(&v4_path, ORIGIN).unwrap());
     let conn = rusqlite::Connection::open(&v4_path).unwrap();
-    conn.execute_batch("DROP TABLE pairing_rendezvous; DROP TABLE setup_joins; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
+    conn.execute_batch("DROP TABLE setup_joins; DROP TABLE pairing_rendezvous; DROP TABLE manifest_rows; DROP TABLE manifest_versions; ALTER TABLE cutovers DROP COLUMN source_count; ALTER TABLE cutovers DROP COLUMN inventory_root; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
         .unwrap();
     let v4_mode: String = conn
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))

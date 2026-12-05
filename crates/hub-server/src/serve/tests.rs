@@ -85,6 +85,7 @@ fn tls_pair() -> Tls {
         private_key: dir.0.join(format!("{HOST}.key")),
         database: dir.0.join("unused.sqlite"),
         deadlines: Deadlines::default(),
+        max_records: newt_hub_protocol::hub::MAX_RECORDS.try_into().unwrap(),
     };
     let mut roots = RootCertStore::empty();
     for certificate in CertificateDer::pem_file_iter(dir.0.join("ca.pem")).unwrap() {

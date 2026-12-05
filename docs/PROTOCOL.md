@@ -235,13 +235,14 @@ Variable limits are counted in payload bytes (UTF-8 for text) or list entries, e
 | Local sealed ciphertext excluding tag | 874 B for credentials, exactly 106 B for the cutover key journal |
 | Core devices, including the authority | 8 |
 | Signed-body commitments | 9 |
-| Frozen inventory and rotation manifest, each | 200 rows |
+| Inline frozen inventory and tag-24 rotation manifest, each | 200 rows |
+| Merkle live-record policy (default), batch, manifest page | 4,096 records, 16 envelopes, 128 rows |
 | Relay step message | 2,048 B |
 | Setup and replacement management authorization, each | 256 B |
 
 A 267-byte origin fits a 253-byte DNS name plus the scheme and an explicit five-digit port. The largest valid signed successor, with eight devices, a recovery descriptor, nine commitments and 200 replacement rows at the largest reachable integer widths, is 20,922 B. The largest wrap, at two-byte counters, is 251 B. A cutover commit with that successor and nine wraps is 23,217 B, and 23,335 B with its authentication wrapper, within the 64 KiB POST limit. A drop row is shorter than a replacement row. The maximum locator field sizes fit simultaneously with four nine-byte uint fields and the two-byte padding prefix. The local credential limit fits the longest pin-origin pair and maximum checkpoint counters.
 
-Use these service and staging limits per collection. Accept at most 200 live envelopes, 200 staged replacements, one active cutover, one active pairing relay, and one outstanding challenge per grant. A manifest covers the union of frozen and verified missing sources within its row bound. If the union exceeds the bound, require repair and preserve any active fence. Before staging, reserve space for one bounded successor, nine fresh wraps and 200 replacement envelopes. Each POST body is at most 64 KiB including its authentication wrapper. Each export is at most 4 MiB, with up to 64 successors, 200 live envelopes and nine wraps referenced by the head. A roster response is at most 4 MiB, with each signed successor at most 64 KiB. Verify successive objects from the response against the last verified head, using a bounded buffer per object.
+Each collection permits one active cutover, one active pairing relay and one outstanding challenge per grant. The Hub accepts up to 4,096 live envelopes by default. `--max-records COUNT` changes admission of new records. Existing records stay readable, updatable and eligible for Merkle cutover when the configured limit decreases. The 200-row inline cutover limit remains part of the v1 profile. Each authenticated POST is at most 64 KiB. The management export and roster response each retain their 4 MiB bounds. Exports above that bound require a separate pagination protocol. Verify a roster response against the last verified head, using a bounded buffer per successor.
 
 Challenges expire after 60 s and are consumed once. A pairing relay and its temporary grants expire after 10 min from creation, including reconnects. Automatic retries wait 1, 2 and 4 s after consecutive retryable failures, then leave the operation pending for manual reconciliation. A retry uses a new challenge and the identical saved body. Retain committed mutation receipts for at most 24 h, with at most 256 per collection, expiring oldest first; expiry leaves the client to reconcile from verified state. A conflict or refusal leaves no receipt, and its retry is evaluated again. An exact retry of a committed signed successor, from the device that was authority over its parent and within the parent's key_epoch, or of a live envelope with the base its revision implies, still reports that commit; any other replay of a stored successor is refused. An unresolved cutover, its journal and fence have no automatic expiry. Release obsolete staging and superseded wraps after durable commit; keep the full bounded signed chain, current wraps (including carried wraps), and current live records while the collection exists. Self-hosted private H1 retains no server-side export artifacts or IP logs. The official managed founder deployment may retain tunnel-attributed client IPs in restricted provider logs for seven days. Eligible database snapshots expire within 30 days. Retain suppressions at least as long as any eligible snapshot can revive their objects, and preserve sequence/hash continuity for the separately retained ledger.
 
@@ -251,7 +252,7 @@ The origin is ASCII `https://host[:port]` with lowercase ASCII hostname (IDNs in
 |---|---|---|
 | 1 | genesis | version, suite, initial device descriptor |
 | 2 | core | version, suite, collection, parent head, kind, roster version, epoch, list<device descriptor>, recovery descriptor or null |
-| 3 | signed body | core, list<commitment>, rotation manifest or null |
+| 3 | signed body | core, list<commitment>, rotation manifest, ManifestRoot or null |
 | 4 | signed successor | signed body, signature |
 | 5 | wrap header | core hash, issuing roster version, epoch, collection, suite, recipient ID, role, wrap key |
 | 6 | wrap info | same fields as wrap header, with this tag |
@@ -290,6 +291,7 @@ The origin is ASCII `https://host[:port]` with lowercase ASCII hostname (IDNs in
 | 39 | enroll approval | enrollment attestation, candidate core hash |
 | 40 | suppression entry | sequence uint, previous hash or null, collection, denial kind, target ID or null |
 | 49 | cutover abort | version (1), intent digest b32, fence ID b32 |
+| 50 | ManifestRoot | version (1), row count u32, tree root b32 |
 
 Positional nested arrays are as follows.
 
@@ -333,6 +335,11 @@ Use HTTPS POST with `application/cbor` on `/v1/<suffix>`. A served request retur
 | 25 | setup/public-first | public first-reader enrollment payload and signature |
 | 26 | pairing/open | empty array |
 | 27 | pairing/redeem | code uint, device descriptor |
+| 28 | cutover/begin_merkle | cutover intent, signature |
+| 29 | cutover/read_batch | intent digest, fence ID, start index, count |
+| 30 | cutover/stage_batch | intent digest, fence ID, list<envelope> |
+| 31 | manifest/page | rotation head, start index, count |
+| 32 | manifest/proof | rotation head, book ID |
 
 The private single-collection setup command issues one file at a time, valid for 10 minutes, with an origin, a leaf SPKI pin and an invite. `newt-hub add-a-newt` takes the same options as the listener and writes `newt-sync.txt` in the current directory. Deliver the first file directly to the intended reader. Its bearer can claim the empty collection once. Join files only admit a proposed device to a bounded relay. The private command does not issue another file while an enrollment remains live.
 
@@ -354,6 +361,65 @@ digest, fence ID]). Both digests must match the active fence. A committed abort 
 identifies the fence ID. An exact retry in the receipt window can report that
 commit and leaves any later fence in place. After receipt expiry or eviction,
 a retry against an absent or different fence is refused.
+
+### Merkle cutover
+
+A rotating SignedBody may carry `ManifestRoot = [50, 1, row_count, root b32]`
+in its last field. The count is a canonical CBOR uint in the u32 range. At
+4,096 rows the form is 41 B and the v1 SignedBody is at most 2,290 B with eight
+Newts and recovery. Counts of 65,536 and above add two bytes. The legacy
+tag-24 form remains valid. Readers need tag-50 support before adoption of a
+Merkle rotation in their collection.
+
+Hash canonical InventoryRow or ManifestRow bytes as
+`SHA-256(0x00 || row)` and internal nodes as
+`SHA-256(0x01 || left || right)`. Split non-leaves at the largest power of two
+strictly below their size, per RFC 6962. The empty root is 32 zero bytes.
+Rows are strictly ordered by unique book ID. A range proof lists hashes of
+the maximal disjoint subtrees outside the claimed range in left-to-right
+order. An inclusion proof is the range proof for one row. An absence proof
+validates both neighbors at consecutive indices, a single authenticated
+endpoint that bounds the query, or the empty root.
+
+- Begin returns `[receipt, fence ID, source count, inventory root]`. The
+  initial transaction freezes the live records and retires the target.
+  Retrying the same begin returns the same fence and inventory root.
+- Read batch returns `[list<[envelope, prior witness or null]>, inventory range proof]`.
+  A prior Merkle migration witness is `[ManifestRow, index, list<b32>]`.
+  An inline prior migration uses its signed tag-24 manifest. Verify the
+  inventory from the envelope's book, revision and full digest. Authenticate
+  migration witnesses against the adopted rotation for that envelope.
+- Stage batch accepts 1–16 envelopes in strictly increasing book order.
+  The whole batch validates before any staging write. The receipt names
+  `SHA-256(concat(envelope digests))` in request order. Both batch operations
+  are bound to the active fence. Abort discards staging and retains retirement.
+- Commit checks count and root against all frozen sources and staged
+  replacements. Prior signed replacements must remain covered, including
+  ones the main Newt has yet to read. Commit saves manifest rows atomically
+  with the roster, wraps and new live records. This path publishes replacement
+  rows only. Abort remains available before signing if a source cannot be opened.
+- Page returns `[list<ManifestRow>, range proof]` for 1–128 rows of a
+  published Merkle manifest. A proof reply is `[1, witness]` or
+  `[0, left witness or null, right witness or null]`. Use the signed root
+  of the named head to verify replies and require exactly the requested range.
+
+With a full 4,096-row inventory and prior manifest, one maximal v1 migration
+tuple costs `1 + 750 + 1 + 93 + 3 + 1 + 12 × 34 = 1,257 B`. This covers its
+array, envelope, witness array, row, index, sibling-array header and hashes.
+For 16 tuples, the aligned reply is `3 + 16 × 1,257 + 8 × 34 = 20,387 B`.
+An unaligned 16-row range has at most 19 siblings and costs at most 20,761 B,
+leaving 3,815 B of the 24,576-byte reply buffer. The 16-envelope signed stage
+request is `118 + 1 + 34 + 34 + 1 + 16 × 750 = 12,188 B` of the 65,536-byte
+POST limit. Full-width u64 counters add 336 B to either full batch. At larger
+policies, readers can reduce the read count based on the inventory and prior
+manifest depths without changing the wire format.
+
+A full run uses 256 reads, 256 stages, begin and commit, plus up to 32 prior
+manifest pages. That is 514 challenges on the first rotation or 546 on a
+later one, and 1,028 or 1,092 HTTP requests respectively. A fresh grant budget
+is 1,024 challenges and a keep-alive connection serves 2,048 requests,
+leaving 478 challenges and 956 requests for retries on the later run. Higher
+record policies can use replenished challenge tokens and more connections.
 
 Mutations and status respond with the receipt array. Outcome is 1 committed, 2 conflict, 3 pending or 4 refused. Committed identity is the exact committed envelope/head digest or a lifecycle checkpoint hash as appropriate. The receipt grant identifies the original scoped grant. Status preserves the original request and operation context and is independently authorized on every lookup. Status for an unknown or expired request reports pending. Status is a read, so a write fence does not block it. Receipts are transport-authenticated observations and carry no membership or migration authority. Use uniform refusal on forbidden or unknown cross-scope requests.
 

@@ -1133,14 +1133,14 @@ fn cas_refuses_removed_grants_older_epochs_and_fenced_collections() {
 
     // A full collection refuses a new book rather than report a conflict.
     net.store(|tx| {
-        for index in 0..200 - tx.record_count(&collection)? {
+        for index in 0..newt_hub_protocol::hub::MAX_RECORDS as usize - tx.record_count(&collection)? {
             let record = Record {
                 revision: 1,
                 digest: [0; 32],
                 envelope: vec![0xf6],
             };
             let mut book = [0xf0; 16];
-            book[0] = index as u8;
+            book[..4].copy_from_slice(&(index as u32).to_be_bytes());
             tx.save_record(collection, book, record)?;
         }
         Ok(())
