@@ -1100,6 +1100,30 @@ fn a_sole_authority_forget_waits_for_the_warning_and_transfer_offer() {
 }
 
 #[test]
+fn private_confirmation_authorizes_forget_but_never_setup_over_a_live_key() {
+    let disk = Shared::default();
+    drop(active(&disk));
+    let original = disk.borrow().journal.clone();
+    // A blank substitute card is not evidence that the device has no key.
+    disk.borrow_mut().journal = None;
+    let key = disk.borrow().key;
+    let mut device = armed(&disk, Fault::None);
+    let confirmed = ForgetRole::AcknowledgedPrivateForget;
+    assert_eq!(
+        device.begin_pending(&mut radio_off(), &mut entropy(), &credentials(Trust::Ca), ATTEMPT, confirmed),
+        Outcome::Refused(Refusal::WarnSoleAuthority)
+    );
+    assert_eq!(device.forget(&mut radio_off(), ForgetRole::Member), Err(Refusal::WarnSoleAuthority));
+    assert_eq!(device.forget(&mut Wifi { on: true }, confirmed), Err(Refusal::RadioOn));
+    assert!(disk.borrow().journal.is_none());
+    assert_eq!(disk.borrow().key, key);
+    assert!(device.forget(&mut radio_off(), confirmed).unwrap().verified());
+    assert!(disk.borrow().key.is_none());
+    disk.borrow_mut().journal = original;
+    assert_eq!(armed(&disk, Fault::None).open().err(), Some(Refusal::Key));
+}
+
+#[test]
 fn forget_then_a_fresh_join_clears_an_orphaned_pending_enrollment() {
     let disk = Shared::default();
     let mut device = pending(&disk);

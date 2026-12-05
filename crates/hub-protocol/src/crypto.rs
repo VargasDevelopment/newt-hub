@@ -31,6 +31,8 @@ use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 #[cfg(not(target_os = "none"))]
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+// The pinned C3 SDK's X25519 ladders rely on blinding around variable-time
+// MPI arithmetic. Keep Dalek's constant-time implementation on the device.
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 

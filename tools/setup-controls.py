@@ -22,6 +22,13 @@ NO_ENROLLMENT = "expired_files_and_cancelled_attempts_leave_no_enrollment"
 ONE_CONFIRMATION = "one_newt_choosing_same_does_not_release_the_other_confirmation"
 
 CONTROLS = (
+    (ACTIVATION,
+     "(ForgetRole::SoleAuthority { warned_and_offered_transfer: true }, _) => return Ok(KeyChange(())),",
+     "(ForgetRole::SoleAuthority { warned_and_offered_transfer: true } | ForgetRole::AcknowledgedPrivateForget, _) => return Ok(KeyChange(())),",
+     "private_confirmation_authorizes_forget_but_never_setup_over_a_live_key"),
+    (ACTIVATION, "pub fn forget(&mut self, radio: &mut impl Radio, role: ForgetRole) -> Result<ForgetReport, Refusal> {\n        if !radio.fenced() {",
+     "pub fn forget(&mut self, radio: &mut impl Radio, role: ForgetRole) -> Result<ForgetReport, Refusal> {\n        if false && !radio.fenced() {",
+     "private_confirmation_authorizes_forget_but_never_setup_over_a_live_key"),
     (CUTOVER, "if !self.authority\n            || intent.field(2)?.bytes()? != self.scope",
      "if intent.field(2)?.bytes()? != self.scope", "only_the_main_newt_can_freeze_a_removal"),
     (CUTOVER, "|| staged.digest != fixed(digest)?", "",

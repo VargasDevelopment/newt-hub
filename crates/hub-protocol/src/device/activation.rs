@@ -176,6 +176,9 @@ pub enum Restored {
 pub enum ForgetRole {
     Member,
     SoleAuthority { warned_and_offered_transfer: bool },
+    /// The private setup flow warned that this could strand the collection.
+    /// Explicit Forget accepts that choice. Setup cannot use this permission.
+    AcknowledgedPrivateForget,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -880,12 +883,14 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         if !radio.fenced() {
             return Err(Refusal::RadioOn);
         }
-        let permit = self.key_change(role)?;
-        let journal = match role {
-            ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {
-                self.journal.commit_forget(&[VERSION, OFF])
+        let (permit, journal) = match role {
+            ForgetRole::AcknowledgedPrivateForget => {
+                (KeyChange(()), self.journal.commit_forget(&[VERSION, OFF]))
             }
-            _ => self.journal.commit_off(&[VERSION, OFF]),
+            ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {
+                (self.key_change(role)?, self.journal.commit_forget(&[VERSION, OFF]))
+            }
+            _ => (self.key_change(role)?, self.journal.commit_off(&[VERSION, OFF])),
         };
         let key = self.key.erase(permit);
         let report = ForgetReport { journal, key };
