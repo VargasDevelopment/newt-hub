@@ -4,6 +4,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 RUN cargo build --locked --release --bin newt-hub
 
+FROM build AS verify
+COPY tools/dev-tls.sh tools/dev-tls.sh
+RUN cargo test --locked --workspace --all-features
+RUN cargo build --locked --release -p newt-hub-server --examples
+
 FROM debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
 RUN apt-get update \
     && apt-get install -y --no-install-recommends age ca-certificates curl sqlite3 util-linux \

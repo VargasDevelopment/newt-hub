@@ -2,10 +2,11 @@
 
 Use the dedicated Railway project and environment. Substitution examples use
 `hub.example.com`. The Lead may pause enrollment, suspend sync, and use
-verified rollback and synthetic restore procedures. The Lead may prepare and
-verify an offline live copy. The founder owns first deployment,
-security-incident reopening, stage promotions, physical acceptance,
-reader-facing copy, account/DNS/billing settings and custody of offline keys.
+verified rollback and synthetic restore procedures. Use the
+[GitHub release and rollback procedure](FOUNDER-DEPLOY.md#promotion-and-source-cutover)
+for deployment changes. The founder retains security-incident reopening,
+stage promotions, physical acceptance, reader-facing copy and custody of
+offline keys.
 
 ## Pause or suspend
 

@@ -1,0 +1,29 @@
+services:
+  hub:
+    image: ${HUB_IMAGE:-newt-hub:local}
+    build: .
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/newt-hub"]
+    command:
+      - --origin
+      - ${HUB_ORIGIN:?set the public HTTPS origin}
+      - --bind
+      - "[::]:8443"
+      - --cert
+      - /tls/cert.pem
+      - --key
+      - /tls/key.pem
+      - --db
+      - /data/hub.sqlite
+    ports:
+      - "${HUB_LISTEN_ADDRESS:-127.0.0.1}:${HUB_PORT:-8443}:8443"
+    volumes:
+      - hub-data:/data
+      - type: bind
+        source: ${HUB_TLS_DIR:?set the TLS directory}
+        target: /tls
+        read_only: true
+        bind:
+          create_host_path: false
+volumes:
+  hub-data:

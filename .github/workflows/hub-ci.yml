@@ -1,0 +1,34 @@
+name: Hub CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, production]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm production commits came through main
+        if: github.ref == 'refs/heads/production'
+        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Test the locked Rust workspace
+        run: docker build --target verify --tag newt-hub:verify .
+      - name: Check self-hosted persistence
+        run: tools/test-compose.sh
+      - name: Test encrypted backup and restore with the runtime tools
+        run: |
+          docker build --tag newt-hub:runtime .
+          docker run --rm --network none --tmpfs /data \
+            -v "$PWD/tools/test-backup.sh:/test-backup.sh:ro" \
+            --entrypoint /bin/bash newt-hub:runtime /test-backup.sh
+      - name: Build managed tunnel image
+        run: docker build --tag newt-hub-tunnel:ci deploy/tunnel

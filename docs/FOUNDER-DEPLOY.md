@@ -1,7 +1,6 @@
 # Founder deployment
 
-The founder owns the first deployment and all account changes. Use a dedicated
-Railway Hobby project and one environment containing only `hub-server` and
+Use a dedicated Railway Hobby project and one environment containing only `hub-server` and
 `hub-tunnel`. The server has one SQLite volume at `/data`. Both services have
 zero public Railway domains and zero TCP proxies. Cloudflare serves public
 HTTPS. The connector dials out to Cloudflare and verifies the name and
@@ -73,7 +72,7 @@ qualified firmware build that supports this profile.
    private-network routes, Worker routes and header overrides off for this
    hostname.
 
-## Railway configuration and first upload
+## Railway configuration
 
 Create two empty services, `hub-server` and `hub-tunnel`, in the dedicated
 project. Enter these runtime variables in Railway before applying IaC so
@@ -93,32 +92,73 @@ menu → **Seal**); the CLI and public API have no seal operation.
 | hub-server | `HUB_R2_ACCESS_KEY_ID`, `HUB_R2_SECRET_ACCESS_KEY` | Bucket-only S3 credentials |
 | hub-tunnel | `TUNNEL_TOKEN`, `TUNNEL_ORIGIN_CA_PEM` | Connector token and public origin CA PEM |
 
-In a disposable archive of the approved commit, use the current Railway CLI
-and install the TypeScript IaC SDK with `npm install railway`. Link the CLI to
-the dedicated project and environment. Review `railway config plan` before
-`railway config apply`. The plan should manage the two existing services,
-attach one new volume and supply the tunnel's private DNS reference. Confirm
-the volume is in the server's region. Keep one replica per service and
-disable app sleeping so daily copies run. Upload the clean archive via
-Railway CLI. Keep source within the private checkout and Railway's builder.
+Use the repository's `.railway/railway.ts` as the desired configuration.
+The server builds the root Dockerfile and uses its default entrypoint,
+`/usr/local/bin/start-hub.sh`. Keep the Railway start-command override empty. The tunnel builds `deploy/tunnel/Dockerfile`.
+Both source the private GitHub repository's `production` branch. The tunnel
+only watches its own build context. Keep one replica per service and keep
+sleeping off so daily backups run. Keep both Railway services private.
+Review `railway config plan` with the linked project and environment before
+applying a configuration. For the existing service, use the staged cutover
+below. Applying the whole graph at once can redeploy both services.
 
-The CLI evaluates `.railway/railway.ts` with `node --experimental-strip-types`.
-A Node build without TypeScript support fails with `ERR_NO_TYPESCRIPT`. The
-file has no type syntax, so a `.mjs` copy passed with `--file` works. The SDK
-checks the CLI version by running the program in `$_`, so call the `railway`
-binary directly, not through `timeout`, `npx` or another wrapper. Move
-`node_modules` and the copy out of the archive before `railway up` and
-confirm the archive still matches the commit.
+### Promotion and source cutover
 
-```sh
-railway up --service hub-server
-railway up deploy/tunnel --path-as-root --service hub-tunnel
-```
+- Merge through a reviewed GitHub pull request with a green **Hub CI** run.
+  Promote an explicit, reviewed commit already on `main` by fast-forwarding
+  `production`. Require **Hub CI** on the pushed commit and verify the SHA.
+  Use Railway's GitHub integration with **Wait for CI** enabled. Keep
+  **automatic deployments disabled** on the existing services. The repository's
+  current GitHub plan does not enforce branch protection. Initiate a deployment
+  with the [Railway deploy API](https://docs.railway.com/integrations/api/manage-services#deploy-a-service)
+  and pass the approved `commitSha` explicitly. Never change `production` by
+  merging or pushing an implementation branch directly.
+- Confirm that the Railway GitHub App can read the private repository. Before
+  connecting either existing service, make the first candidate's approved
+  `production` commit available and verify its checks. Connecting a source may
+  start a deployment. Schedule the first connection in the same window as the
+  cutover checks below. Disable auto-deploy on both services and verify the
+  settings before any subsequent promotion. Keep PR environments disabled.
+- For the running installation, record the service and deployment IDs, volume
+  ID and mount, schema version, dataset and mode, collection/grant/record
+  counts, and active tunnel identity and TLS checks. Record the runtime variable
+  **names**, never their values. Verify a fresh encrypted backup and drill its
+  restore into a disposable database with the independent read-only credential.
+  Keep the pre-change deployment available for same-schema rollback. The first
+  GitHub deployment must keep the running server's schema and protocol.
+- Connect **the existing** `hub-server` to the private repository. Preserve
+  the volume and its mount at `/data`, all runtime variables, and the existing
+  private DNS name. Retain the current connector while verifying the new
+  server. Check the deployment's Git SHA, volume identity, mode, schema and
+  aggregate counts, the edge and origin TLS checks, authenticated founder sync,
+  and a successful backup. A volume can require a short service restart.
+- Once the server is verified, connect the existing `hub-tunnel` with its root
+  at `/deploy/tunnel`. Reuse the connector token and origin CA. Verify both
+  TLS hops and the tunnel's health after its restart. Leave Cloudflare DNS,
+  routes, WAF, R2 policy, credentials, and reader-side enrollment in place.
 
-In the deployment details verify the Dockerfiles, connector digest, one
-mounted volume and no public Railway listeners. The server starts closed
-until a local command explicitly changes its mode. Cloudflared logs only
-fatal diagnostics because its request errors can include raw URLs.
+### Deployment rollback
+
+Rehearse each candidate and the previous production image on the same
+disposable volume containing a synthetic enrollment and saved record. Check
+schema and data before the newer image, after it, and after rolling back.
+A source rollback can also restore old Railway variables. Confirm the backup
+recipient, dataset and other deployment settings still refer to the current
+environment before restoring a previous deployment.
+
+For a same-schema failure, stop promotions and redeploy the previous known-good
+GitHub SHA on the existing volume, or use Railway's retained successful
+deployment after comparing settings. Keep the volume attached and verify
+sync, mode, and backup after recovery. For an incompatible migration, fix
+forward or follow a separately reviewed offline recovery plan. A database
+restore can lose writes since the snapshot and cannot be used as a routine
+deployment rollback. Keep release commits and deployment receipts so recovery
+does not depend on Railway's image retention or a workstation checkout.
+
+In deployment details, verify the Git SHA, Dockerfiles, connector digest,
+mounted volume and absence of public Railway listeners. A fresh managed volume
+starts closed. An existing volume retains its control mode. Cloudflared logs
+only fatal diagnostics because request errors can include raw URLs.
 
 ## Edge and first traffic
 

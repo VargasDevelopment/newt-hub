@@ -5,3 +5,5 @@
 !crates/**
 !deploy/
 !deploy/*.sh
+!tools/
+!tools/dev-tls.sh

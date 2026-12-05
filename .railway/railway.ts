@@ -1,16 +1,23 @@
-import { defineRailway, preserve, project, service, volume } from "railway/iac";
+import { defineRailway, github, preserve, project, service, volume } from "railway/iac";
 
 export default defineRailway((ctx) => {
+  const repository = "VargasDevelopment/newt-hub";
+  const source = {
+    branch: "production",
+    checkSuites: true,
+  };
   const tunnel = service("hub-tunnel", {
     replicas: 1,
-    build: { builder: "DOCKERFILE" },
+    source: github(repository, { ...source, rootDirectory: "/deploy/tunnel" }),
+    build: { builder: "DOCKERFILE", watchPatterns: ["/deploy/tunnel/**"] },
     deploy: { sleepApplication: false },
     env: { TUNNEL_TOKEN: preserve(), TUNNEL_ORIGIN_CA_PEM: preserve() },
   });
   const data = volume("hub-data", { sizeMB: 1024 });
   const hub = service("hub-server", {
     replicas: 1,
-    build: { builder: "DOCKERFILE" },
+    source: github(repository, source),
+    build: { builder: "DOCKERFILE", dockerfilePath: "Dockerfile" },
     deploy: {
       sleepApplication: false,
       requiredMountPath: "/data",
