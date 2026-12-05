@@ -1,11 +1,12 @@
 //! Bounded, caller-owned wire buffers for a removal cutover.
-use super::{Body, Error, Hash, Id, Operation, Outcome, Result, Service, array, codec, end, fixed};
+use super::{Body, Error, Hash, Id, Operation, Outcome, Read, Result, Service, array, codec, end, fixed};
 use crate::{
     Decoder, Encoder,
     crypto::sha256,
     roster::{Checkpoint, P256},
     wire::{Form, MAX_DEVICES, Name, View},
 };
+use zeroize::Zeroize;
 
 /// One place fixed at the moment the Hub fences live writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +148,26 @@ pub fn stage<'a>(intent: &Hash, envelope: &[u8], output: &'a mut [u8]) -> Result
     Body::write(Operation::CutoverStage, output, |out| {
         write_stage(out, intent, envelope)
     })
+}
+
+/// Open the exact local ciphertext that will be submitted for staging. Call
+/// before signing the manifest, with the same key the wraps will carry.
+pub fn verify_replacement(
+    p256: P256, envelope: &[u8], at: &Checkpoint, book: &Id, key: &[u8; 32],
+    locator: &Hash, bucket: &mut [u8; crate::wire::RECORD_BUCKET],
+) -> Result<()> {
+    let checked = (|| {
+        let Read::Record(record) = Read::decode(p256, envelope, &at.collection, book)? else {
+            return Err(Error::Invalid);
+        };
+        record.current(at)?;
+        if record.migration_parent()?.is_none() || sha256(record.open(key, bucket)?) != *locator {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    })();
+    bucket.zeroize();
+    checked
 }
 
 pub(crate) fn write_stage(

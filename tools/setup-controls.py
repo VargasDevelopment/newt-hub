@@ -26,6 +26,9 @@ MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
 CLIENT = "crates/hub-protocol/src/client.rs"
 
 CONTROLS = (
+    ("client", "crates/hub-protocol/src/client/cutover.rs",
+     " || sha256(record.open(key, bucket)?) != *locator", "",
+     "a_replacement_must_open_to_the_original_locator_under_the_issued_key"),
     ("device", "crates/hub-protocol/src/device/seal.rs",
      "fields.field(1)?.bytes()? != intent || fields.field(2)?.bytes()? != core",
      "fields.field(2)?.bytes()? != core", "a_cutover_key_reopens_only_for_the_exact_saved_intent"),

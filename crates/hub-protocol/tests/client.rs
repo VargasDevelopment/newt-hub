@@ -758,6 +758,30 @@ fn an_authentic_record_without_a_locator_does_not_open() {
 }
 
 #[test]
+fn a_replacement_must_open_to_the_original_locator_under_the_issued_key() {
+    let at = checkpoint(3, 1);
+    let position = Position {
+        binding: Binding::Migration { parent: checkpoint(2, 0), target: at, core: [0xab; 32] },
+        ..ordinary()
+    };
+    let mut bytes = [0; MAX_ORDINARY_ENVELOPE + 128];
+    let envelope = client::seal_position(&mut fresh(1), &CONTENT, &position, &mut bytes).unwrap();
+    let mut bucket = [0; RECORD_BUCKET];
+    let expected = sha256(position.locator);
+    let verify = |bytes: &[u8], key: &[u8; 32], digest: &[u8; 32], bucket: &mut [u8; RECORD_BUCKET]| {
+        client::cutover::verify_replacement(P256::HOST, bytes, &at, &BOOK, key, digest, bucket)
+    };
+    assert_eq!(verify(envelope, &CONTENT, &expected, &mut bucket), Ok(()));
+    assert_eq!(bucket, [0; RECORD_BUCKET]);
+    assert_eq!(verify(envelope, &CONTENT, &[0; 32], &mut bucket), Err(Error::Invalid));
+    assert_eq!(verify(envelope, &[1; 32], &expected, &mut bucket), Err(Error::Crypto));
+    let mut changed = envelope.to_vec();
+    *changed.last_mut().unwrap() ^= 1;
+    assert_eq!(verify(&changed, &CONTENT, &expected, &mut bucket), Err(Error::Crypto));
+    assert_eq!(bucket, [0; RECORD_BUCKET]);
+}
+
+#[test]
 fn a_chain_reply_yields_its_objects_and_nothing_after_a_bad_one() {
     let objects = named(&["genesis", "first-add", "transfer"]);
     let reply = |count: u8, objects: &[Vec<u8>]| {
