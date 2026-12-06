@@ -2,44 +2,104 @@
 """Prove enrollment tests detect missing safeguards in an isolated source copy."""
 import os
 from pathlib import Path
-import subprocess
 import shutil
+import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_PATH = 'crates/hub-protocol/src/hub/setup.rs'
-COMMAND = ['cargo', 'test', '--locked', '--offline', '--all-features', '--test', 'enrollment']
+SETUP = 'crates/hub-protocol/src/hub/setup.rs'
+RENDEZVOUS = 'crates/hub-protocol/src/hub/rendezvous.rs'
+LIMITS = 'crates/hub-server/src/serve/rendezvous.rs'
+HUB = 'crates/hub-protocol/src/hub.rs'
+CARGO = ['cargo', 'test', '--locked', '--offline', '--all-features', '-p', 'newt-hub-server']
+ENROLLMENT = ['--test', 'enrollment']
+BUCKETS = ['--lib']
+BASELINES = (ENROLLMENT, BUCKETS + ['serve::rendezvous::tests'])
+
+# Each mutation must reach a named test assertion, so a compilation or setup
+# failure cannot pass as evidence that the safeguard is enforced.
+CONTROLS = {
+    'possession': (
+        SETUP, 'if !super::p256_prehash(&initial.service_key, &sha256(&proof), &signature)',
+        'if false && !super::p256_prehash(&initial.service_key, &sha256(&proof), &signature)',
+        ENROLLMENT, 'enrollment_proof_and_identity_are_required_before_any_write',
+    ),
+    'capacity': (
+        SETUP, 'if tx.collection_count()? >= capacity',
+        'if false && tx.collection_count()? >= capacity',
+        ENROLLMENT, 'last_slot_is_atomic_across_connections_and_retry_survives_restart',
+    ),
+    'durability': (
+        SETUP, 'save_bootstrap(tx, grant, genesis.encoded(), initial)?;',
+        '// synthetic control: enrollment not persisted',
+        ENROLLMENT, 'failed_grant_write_rolls_back_collection_and_capacity',
+    ),
+    'expiry': (
+        RENDEZVOUS, 'row.expires > now && row.joiner.is_none()', 'row.joiner.is_none()',
+        ENROLLMENT, 'rendezvous::expired_and_unknown_codes_have_the_same_refusal',
+    ),
+    'single use': (
+        RENDEZVOUS, 'row.expires > now && row.joiner.is_none()', 'row.expires > now',
+        ENROLLMENT, 'rendezvous::exactly_one_joiner_can_redeem_across_two_sqlite_connections',
+    ),
+    'cancel code': (
+        SETUP, 'tx.delete_rendezvous(&collection)?;', '// synthetic control: code stays live',
+        ENROLLMENT, 'rendezvous::main_cancels_an_unredeemed_code_and_its_relay',
+    ),
+    'cancel relay': (
+        SETUP, 'relay.expires = now;', '// synthetic control: relay stays live',
+        ENROLLMENT, 'rendezvous::joining_newt_cancels_its_attempt_and_main_can_try_again',
+    ),
+    'address budget': (
+        LIMITS, 'local > now + IP_REFILL * IP_BURST || global > now + GLOBAL_REFILL * GLOBAL_BURST',
+        'global > now + GLOBAL_REFILL * GLOBAL_BURST',
+        ENROLLMENT, 'rendezvous::https_limits_guesses_before_testing_the_code',
+    ),
+    'global budget': (
+        LIMITS, 'local > now + IP_REFILL * IP_BURST || global > now + GLOBAL_REFILL * GLOBAL_BURST',
+        'local > now + IP_REFILL * IP_BURST',
+        BUCKETS, 'serve::rendezvous::tests::rotating_addresses_cannot_exceed_the_shared_budget',
+    ),
+    'promotion challenge': (
+        SETUP, 'if Some(grant) != promoted {', 'if Some(grant) != promoted || true {',
+        ENROLLMENT, 'rendezvous::two_public_collections_pair_independently_over_https_after_v6_migration',
+    ),
+    'pre-commit record isolation': (
+        HUB, '        (Access::Pairing(_), _) => Err(Error::Refused),',
+        '''        (Access::Pairing(_), Request::RecordRead(book)) => {
+            match tx.record(&grant.collection, &book)? {
+                Some(record) => Ok(record.envelope),
+                None => Ok(vec![0xf6]),
+            }
+        }
+        (Access::Pairing(_), _) => Err(Error::Refused),''',
+        ENROLLMENT, 'rendezvous::two_public_collections_pair_independently_over_https_after_v6_migration',
+    ),
+}
 
 
 def check(work):
-    source = work / SOURCE_PATH
-    original = source.read_text()
-    mutations = {
-        'possession': ('if !super::p256_prehash(&initial.service_key, &sha256(&proof), &signature)',
-                       'if false && !super::p256_prehash(&initial.service_key, &sha256(&proof), &signature)'),
-        'capacity': ('if tx.collection_count()? >= capacity',
-                     'if false && tx.collection_count()? >= capacity'),
-        'durability': ('save_bootstrap(tx, grant, genesis.encoded(), initial)?;',
-                       '// synthetic control: enrollment not persisted'),
-    }
-    environment = dict(os.environ, CARGO_HOME=str(ROOT / '.cargo-home'),
-                       CARGO_TARGET_DIR=str(ROOT / '.tools/enrollment-controls-target'))
-    subprocess.run(COMMAND, cwd=work, env=environment, check=True)
-    try:
-        for name, (before, after) in mutations.items():
-            if original.count(before) != 1:
-                raise SystemExit(f'FAIL: {name} mutation no longer targets one safeguard')
+    environment = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / '.tools/enrollment-controls-target'))
+    environment.setdefault('CARGO_HOME', str(ROOT / '.cargo-home'))
+    for suite in BASELINES:
+        subprocess.run(CARGO + suite, cwd=work, env=environment, check=True)
+    for name, (path, before, after, suite, test) in CONTROLS.items():
+        source = work / path
+        original = source.read_text()
+        if original.count(before) != 1:
+            raise SystemExit(f'FAIL: {name} mutation no longer targets one safeguard')
+        try:
             source.write_text(original.replace(before, after))
-            result = subprocess.run(COMMAND, cwd=work, env=environment,
+            result = subprocess.run(CARGO + suite + [test, '--', '--exact'], cwd=work, env=environment,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            if result.returncode == 0 or 'test result: FAILED' not in result.stdout:
+            if result.returncode == 0 or f'test {test} ... FAILED' not in result.stdout:
                 print(result.stdout)
-                raise SystemExit(f'FAIL: {name} control did not produce an assertion failure')
-            print(f'PASS: {name} negative control detected', flush=True)
+                raise SystemExit(f'FAIL: {name} control did not produce the expected assertion failure')
+            print(f'PASS: {name} negative control detected by {test}', flush=True)
+        finally:
             source.write_text(original)
-    finally:
-        source.write_text(original)
-    subprocess.run(COMMAND, cwd=work, env=environment, check=True)
+    for suite in BASELINES:
+        subprocess.run(CARGO + suite, cwd=work, env=environment, check=True)
     print('PASS: enrollment safeguards restored and passing')
 
 

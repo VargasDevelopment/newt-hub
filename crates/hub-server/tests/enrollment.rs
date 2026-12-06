@@ -1,4 +1,6 @@
 //! Synthetic enrollment boundaries, durable retries and concurrent capacity.
+#[path = "enrollment/rendezvous.rs"]
+mod rendezvous;
 mod support;
 
 use newt_hub_protocol::{

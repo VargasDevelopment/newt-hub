@@ -5,6 +5,7 @@
 pub mod client;
 mod cutover;
 pub mod pairing;
+mod rendezvous;
 mod request;
 mod roster_cache;
 mod setup;
@@ -214,12 +215,16 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         if matches!(operation, Operation::SetupFirst | Operation::SetupJoin) {
             return self.redeem(operation == Operation::SetupFirst, body, now);
         }
+        if operation == Operation::PairingRedeem {
+            return self.redeem_code(body, now);
+        }
         if operation == Operation::Challenge {
             return self.handle_challenge(body, now, |_| true);
         }
         let signed = Signed::decode(operation, body)?;
         let origin = self.origin.as_str();
         let rosters = &mut self.rosters;
+        let entropy = &mut self.entropy;
         let mut observed = RequestReport::default();
         let result = self.storage.transaction(|tx| {
             let grant = tx.grant(&signed.grant)?.ok_or(Error::Refused)?;
@@ -248,7 +253,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 request,
             };
             // A refusal after a valid proof still commits the consumed challenge.
-            match serve(tx, rosters, origin, now, key, &grant, signed, &mut observed) {
+            match serve(tx, rosters, origin, now, key, &grant, signed, &mut observed, entropy) {
                 Err(Error::Refused) => Ok(Err(Error::Refused)),
                 result => result.map(Ok),
             }
@@ -301,6 +306,9 @@ fn save_grant<E: Entropy>(
 ) -> Result<Id> {
     let mut id = [0; 16];
     entropy.fill(&mut id)?;
+    if id == [0; 16] || matches!(scope, Scope::Pairing { attempt, .. } if id == attempt) {
+        return Err(Error::Entropy);
+    }
     tx.save_grant(
         id,
         Grant {
@@ -360,7 +368,10 @@ fn access<'a>(
             if expires <= now {
                 return Err(Error::Refused);
             }
-            live_relay(tx, &grant.collection, &attempt, now)?;
+            let relay = live_relay(tx, &grant.collection, &attempt, now)?;
+            if relay.expires != expires {
+                return Err(Error::Refused);
+            }
             Ok(Access::Pairing(attempt))
         }
     }
@@ -383,6 +394,7 @@ fn serve(
     grant: &Grant,
     signed: Signed<'_>,
     report: &mut RequestReport,
+    entropy: &mut impl Entropy,
 ) -> Result<Vec<u8>> {
     let access = access(tx, rosters, grant, now)?;
     if let Access::Device { device, .. } = &access {
@@ -414,10 +426,20 @@ fn serve(
                 message,
             },
         ) => {
-            if collection.fenced || (!authority && tx.setup_managed(&grant.collection)?) {
+            if collection.fenced
+                || (!authority
+                    && (tx.setup_managed(&grant.collection)?
+                        || matches!(
+                            setup::active_pairing(tx, &grant.collection, now)?,
+                            Some(setup::ActivePairing::Code(_))
+                        )))
+            {
                 return Err(Error::Refused);
             }
             relay(tx, grant.collection, false, attempt, step, message, now)
+        }
+        (Access::Device { authority: true, .. }, Request::PairingOpen) => {
+            rendezvous::open(tx, entropy, grant.collection, now)
         }
         (
             Access::Device {
@@ -488,18 +510,17 @@ fn relay(
     };
     if joiner
         && step == 2
-        && let Some(pending) = tx
-            .pending_join()?
-            .filter(|join| join.collection == collection && join.grant == attempt)
+        && let Some(join) = setup::join_for(tx, &collection, now)?
+            .filter(|join| join.attempt == attempt)
     {
-        setup::check_hello(&pending, message)?;
+        setup::check_hello(&join.descriptor, message)?;
     }
     if step.is_multiple_of(2) != joiner {
         return Err(Error::Refused);
     }
     let mut relay = match tx.relay(&collection)?.filter(|relay| relay.expires > now) {
         Some(relay) if relay.attempt == attempt => relay,
-        None if step == 1 => Relay {
+        None if step == 1 && !tx.setup_managed(&collection)? => Relay {
             attempt,
             expires: now.checked_add(RELAY_TTL).ok_or(Error::Invalid)?,
             messages: Vec::new(),
@@ -541,6 +562,7 @@ impl Context<'_> {
         let current = head.checkpoint();
         match request {
             Request::Relay { .. }
+            | Request::PairingOpen
             | Request::PairingPending
             | Request::PairingCancel(_)
             | Request::SetupReconcile => Err(Error::Refused),
@@ -688,9 +710,8 @@ impl Context<'_> {
                     None
                 };
                 self.publish(tx, head, &state, signed, wraps, false)?;
-                if let Some((grant, device)) = promotion {
-                    tx.activate_join_grant(&grant, device)?;
-                    tx.set_pending_join(None)?;
+                if let Some(promotion) = promotion {
+                    setup::end_pairing(tx, self.scope, self.now, Some(promotion))?;
                 }
                 if let Some(descriptor) = added {
                     tx.clear_setup_join(&self.scope, descriptor)?;

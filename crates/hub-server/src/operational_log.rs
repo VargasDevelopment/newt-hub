@@ -11,6 +11,7 @@ use newt_hub_protocol::hub::{Operation, RecordOutcome};
 pub(crate) enum Event {
     Overloaded,
     GrantRateLimited,
+    RendezvousRateLimited,
     Fenced,
     Unavailable,
     StorageUnavailable,
@@ -21,6 +22,7 @@ impl Event {
     fn label(self) -> &'static str {
         match self {
             Self::Overloaded => "overloaded",
+            Self::RendezvousRateLimited => "rendezvous_rate_limited",
             Self::GrantRateLimited => "grant_rate_limited",
             Self::Fenced => "fenced",
             Self::Unavailable => "unavailable",

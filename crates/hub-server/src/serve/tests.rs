@@ -543,7 +543,7 @@ fn a_worker_panic_stops_instance_wait() {
         .block_on(TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
         .unwrap();
     let (queue, worker, worker_stopped) =
-        start_worker(None, |_, _, _| panic!("synthetic worker failure")).unwrap();
+        start_worker(None, |_, _| panic!("synthetic worker failure")).unwrap();
     let instance = Instance::spawn(
         runtime,
         listener,

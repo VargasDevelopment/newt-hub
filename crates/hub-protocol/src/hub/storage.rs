@@ -20,6 +20,21 @@ pub struct PendingJoin {
     pub descriptor: Vec<u8>,
 }
 
+#[derive(Clone)]
+pub struct Rendezvous {
+    pub collection: Hash,
+    pub attempt: Id,
+    pub expires: u64,
+    pub code: u32,
+    pub joiner: Option<RendezvousJoiner>,
+}
+
+#[derive(Clone)]
+pub struct RendezvousJoiner {
+    pub grant: Id,
+    pub descriptor: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collection {
     pub genesis: Vec<u8>,
@@ -112,6 +127,12 @@ pub trait Transaction {
     fn set_invite(&mut self, invite: Option<Invite>) -> Result<()>;
     fn pending_join(&mut self) -> Result<Option<PendingJoin>>;
     fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()>;
+    fn rendezvous(&mut self, collection: &Hash) -> Result<Option<Rendezvous>>;
+    fn rendezvous_by_code(&mut self, code: u32) -> Result<Option<Rendezvous>>;
+    fn save_rendezvous(&mut self, rendezvous: Rendezvous) -> Result<()>;
+    fn delete_rendezvous(&mut self, collection: &Hash) -> Result<()>;
+    fn prune_rendezvous(&mut self, now: u64) -> Result<()>;
+    fn expire_pairing_grant(&mut self, id: &Id) -> Result<()>;
     fn record_setup_join(&mut self, collection: Hash, descriptor: Vec<u8>) -> Result<()>;
     fn has_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<bool>;
     fn clear_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<()>;
@@ -173,6 +194,7 @@ pub trait Transaction {
 pub struct MemoryStorage {
     invite: Option<Invite>,
     pending: Option<PendingJoin>,
+    rendezvous: BTreeMap<Hash, Rendezvous>,
     setup_joins: BTreeSet<(Hash, Vec<u8>)>,
     setup_managed: BTreeSet<Hash>,
     collections: BTreeMap<Hash, Collection>,
@@ -225,6 +247,38 @@ impl Transaction for MemoryStorage {
 
     fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()> {
         self.pending = pending;
+        Ok(())
+    }
+
+    fn rendezvous(&mut self, collection: &Hash) -> Result<Option<Rendezvous>> {
+        Ok(self.rendezvous.get(collection).cloned())
+    }
+
+    fn rendezvous_by_code(&mut self, code: u32) -> Result<Option<Rendezvous>> {
+        Ok(self.rendezvous.values().find(|row| row.code == code).cloned())
+    }
+
+    fn save_rendezvous(&mut self, rendezvous: Rendezvous) -> Result<()> {
+        self.rendezvous.insert(rendezvous.collection, rendezvous);
+        Ok(())
+    }
+
+    fn delete_rendezvous(&mut self, collection: &Hash) -> Result<()> {
+        self.rendezvous.remove(collection);
+        Ok(())
+    }
+
+    fn prune_rendezvous(&mut self, now: u64) -> Result<()> {
+        self.rendezvous.retain(|_, row| row.expires > now);
+        Ok(())
+    }
+
+    fn expire_pairing_grant(&mut self, id: &Id) -> Result<()> {
+        if let Some(grant) = self.grants.get_mut(id)
+            && let Scope::Pairing { expires, .. } = &mut grant.scope
+        {
+            *expires = 0;
+        }
         Ok(())
     }
 

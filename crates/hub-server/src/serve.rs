@@ -1,10 +1,11 @@
 mod challenges;
+mod rendezvous;
 
 use std::{
     fmt,
     future::Future,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -98,11 +99,18 @@ struct Job {
     operation: Operation,
     body: Bytes,
     log_day: LogDay,
+    client_ip: Option<IpAddr>,
     reply: oneshot::Sender<JobReply>,
 }
 
+enum JobResult {
+    Hub(hub::Result<Vec<u8>>),
+    Fenced,
+    RendezvousRateLimited,
+}
+
 struct JobReply {
-    result: Option<hub::Result<Vec<u8>>>,
+    result: JobResult,
     observation: Observation,
 }
 
@@ -292,29 +300,35 @@ fn worker(
     oneshot::Receiver<()>,
 )> {
     let mut challenges = ChallengeLimits::default();
-    start_worker(device_log, move |operation, body, report| {
+    let mut rendezvous = rendezvous::Limits::default();
+    start_worker(device_log, move |job, report| {
+        let operation = job.operation;
         let required = match operation {
-            Operation::SetupFirst | Operation::SetupJoin | Operation::SetupPublicFirst => control::Mode::Open,
+            Operation::SetupFirst | Operation::SetupJoin | Operation::SetupPublicFirst
+            | Operation::PairingOpen | Operation::PairingRedeem => control::Mode::Open,
             _ => control::Mode::SyncOnly,
         };
         let result = control::guarded(control_directory.as_deref(), required, || {
-            match SystemTime::now().duration_since(UNIX_EPOCH) {
+            let monotonic = Instant::now();
+            if operation == Operation::PairingRedeem && !rendezvous.admit(job.client_ip, monotonic) {
+                return JobResult::RendezvousRateLimited;
+            }
+            JobResult::Hub(match SystemTime::now().duration_since(UNIX_EPOCH) {
                 Ok(now) => challenges.handle(
                     &mut hub,
                     operation,
-                    body,
+                    &job.body,
                     now.as_secs(),
-                    Instant::now(),
+                    monotonic,
                     report,
                 ),
                 Err(_) => Err(hub::Error::Storage),
-            }
+            })
         });
-        if operation == Operation::SetupPublicFirst && result.is_none() {
-            Some(Err(hub::Error::EnrollmentPaused))
-        } else {
-            result
-        }
+        result.unwrap_or_else(|| match operation {
+            Operation::SetupPublicFirst => JobResult::Hub(Err(hub::Error::EnrollmentPaused)),
+            _ => JobResult::Fenced,
+        })
     })
 }
 
@@ -327,7 +341,7 @@ fn start_worker<F>(
     oneshot::Receiver<()>,
 )>
 where
-    F: FnMut(Operation, &Bytes, &mut RequestReport) -> Option<hub::Result<Vec<u8>>> + Send + 'static,
+    F: FnMut(&Job, &mut RequestReport) -> JobResult + Send + 'static,
 {
     let (queue, mut jobs) = mpsc::channel::<Job>(MAX_QUEUED);
     let (alive, stopped) = oneshot::channel::<()>();
@@ -337,7 +351,7 @@ where
             let _alive = alive;
             while let Some(job) = jobs.blocking_recv() {
                 let mut report = RequestReport::default();
-                let result = handle(job.operation, &job.body, &mut report);
+                let result = handle(&job, &mut report);
                 let observation = observe(report, job.log_day, device_log.as_ref());
                 let _ = job.reply.send(JobReply { result, observation });
             }
@@ -354,7 +368,20 @@ fn app(routes: Routes) -> Router {
 }
 
 #[derive(Clone)]
-struct ProxyHeader(HeaderName);
+struct Peer {
+    ip: IpAddr,
+    proxy_header: Option<HeaderName>,
+}
+
+impl Peer {
+    fn forwarded_ip(&self, headers: &HeaderMap) -> Option<IpAddr> {
+        operational_log::client_ip(headers, self.proxy_header.as_ref())
+    }
+
+    fn client_ip(&self, headers: &HeaderMap) -> IpAddr {
+        self.forwarded_ip(headers).unwrap_or(self.ip)
+    }
+}
 
 async fn accept(
     listener: TcpListener,
@@ -380,19 +407,21 @@ async fn accept(
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             continue;
         };
-        let (acceptor, mut app, proxy) = (acceptor.clone(), app.clone(), trusted_proxy.clone());
+        let (acceptor, app, proxy) = (acceptor.clone(), app.clone(), trusted_proxy.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            if let Some(proxy) = proxy {
+            let proxy_header = if let Some(proxy) = proxy {
                 let (host, header) = proxy.as_ref();
-                if let Ok(Ok(mut addresses)) =
-                    timeout(deadlines.handshake, lookup_host((host.as_str(), 0))).await
-                    && addresses
+                match timeout(deadlines.handshake, lookup_host((host.as_str(), 0))).await {
+                    Ok(Ok(mut addresses)) => addresses
                         .any(|address| address.ip().to_canonical() == peer.ip().to_canonical())
-                {
-                    app = app.layer(Extension(ProxyHeader(header.clone())));
+                        .then(|| header.clone()),
+                    _ => None,
                 }
-            }
+            } else {
+                None
+            };
+            let app = app.layer(Extension(Peer { ip: peer.ip(), proxy_header }));
             connection(stream, acceptor, app, deadlines).await;
         });
     }
@@ -510,8 +539,8 @@ async fn log_request(mut request: Request, next: Next) -> Response {
     let day = LogDay::from_time(time);
     request.extensions_mut().insert(day);
     let request_id = RequestId::generate();
-    let proxy = request.extensions().get::<ProxyHeader>();
-    let ip = operational_log::client_ip(request.headers(), proxy.map(|header| &header.0));
+    let ip = request.extensions().get::<Peer>()
+        .and_then(|peer| peer.forwarded_ip(request.headers()));
     let response = next.run(request).await;
     let metrics = response
         .extensions()
@@ -567,6 +596,7 @@ async fn dispatch(
         .get::<LogDay>()
         .copied()
         .unwrap_or_default();
+    let client_ip = request.extensions().get::<Peer>().map(|peer| peer.client_ip(request.headers()));
     // Rejected or partial bodies have no complete byte count.
     let body = match timeout(deadline, Bytes::from_request(request, &())).await {
         Ok(Ok(body)) => body,
@@ -579,6 +609,7 @@ async fn dispatch(
         operation,
         body,
         log_day,
+        client_ip,
         reply,
     }) {
         metrics.event = Some(match error {
@@ -593,26 +624,30 @@ async fn dispatch(
     };
     metrics.observation = reply.observation;
     match reply.result {
-        Some(Ok(body)) => ([(header::CONTENT_TYPE, CBOR)], body).into_response(),
-        Some(Err(hub::Error::EnrollmentCapacity)) =>
+        JobResult::Hub(Ok(body)) => ([(header::CONTENT_TYPE, CBOR)], body).into_response(),
+        JobResult::Hub(Err(hub::Error::EnrollmentCapacity)) =>
             (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, CBOR)], vec![0x81, 1]).into_response(),
-        Some(Err(hub::Error::EnrollmentPaused)) =>
+        JobResult::Hub(Err(hub::Error::EnrollmentPaused)) =>
             (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, CBOR)], vec![0x81, 2]).into_response(),
-        Some(Err(hub::Error::Invalid)) => StatusCode::BAD_REQUEST.into_response(),
-        Some(Err(hub::Error::Refused)) => StatusCode::FORBIDDEN.into_response(),
-        Some(Err(hub::Error::Overloaded)) => {
+        JobResult::Hub(Err(hub::Error::Invalid)) => StatusCode::BAD_REQUEST.into_response(),
+        JobResult::Hub(Err(hub::Error::Refused)) => StatusCode::FORBIDDEN.into_response(),
+        JobResult::RendezvousRateLimited => {
+            metrics.event = Some(Event::RendezvousRateLimited);
+            StatusCode::TOO_MANY_REQUESTS.into_response()
+        }
+        JobResult::Hub(Err(hub::Error::Overloaded)) => {
             metrics.event = Some(Event::GrantRateLimited);
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-        None => {
+        JobResult::Fenced => {
             metrics.event = Some(Event::Fenced);
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-        Some(Err(hub::Error::Storage)) => {
+        JobResult::Hub(Err(hub::Error::Storage)) => {
             metrics.event = Some(Event::StorageUnavailable);
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-        Some(Err(hub::Error::Entropy)) => {
+        JobResult::Hub(Err(hub::Error::Entropy)) => {
             metrics.event = Some(Event::EntropyUnavailable);
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }

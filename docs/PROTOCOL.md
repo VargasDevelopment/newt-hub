@@ -330,6 +330,9 @@ Use HTTPS POST with `application/cbor` on `/v1/<suffix>`. A served request retur
 | 22 | pairing/cancel | attempt ID b16 |
 | 23 | setup/reconcile | empty array |
 | 24 | cutover/abort | intent digest b32, fence ID b32, authority signature b64 |
+| 25 | setup/public-first | public first-reader enrollment payload and signature |
+| 26 | pairing/open | empty array |
+| 27 | pairing/redeem | code uint, device descriptor |
 
 The private single-collection setup command issues one file at a time, valid for 10 minutes, with an origin, a leaf SPKI pin and an invite. `newt-hub add-a-newt` takes the same options as the listener and writes `newt-sync.txt` in the current directory. Deliver the first file directly to the intended reader. Its bearer can claim the empty collection once. Join files only admit a proposed device to a bounded relay. The private command does not issue another file while an enrollment remains live.
 
@@ -404,3 +407,56 @@ an ambiguous response mean **unconfirmed**, not unsaved. A refused reconcile
 does not prove that enrollment never committed. Enrollment never modifies
 local reading positions. Firmware integration and trust-profile provisioning
 are separate work.
+
+
+## File-free second-reader pairing
+
+The Main Newt uses the existing signed request envelope
+`[grant b16, challenge b32, [], signature b64]` on
+`POST /v1/pairing/open` (26). Its grant must belong to the collection's current
+authority. The reply is `[attempt b16, code uint, expires_at uint]`. Display
+the integer as six digits with leading zeroes. Expiry is Unix seconds, 600
+seconds from open. The Hub reserves the relay for the collection, replaces
+any previous code-based attempt and revokes its temporary grant. A live
+setup-file relay must finish, be cancelled or expire first.
+
+The Joining Newt sends the unsigned canonical CBOR array
+`[code uint, device descriptor]` to `POST /v1/pairing/redeem` (27), over the
+existing independently trusted HTTPS endpoint with `application/cbor`.
+The code is a number in 0 through 999999. The descriptor uses the existing
+ordinary-device form. The reply is `[collection b32, attempt b16, grant b16]`.
+SQLite consumes the code and issues the grant together. A successful attempt
+has one redemption. When the reply is lost, open a fresh code. Attempt IDs
+and grant IDs are distinct. The grant proves possession of the descriptor's
+service key using the existing challenge and signed requests, and expires
+at the original deadline. Before promotion it can access only its exact
+relay, cancel it and use signed setup reconciliation.
+
+The Main Newt writes step 1 to the reserved relay. Step 2 must name the exact
+descriptor from redemption. All 11 steps, commit-then-reveal, the 39-bit
+comparison and both confirmation proofs use the existing pairing protocol.
+The six digits route requests. The physical comparison and signed roster
+authorize the addition. The same transaction commits the signed successor
+and promotes the Joining Newt's grant so it can Sync. As with setup files,
+a previously staged signed successor can still land after expiry or
+cancellation without activating the temporary grant.
+
+Either participant can use the existing signed `POST /v1/pairing/cancel`
+(22) with `[attempt b16]`. Success returns CBOR null and invalidates the
+code, relay and temporary grant in one transaction. Starting cutover also
+closes the attempt, even if the cutover is later aborted. Unknown, expired, spent
+and cancelled codes all receive an empty 403. Malformed payloads receive
+400, wrong media type receives 415, and operational or storage failures
+retain the existing 503. Redeem returns an empty 429 when the attempt budget
+is exhausted, irrespective of the submitted code. The budget permits bursts
+of 3 per client IP (IPv6 /64) and 8 globally, with one attempt restored every
+15 and 5 seconds respectively. A single serving process owns both budgets.
+Use the verified proxy's client address when available, otherwise the TCP
+peer. Open and redeem honor the existing enrollment pause.
+
+SQLite v7 adds only `pairing_rendezvous`. Startup migrates v6 atomically and
+keeps the existing collections, grants, records and setup tables. Expired
+rendezvous rows are pruned when opening a code. For a binary rollback, pause
+enrollment and let outstanding attempts expire, then stop the listener.
+Dropping only `pairing_rendezvous` and restoring `user_version = 6` together
+leaves existing readers and promoted grants usable on v6.

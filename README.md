@@ -200,7 +200,8 @@ existing one-instance-per-database deployment model.
 The [integration contract](docs/PROTOCOL.md#file-free-first-reader-enrollment-private-default-off)
 contains the proof, response and durability requirements. No setup file is
 needed for a first reader using this endpoint. The existing setup-file path
-remains available. This adds no second-reader browser/device rendezvous.
+remains available. The [second-reader rendezvous](docs/PROTOCOL.md#file-free-second-reader-pairing)
+uses the same pairing relay and signed roster without a setup file.
 
 Synthetic tests and their negative controls run entirely against temporary
 SQLite databases and loopback TLS:

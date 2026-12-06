@@ -8,9 +8,12 @@ use crate::{
 
 pub const LAST_STEP: u64 = 11;
 pub const MAX_MESSAGE: usize = 2048;
+pub const CODE_DIGITS: usize = 6;
+pub const CODE_SPACE: u32 = 10_u32.pow(CODE_DIGITS as u32);
 
 /// Access is still decided by the Hub's grant, deadline and expected step.
 pub enum PairingRequest<'a> {
+    Open,
     Pending,
     Cancel(&'a Id),
     Relay {
@@ -23,6 +26,7 @@ pub enum PairingRequest<'a> {
 impl PairingRequest<'_> {
     pub fn operation(&self) -> Operation {
         match self {
+            Self::Open => Operation::PairingOpen,
             Self::Pending => Operation::PairingPending,
             Self::Cancel(_) => Operation::PairingCancel,
             Self::Relay { .. } => Operation::Relay,
@@ -41,7 +45,7 @@ impl PairingRequest<'_> {
 
     fn write(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
         match *self {
-            Self::Pending => out.array(0),
+            Self::Open | Self::Pending => out.array(0),
             Self::Cancel(attempt) => {
                 out.array(1)?;
                 out.bytes(attempt)
@@ -65,6 +69,70 @@ impl PairingRequest<'_> {
                 }
             }
         }
+    }
+}
+
+pub struct Opened {
+    pub attempt: Id,
+    /// Display with leading zeroes to make exactly six digits.
+    pub code: u32,
+    /// The Hub's Unix timestamp, in seconds.
+    pub expires_at: u64,
+}
+
+impl Opened {
+    pub fn decode(reply: &[u8]) -> Result<Self> {
+        let mut input = Decoder::new(reply);
+        if input.array(3)? != 3 {
+            return Err(crate::Error::Schema.into());
+        }
+        let attempt = *input.fixed()?;
+        let code = input.uint()?;
+        let expires_at = input.uint()?;
+        if code >= u64::from(CODE_SPACE) {
+            return Err(crate::Error::Schema.into());
+        }
+        end(&input)?;
+        Ok(Self {
+            attempt,
+            code: code as u32,
+            expires_at,
+        })
+    }
+}
+
+/// Unsigned redemption. Possession of the descriptor's service key is
+/// required by the existing challenge before the returned grant can be used.
+pub fn redeem_code<'a>(code: u32, descriptor: &[u8], output: &'a mut [u8]) -> Result<&'a [u8]> {
+    if code >= CODE_SPACE {
+        return Err(crate::Error::Schema.into());
+    }
+    let mut out = Encoder::new(output);
+    out.array(2)?;
+    out.uint(u64::from(code))?;
+    out.raw(descriptor)?;
+    Ok(out.finish())
+}
+
+pub struct Redeemed {
+    pub collection: Hash,
+    pub attempt: Id,
+    pub grant: Id,
+}
+
+impl Redeemed {
+    pub fn decode(reply: &[u8]) -> Result<Self> {
+        let mut input = Decoder::new(reply);
+        if input.array(3)? != 3 {
+            return Err(crate::Error::Schema.into());
+        }
+        let result = Self {
+            collection: *input.fixed()?,
+            attempt: *input.fixed()?,
+            grant: *input.fixed()?,
+        };
+        end(&input)?;
+        Ok(result)
     }
 }
 

@@ -1430,6 +1430,52 @@ fn only_the_main_newt_can_freeze_a_removal() {
 }
 
 #[test]
+fn aborting_cutover_cannot_reopen_a_rendezvous() {
+    use newt_hub_protocol::client::{Service, cutover, pairing};
+
+    for redeemed in [false, true] {
+        let genesis = fixture("genesis");
+        let add = fixture("first-add");
+        let mut net = Net::new(ORIGIN);
+        let collection = net.preload(&genesis, vec![add.clone()], false);
+        let grant = net.hub.issue_grant(collection, A).unwrap();
+        let main = Client::new(ORIGIN, &ca(), grant, collection, Key::new(2)).unwrap();
+        let service = Service { origin: ORIGIN, grant: &grant, collection: &collection };
+        let reply = main.call(&mut net, Operation::PairingOpen, &[0x80]).unwrap();
+        let open = pairing::Opened::decode(&reply).unwrap();
+        let ordinary = net.device(collection, B, 4);
+        let read = client::relay(&open.attempt, 1, None).unwrap();
+        assert_eq!(ordinary.call(&mut net, Operation::Relay, &read), Err(client::Error::Refused));
+        let newcomer = descriptor([8; 16], &Key::new(3), &Key::new(4), "3948cfe0ad1ddb695d780e59077195da6c56506b027329794ab02bca80815c4d");
+        let mut bytes = [0; 512];
+        let redeem = pairing::redeem_code(open.code, &newcomer, &mut bytes).unwrap();
+        let join = redeemed.then(|| {
+            let reply = net.hub.handle(Operation::PairingRedeem, redeem, net.now).unwrap();
+            pairing::Redeemed::decode(&reply).unwrap()
+        });
+
+        let parent = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap()
+            .advance(&add).unwrap();
+        let core = sha256(parent.remove_core(&B, &mut [0; 2048]).unwrap());
+        let (begin, digest) = removal_intent(parent.checkpoint(), &core, &Key::new(1));
+        let inner = cutover::intent(&parent.checkpoint(), &core, &mut [0; 108]).unwrap().to_vec();
+        let reply = main.call(&mut net, Operation::CutoverBegin, &begin).unwrap();
+        let fence = cutover::began(&service, &sha256(&begin), &inner, &reply)
+            .unwrap().fence().unwrap();
+        let signature = Key::new(1).sign_prehash(&cutover::abort_digest(&digest, &fence).unwrap());
+        let abort = cutover::abort(&digest, &fence, &signature, &mut [0; 256])
+            .unwrap().request().to_vec();
+        assert_eq!(main.mutate(&mut net, Operation::CutoverAbort, &abort), Ok(Outcome::Committed(fence)));
+        assert_eq!(net.hub.handle(Operation::PairingRedeem, redeem, net.now), Err(Error::Refused));
+        if let Some(join) = join {
+            let temporary = Service { origin: ORIGIN, grant: &join.grant, collection: &collection };
+            assert_eq!(net.hub.handle(Operation::Challenge, &temporary.ask(), net.now), Err(Error::Refused));
+        }
+        assert!(main.call(&mut net, Operation::PairingOpen, &[0x80]).is_ok());
+    }
+}
+
+#[test]
 fn abort_clears_only_its_fence_and_keeps_the_removed_device_retired() {
     use newt_hub_protocol::client::{Service, cutover};
 

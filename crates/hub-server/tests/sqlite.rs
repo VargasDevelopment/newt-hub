@@ -196,7 +196,7 @@ fn open_refuses_foreign_or_rebound_databases_unchanged() {
         "tagged",
         "PRAGMA application_id = 7; PRAGMA user_version = 1;",
     );
-    for (name, version) in [("older", 1), ("future", 7)] {
+    for (name, version) in [("older", 1), ("future", 8)] {
         setup(
             name,
             &format!(
@@ -475,7 +475,7 @@ fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
     drop(store);
 
     let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch("ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 5;")
+    old.execute_batch("DROP TABLE pairing_rendezvous; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 5;")
         .unwrap();
     drop(old);
 
@@ -505,7 +505,7 @@ fn a_v2_database_keeps_its_collection_when_setup_tables_are_added() {
     old.execute_batch(
         "DROP TABLE setup_invite; DROP TABLE pending_join; DROP TABLE setup_managed;
          DROP TABLE cutovers; DROP TABLE retired_devices; DROP TABLE staged_records;
-         DROP TABLE setup_joins;
+         DROP TABLE setup_joins; DROP TABLE pairing_rendezvous;
          PRAGMA user_version = 2;",
     )
     .unwrap();
@@ -542,7 +542,7 @@ fn a_v4_database_backfills_pending_join_into_setup_joins() {
         .unwrap();
     drop(store);
     let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch("DROP TABLE setup_joins; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
+    old.execute_batch("DROP TABLE pairing_rendezvous; DROP TABLE setup_joins; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
         .unwrap();
     drop(old);
     let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
@@ -623,7 +623,7 @@ fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
     let v4_path = dir.0.join("v4.sqlite");
     drop(SqliteStorage::open(&v4_path, ORIGIN).unwrap());
     let conn = rusqlite::Connection::open(&v4_path).unwrap();
-    conn.execute_batch("DROP TABLE setup_joins; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
+    conn.execute_batch("DROP TABLE pairing_rendezvous; DROP TABLE setup_joins; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
         .unwrap();
     let v4_mode: String = conn
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
@@ -650,7 +650,7 @@ fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
         .unwrap();
     assert!(current_mode.eq_ignore_ascii_case("wal"), "{current_mode}");
     let current_before = logical_snapshot(&current_path);
-    assert_eq!(current_before.1, 6);
+    assert_eq!(current_before.1, 7);
     let collection_hex = hex(&collection);
 
     let err_col =

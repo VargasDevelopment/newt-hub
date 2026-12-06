@@ -27,8 +27,9 @@ pub type Result<T> = core::result::Result<T, Error>;
 const ID: usize = 1 + 16;
 const HASH: usize = 2 + 32;
 // [purpose, version, suite, origin, grant, collection, operation, digest of
-// the request], which a proof and a receipt both hold.
-const SCOPE: usize = 1 + 2 + 1 + 1 + 3 + MAX_ORIGIN + ID + HASH + 1 + HASH;
+// the request], which a proof and a receipt both hold. Operations 24 and
+// higher in the one-byte integer range need a two-byte CBOR encoding.
+const SCOPE: usize = 1 + 2 + 1 + 1 + 3 + MAX_ORIGIN + ID + HASH + 2 + HASH;
 /// The largest service proof preimage: its scope and the challenge.
 const MAX_PROOF: usize = SCOPE + HASH;
 // The CBOR head of a bucket.
@@ -116,9 +117,11 @@ pub enum Operation {
     SetupReconcile = 23,
     CutoverAbort = 24,
     SetupPublicFirst = 25,
+    PairingOpen = 26,
+    PairingRedeem = 27,
 }
 
-const ROUTES: [(Operation, &str); 19] = [
+const ROUTES: [(Operation, &str); 21] = [
     (Operation::Challenge, "challenge"),
     (Operation::Relay, "pairing/relay"),
     (Operation::RosterRead, "roster/read"),
@@ -134,6 +137,8 @@ const ROUTES: [(Operation, &str); 19] = [
     (Operation::SetupFirst, "setup/first"),
     (Operation::SetupPublicFirst, "setup/public-first"),
     (Operation::SetupJoin, "setup/join"),
+    (Operation::PairingOpen, "pairing/open"),
+    (Operation::PairingRedeem, "pairing/redeem"),
     (Operation::PairingPending, "pairing/pending"),
     (Operation::PairingCancel, "pairing/cancel"),
     (Operation::SetupReconcile, "setup/reconcile"),

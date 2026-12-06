@@ -113,16 +113,7 @@ impl Context<'_> {
             tx.save_collection(self.scope, collection)?;
             tx.save_cutover(self.scope, Some(active))?;
             retire(tx, self.scope, target)?;
-            if let Some(mut relay) = tx.relay(&self.scope)? {
-                relay.expires = self.now;
-                tx.save_relay(self.scope, relay)?;
-            }
-            if tx
-                .pending_join()?
-                .is_some_and(|pending| pending.collection == self.scope)
-            {
-                tx.set_pending_join(None)?;
-            }
+            super::setup::end_pairing(tx, self.scope, self.now, None)?;
             if tx
                 .invite()?
                 .is_some_and(|invite| invite.collection == Some(self.scope))

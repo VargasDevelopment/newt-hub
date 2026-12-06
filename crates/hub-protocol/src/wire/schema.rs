@@ -144,7 +144,8 @@ const MAYBE_HASH: Field = Nullable(&HASH);
 const TRUST: Field = Choice(CaTrust, PinTrust);
 const ORIGIN: Field = Text(Origin);
 const TEXT: Field = Text(Exact);
-const OPERATION: Field = Uint(1, 25);
+const SIGNED_OPERATION: Field = Uint(1, 26);
+const RECEIPT_OPERATION: Field = Uint(1, 25);
 // Drop loss reasons: 1 missing, 2 corrupt.
 const REASON: Field = Uint(1, 2);
 
@@ -251,7 +252,7 @@ impl Form {
                 Named(Name::Origin, &ORIGIN),
                 ID,
                 MAYBE_HASH,
-                OPERATION,
+                SIGNED_OPERATION,
                 HASH,
                 HASH,
             ],
@@ -261,7 +262,7 @@ impl Form {
                 Named(Name::Origin, &ORIGIN),
                 ID,
                 HASH,
-                OPERATION,
+                RECEIPT_OPERATION,
                 HASH,
                 Uint(1, 4),
                 MAYBE_HASH,

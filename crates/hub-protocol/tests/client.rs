@@ -13,7 +13,7 @@ use newt_hub_protocol::{
     ecdsa::{self, SignError},
     hub::{
         self,
-        client::{self as host, Client, Failure, Transport},
+        client::{self as host, Client, Failure, Signer, Transport},
         service_proof,
     },
     roster::{Checkpoint, P256},
@@ -537,7 +537,6 @@ fn the_largest_forms_fit_their_constants_exactly() {
     let challenge = Challenge::decode(&ask).unwrap();
     let body = body.sign(&service, challenge, sign).unwrap();
     let receipt = net.hub.handle(Operation::RecordCas, body, net.now).unwrap();
-    assert_eq!(receipt.len(), MAX_RECEIPT);
     assert_eq!(
         service.outcome(&receipt, Operation::RecordCas, &digest),
         Ok(Outcome::Committed(sha256(&envelope)))
@@ -558,6 +557,19 @@ fn the_largest_forms_fit_their_constants_exactly() {
     let challenge = Challenge::decode(&ask).unwrap();
     let body = body.sign(&service, challenge, sign).unwrap();
     assert_eq!(body.len(), RECORD_BODY);
+
+    let authority = net.hub.issue_grant(collection, A).unwrap();
+    let main = Service { grant: &authority, ..service };
+    let challenge = net.hub.handle(Operation::Challenge, &main.ask(), net.now).unwrap();
+    let mut request = [0; Body::OVERHEAD + 1];
+    let mut open = client::pairing::PairingRequest::Open.body(&mut request).unwrap();
+    let signed = open.sign(&main, Challenge::decode(&challenge).unwrap(), |digest| {
+        Ok(Key::new(2).sign_prehash(digest))
+    }).unwrap();
+    let reply = net.hub.handle(Operation::PairingOpen, signed, net.now).unwrap();
+    assert_eq!(client::pairing::Opened::decode(&reply).unwrap().expires_at, net.now + hub::RELAY_TTL);
+    // RecordCas uses a one-byte operation. CutoverAbort needs two.
+    assert_eq!(receipt.len() + 1, MAX_RECEIPT);
 }
 
 #[test]

@@ -7,13 +7,13 @@ use std::{fmt, fs, io, path::Path, time::Duration};
 use newt_hub_protocol::hub::{
     Error, Hash, Id, Result,
     storage::{
-        Challenge, Collection, Cutover, Grant, Invite, PendingJoin, Receipt, ReceiptKey, Record, Relay,
+        Challenge, Collection, Cutover, Grant, Invite, PendingJoin, Receipt, ReceiptKey, Record, Relay, Rendezvous, RendezvousJoiner,
         Scope, Source, Storage, Transaction,
     },
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 // "NHUB": marks the file as a Hub database before anything changes it.
 const APPLICATION_ID: i64 = 0x4e48_5542;
 // Matches the core's per-collection receipt bound.
@@ -99,6 +99,15 @@ CREATE TABLE setup_joins (
 ) STRICT;
 INSERT OR IGNORE INTO setup_joins (collection, descriptor)
 SELECT collection, descriptor FROM pending_join;
+";
+
+const RENDEZVOUS_SCHEMA: &str = "
+CREATE TABLE pairing_rendezvous (
+    collection BLOB PRIMARY KEY, attempt BLOB NOT NULL,
+    code INTEGER NOT NULL UNIQUE CHECK (code BETWEEN 0 AND 999999),
+    expires INTEGER NOT NULL, grant_id BLOB, descriptor BLOB,
+    CHECK ((grant_id IS NULL) = (descriptor IS NULL))
+) STRICT;
 ";
 
 pub struct SqliteStorage {
@@ -230,6 +239,9 @@ impl SqliteStorage {
                 "ALTER TABLE cutovers ADD COLUMN fence BLOB;
                  UPDATE cutovers SET fence = intent;",
             )?;
+        }
+        if version < 7 {
+            setup.execute_batch(RENDEZVOUS_SCHEMA)?;
             setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         setup.commit()?;
@@ -308,6 +320,33 @@ fn int(value: u64) -> Result<i64> {
 
 fn uint(value: i64) -> Result<u64> {
     u64::try_from(value).map_err(|_| Error::Storage)
+}
+
+impl SqliteTx<'_> {
+    fn find_rendezvous(
+        &self,
+        sql: &str,
+        key: &dyn rusqlite::ToSql,
+    ) -> Result<Option<Rendezvous>> {
+        self.0
+            .query_row(sql, [key], |row| {
+                Ok(Rendezvous {
+                    collection: row.get(0)?,
+                    attempt: row.get(1)?,
+                    code: row.get(2)?,
+                    expires: u64::try_from(row.get::<_, i64>(3)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    joiner: match row.get(4)? {
+                        Some(grant) => Some(RendezvousJoiner {
+                            grant,
+                            descriptor: row.get(5)?,
+                        }),
+                        None => None,
+                    },
+                })
+            })
+            .optional()
+            .map_err(storage)
+    }
 }
 
 impl Transaction for SqliteTx<'_> {
@@ -415,6 +454,61 @@ impl Transaction for SqliteTx<'_> {
                 .execute("DELETE FROM pending_join WHERE slot = 0", [])
                 .map_err(storage)?;
         }
+        Ok(())
+    }
+
+    fn rendezvous(&mut self, collection: &Hash) -> Result<Option<Rendezvous>> {
+        self.find_rendezvous(
+            "SELECT collection, attempt, code, expires, grant_id, descriptor
+             FROM pairing_rendezvous WHERE collection = ?1",
+            collection,
+        )
+    }
+
+    fn rendezvous_by_code(&mut self, code: u32) -> Result<Option<Rendezvous>> {
+        self.find_rendezvous(
+            "SELECT collection, attempt, code, expires, grant_id, descriptor
+             FROM pairing_rendezvous WHERE code = ?1",
+            &code,
+        )
+    }
+
+    fn save_rendezvous(&mut self, row: Rendezvous) -> Result<()> {
+        let (grant, descriptor) = match row.joiner {
+            Some(joiner) => (Some(joiner.grant), Some(joiner.descriptor)),
+            None => (None, None),
+        };
+        self.0
+            .execute(
+                "INSERT INTO pairing_rendezvous (collection, attempt, code, expires, grant_id, descriptor)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(collection) DO UPDATE SET attempt = excluded.attempt,
+                    code = excluded.code, expires = excluded.expires,
+                    grant_id = excluded.grant_id, descriptor = excluded.descriptor",
+                params![row.collection, row.attempt, row.code, int(row.expires)?, grant, descriptor],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn delete_rendezvous(&mut self, collection: &Hash) -> Result<()> {
+        self.0
+            .execute("DELETE FROM pairing_rendezvous WHERE collection = ?1", [collection])
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn prune_rendezvous(&mut self, now: u64) -> Result<()> {
+        self.0
+            .execute("DELETE FROM pairing_rendezvous WHERE expires <= ?1", [int(now)?])
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn expire_pairing_grant(&mut self, id: &Id) -> Result<()> {
+        self.0
+            .execute("UPDATE grants SET expires = 0 WHERE id = ?1 AND expires IS NOT NULL", [id])
+            .map_err(storage)?;
         Ok(())
     }
 

@@ -16,6 +16,7 @@ pub(super) struct Signed<'a> {
 }
 
 pub(super) enum Request<'a> {
+    PairingOpen,
     PairingPending,
     SetupReconcile,
     PairingCancel(Id),
@@ -80,15 +81,16 @@ impl<'a> Request<'a> {
             return Ok(Self::CutoverBegin(intent, signature, max_sources));
         }
         let count = match operation {
-            RosterList | PairingPending | SetupReconcile => 0,
+            RosterList | PairingOpen | PairingPending | SetupReconcile => 0,
             RosterCommit | WrapRead | RecordCas | CutoverStage | MutationStatus => 2,
             Relay | CutoverCommit | CutoverAbort => 3,
-            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | CutoverBegin => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem | CutoverBegin => return Err(Error::Invalid),
             _ => 1,
         };
         array(input, count)?;
         Ok(match operation {
             RosterList => Self::RosterList,
+            PairingOpen => Self::PairingOpen,
             PairingPending => Self::PairingPending,
             SetupReconcile => Self::SetupReconcile,
             PairingCancel => Self::PairingCancel(*input.fixed()?),
@@ -130,7 +132,7 @@ impl<'a> Request<'a> {
                 }
                 Self::MutationStatus(original, *input.fixed()?)
             }
-            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | CutoverBegin => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem | CutoverBegin => return Err(Error::Invalid),
         })
     }
 }
