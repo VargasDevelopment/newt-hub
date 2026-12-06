@@ -104,6 +104,8 @@ pub trait Storage {
 }
 
 pub trait Transaction {
+    /// All retained collections count, including fenced ones.
+    fn collection_count(&mut self) -> Result<usize>;
     /// The private setup command serves one collection per Hub database.
     fn setup_collection(&mut self) -> Result<Option<Hash>>;
     fn invite(&mut self) -> Result<Option<Invite>>;
@@ -197,6 +199,10 @@ impl Storage for MemoryStorage {
 }
 
 impl Transaction for MemoryStorage {
+    fn collection_count(&mut self) -> Result<usize> {
+        Ok(self.collections.len())
+    }
+
     fn setup_collection(&mut self) -> Result<Option<Hash>> {
         if self.collections.len() > 1 {
             return Err(Error::Refused);

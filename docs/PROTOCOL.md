@@ -353,3 +353,54 @@ commit and leaves any later fence in place. After receipt expiry or eviction,
 a retry against an absent or different fence is refused.
 
 Mutations and status respond with the receipt array. Outcome is 1 committed, 2 conflict, 3 pending or 4 refused. Committed identity is the exact committed envelope/head digest or a lifecycle checkpoint hash as appropriate. The receipt grant identifies the original scoped grant. Status preserves the original request and operation context and is independently authorized on every lookup. Status for an unknown or expired request reports pending. Status is a read, so a write fence does not block it. Receipts are transport-authenticated observations and carry no membership or migration authority. Use uniform refusal on forbidden or unknown cross-scope requests.
+
+## File-free first-reader enrollment (private, default off)
+
+`POST /v1/setup/public-first` is operation 25. It accepts canonical CBOR
+`[[grant, genesis], signature]`, where grant is a fresh nonzero 16-byte ID,
+genesis is the existing Genesis form, and signature is low-s P-256 `r || s`
+(64 bytes) made by the initial authority's **service** key. The signature
+prehash is SHA-256 of the existing ServiceProof form with the configured
+HTTPS origin, grant, collection `SHA-256(genesis)`, operation 25, an all-zero
+32-byte challenge and request digest `SHA-256(CBOR([grant, genesis]))`.
+`client::public_setup_payload`, `client::service_proof` and
+`client::public_setup_request` supply the shared encoding. Version and suite
+remain 1. This is a private integration extension, not a firmware rollout.
+
+The zero challenge is exclusive to this enrollment proof: there is no grant
+on which to issue a nonce yet. It authorizes only the immutable initial
+collection and grant. It is not accepted as a normal service challenge.
+There is no operator invite, account, trust discovery, or authority to join
+an existing collection. Genesis validation and the possession signature are
+required before any write. A new grant for an existing genesis or an existing
+grant for different enrollment data is refused. Exact retries return the same
+collection without another slot, but retired devices and fenced collections
+remain refused. The endpoint cannot add members, retrieve content keys or
+provide a second-reader rendezvous. Existing setup-file endpoints and their
+invite and pairing rules are unchanged; the private CLI still serves only a
+single-collection database and refuses multi-collection databases.
+
+The response is the existing CBOR collection byte string. Ordinary invalid
+input is 400, invalid possession or identity collision is 403. Capacity is
+503 with CBOR `[1]`; disabled or operator-paused enrollment is 503 with CBOR
+`[2]`. Other transient/storage failures retain the existing generic 503.
+All requests require authenticated HTTPS and `application/cbor`, within the
+existing 64 KiB body, queue, connection and timeout limits. Public enrollment
+has no per-reader challenge budget before grant issuance; capacity bounds
+retained collections, not request CPU. Edge abuse controls and security
+boundary review remain prerequisites to enabling this private extension on
+the official service. No deployment is implied by this implementation.
+
+Client integration MUST first durably save and read back the reader's keys,
+content keys, genesis, grant, origin/trust descriptor and exact request bytes.
+Keep Hub Off until confirmed. Retry only the saved request, with bounded
+backoff (the existing 1/2/4-second schedule); do not mint new grants or keys
+after an ambiguous reply. The saved grant and service key support the existing
+challenge + signed `setup/reconcile` flow even when enrollment is subsequently
+closed or full. Reconcile uses null collection in its proof as before. Compare
+the returned collection against SHA-256 of the saved genesis; adopt only a
+verified matching roster and durably commit activation. Exhausted retries or
+an ambiguous response mean **unconfirmed**, not unsaved. A refused reconcile
+does not prove that enrollment never committed. Enrollment never modifies
+local reading positions. Firmware integration and trust-profile provisioning
+are separate work.

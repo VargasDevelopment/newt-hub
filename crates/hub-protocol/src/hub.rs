@@ -46,6 +46,8 @@ pub enum Error {
     Invalid,
     Refused,
     Overloaded,
+    EnrollmentCapacity,
+    EnrollmentPaused,
     Entropy,
     Storage,
 }
@@ -100,6 +102,7 @@ pub struct Hub<S, E> {
     storage: S,
     entropy: E,
     rosters: RosterCache,
+    enrollment_capacity: Option<usize>,
 }
 
 impl<S: Storage, E: Entropy> Hub<S, E> {
@@ -112,6 +115,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             storage,
             entropy,
             rosters: RosterCache::default(),
+            enrollment_capacity: None,
         })
     }
 
@@ -203,6 +207,9 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         *report = RequestReport::default();
         if body.len() > MAX_BODY {
             return Err(Error::Invalid);
+        }
+        if operation == Operation::SetupPublicFirst {
+            return self.enroll_first(body);
         }
         if matches!(operation, Operation::SetupFirst | Operation::SetupJoin) {
             return self.redeem(operation == Operation::SetupFirst, body, now);

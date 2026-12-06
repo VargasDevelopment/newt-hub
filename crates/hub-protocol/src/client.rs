@@ -115,9 +115,10 @@ pub enum Operation {
     PairingCancel = 22,
     SetupReconcile = 23,
     CutoverAbort = 24,
+    SetupPublicFirst = 25,
 }
 
-const ROUTES: [(Operation, &str); 18] = [
+const ROUTES: [(Operation, &str); 19] = [
     (Operation::Challenge, "challenge"),
     (Operation::Relay, "pairing/relay"),
     (Operation::RosterRead, "roster/read"),
@@ -131,6 +132,7 @@ const ROUTES: [(Operation, &str); 18] = [
     (Operation::MutationStatus, "mutation/status"),
     (Operation::RosterList, "roster/list"),
     (Operation::SetupFirst, "setup/first"),
+    (Operation::SetupPublicFirst, "setup/public-first"),
     (Operation::SetupJoin, "setup/join"),
     (Operation::PairingPending, "pairing/pending"),
     (Operation::PairingCancel, "pairing/cancel"),
@@ -923,4 +925,33 @@ fn end(input: &Decoder<'_>) -> Result<()> {
         return Err(Error::Wire(crate::Error::NonCanonical));
     }
     Ok(())
+}
+
+/// Immutable file-free enrollment payload. Persist this, the grant and reader
+/// keys before sending. Sign its digest with `service_proof`, operation 25,
+/// collection SHA-256(genesis), and an all-zero challenge.
+pub fn public_setup_payload<'a>(
+    grant: &Id,
+    genesis: &[u8],
+    output: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    let mut out = Encoder::new(output);
+    out.array(2)?;
+    out.bytes(grant)?;
+    out.raw(genesis)?;
+    Ok(out.finish())
+}
+
+/// Wrap the immutable payload and service-key possession signature. Retries
+/// send these same bytes; confirmation uses signed `setup/reconcile`.
+pub fn public_setup_request<'a>(
+    payload: &[u8],
+    signature: &[u8; 64],
+    output: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    let mut out = Encoder::new(output);
+    out.array(2)?;
+    out.raw(payload)?;
+    out.bytes(signature)?;
+    Ok(out.finish())
 }

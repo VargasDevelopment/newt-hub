@@ -311,6 +311,11 @@ fn uint(value: i64) -> Result<u64> {
 }
 
 impl Transaction for SqliteTx<'_> {
+    fn collection_count(&mut self) -> Result<usize> {
+        let count: i64 = self.0.query_row("SELECT count(*) FROM collections", [], |row| row.get(0)).map_err(storage)?;
+        usize::try_from(count).map_err(|_| Error::Storage)
+    }
+
     fn setup_collection(&mut self) -> Result<Option<Hash>> {
         let mut stmt = self
             .0

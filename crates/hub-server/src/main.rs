@@ -103,6 +103,17 @@ fn main() -> ExitCode {
             }
         }
     }
+    if let Some(value) = std::env::var_os("HUB_ENROLLMENT_CAPACITY") {
+        let parsed = value.to_str().and_then(|value| {
+            (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| value.parse::<usize>().ok()).flatten()
+        });
+        let Some(capacity) = parsed else {
+            eprintln!("newt-hub: HUB_ENROLLMENT_CAPACITY must be an unsigned integer");
+            return ExitCode::from(2);
+        };
+        config.enrollment_capacity = Some(capacity);
+    }
     let instance = match Instance::start(&config) {
         Ok(instance) => instance,
         Err(error) => {

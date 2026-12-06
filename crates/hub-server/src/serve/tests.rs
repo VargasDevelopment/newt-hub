@@ -78,6 +78,7 @@ fn tls_pair() -> Tls {
         control_directory: None,
         trusted_proxy: None,
         log_device_key: None,
+        enrollment_capacity: None,
         origin: format!("https://{HOST}"),
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.0.join(format!("{HOST}.pem")),

@@ -12,6 +12,8 @@ use axum::http::HeaderName;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub origin: String,
+    /// None disables file-free enrollment; zero admits no new collections.
+    pub enrollment_capacity: Option<usize>,
     pub bind: SocketAddr,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
@@ -114,6 +116,7 @@ impl Config {
         Ok(Self {
             origin: origin.ok_or_else(|| missing("--origin"))?,
             bind,
+            enrollment_capacity: None,
             certificate: certificate.ok_or_else(|| missing("--cert"))?,
             private_key: private_key.ok_or_else(|| missing("--key"))?,
             database: database.ok_or_else(|| missing("--db"))?,

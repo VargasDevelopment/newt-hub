@@ -177,8 +177,9 @@ impl Instance {
             .map_err(StartError::Io)?;
         let storage =
             SqliteStorage::open(&config.database, &config.origin).map_err(StartError::Database)?;
-        let hub =
+        let mut hub =
             Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?;
+        hub.set_enrollment_capacity(config.enrollment_capacity);
         let device_log = config.log_device_key.clone().map(|key| DeviceLog {
             key,
             origin: config.origin.clone(),
@@ -293,10 +294,10 @@ fn worker(
     let mut challenges = ChallengeLimits::default();
     start_worker(device_log, move |operation, body, report| {
         let required = match operation {
-            Operation::SetupFirst | Operation::SetupJoin => control::Mode::Open,
+            Operation::SetupFirst | Operation::SetupJoin | Operation::SetupPublicFirst => control::Mode::Open,
             _ => control::Mode::SyncOnly,
         };
-        control::guarded(control_directory.as_deref(), required, || {
+        let result = control::guarded(control_directory.as_deref(), required, || {
             match SystemTime::now().duration_since(UNIX_EPOCH) {
                 Ok(now) => challenges.handle(
                     &mut hub,
@@ -308,7 +309,12 @@ fn worker(
                 ),
                 Err(_) => Err(hub::Error::Storage),
             }
-        })
+        });
+        if operation == Operation::SetupPublicFirst && result.is_none() {
+            Some(Err(hub::Error::EnrollmentPaused))
+        } else {
+            result
+        }
     })
 }
 
@@ -588,6 +594,10 @@ async fn dispatch(
     metrics.observation = reply.observation;
     match reply.result {
         Some(Ok(body)) => ([(header::CONTENT_TYPE, CBOR)], body).into_response(),
+        Some(Err(hub::Error::EnrollmentCapacity)) =>
+            (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, CBOR)], vec![0x81, 1]).into_response(),
+        Some(Err(hub::Error::EnrollmentPaused)) =>
+            (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, CBOR)], vec![0x81, 2]).into_response(),
         Some(Err(hub::Error::Invalid)) => StatusCode::BAD_REQUEST.into_response(),
         Some(Err(hub::Error::Refused)) => StatusCode::FORBIDDEN.into_response(),
         Some(Err(hub::Error::Overloaded)) => {
