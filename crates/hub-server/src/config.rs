@@ -76,6 +76,7 @@ pub const USAGE: &str =
     "usage: newt-hub [add-a-newt] --origin https://HOST[:PORT] --cert CHAIN.pem \
 --key KEY.pem --db HUB.sqlite [--bind ADDRESS:PORT] [--control-dir DIR] \
 [--proxy-host HOST --proxy-ip-header HEADER]
+       newt-hub downgrade-v6 DATABASE
 
 The default bind address is 127.0.0.1:8443. Pass a LAN address explicitly.";
 

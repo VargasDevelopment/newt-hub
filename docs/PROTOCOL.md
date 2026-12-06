@@ -456,7 +456,10 @@ peer. Open and redeem honor the existing enrollment pause.
 
 SQLite v7 adds only `pairing_rendezvous`. Startup migrates v6 atomically and
 keeps the existing collections, grants, records and setup tables. Expired
-rendezvous rows are pruned when opening a code. For a binary rollback, pause
-enrollment and let outstanding attempts expire, then stop the listener.
-Dropping only `pairing_rendezvous` and restoring `user_version = 6` together
-leaves existing readers and promoted grants usable on v6.
+rendezvous rows are pruned when opening a code. The offline
+`newt-hub downgrade-v6 DATABASE` command removes the rendezvous table and
+returns the version to 6 in one transaction. It checks the full schema and
+SQLite integrity before committing. Existing device grants and records
+survive. Unpromoted grants retain their original attempt scope and expiry.
+Outstanding six-digit codes are discarded. See the
+[offline rollback procedure](../deploy/ROLLBACK.md).

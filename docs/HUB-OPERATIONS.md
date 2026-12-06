@@ -180,10 +180,11 @@ capture a verified database-only copy if the storage is readable. Select
 the previous known-good, control-aware deployment in Railway and roll back
 the app image with the current compatible configuration. Preserve the
 volume and the current database. If the earlier image cannot read the schema
-or honor the fence, keep service offline and prepare a forward correction.
-Verify the mode, HTTPS and DB startup. Test with synthetic data, then
-restore only the authorized service mode. Escalate if any recovery evidence
-is uncertain.
+or honor the fence, keep service offline. For SQLite v7 to v6, use the
+[offline rollback procedure](../deploy/ROLLBACK.md). For other incompatible
+schemas, prepare a forward correction. Verify the mode, HTTPS and DB startup.
+Test with synthetic data, then restore only the authorized service mode.
+Escalate if any recovery evidence is uncertain.
 
 ## Backup and offline restore
 

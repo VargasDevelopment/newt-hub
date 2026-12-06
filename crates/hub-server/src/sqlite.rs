@@ -13,6 +13,9 @@ use newt_hub_protocol::hub::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+mod downgrade;
+pub use downgrade::downgrade_v6;
+
 const SCHEMA_VERSION: i64 = 7;
 // "NHUB": marks the file as a Hub database before anything changes it.
 const APPLICATION_ID: i64 = 0x4e48_5542;
@@ -100,6 +103,8 @@ CREATE TABLE setup_joins (
 INSERT OR IGNORE INTO setup_joins (collection, descriptor)
 SELECT collection, descriptor FROM pending_join;
 ";
+
+const FENCE_SCHEMA: &str = "ALTER TABLE cutovers ADD COLUMN fence BLOB;";
 
 const RENDEZVOUS_SCHEMA: &str = "
 CREATE TABLE pairing_rendezvous (
@@ -235,10 +240,8 @@ impl SqliteStorage {
         if version < 6 {
             // An existing fence has no begin challenge saved. Give it its
             // intent digest as the identifier so it can also be abandoned.
-            setup.execute_batch(
-                "ALTER TABLE cutovers ADD COLUMN fence BLOB;
-                 UPDATE cutovers SET fence = intent;",
-            )?;
+            setup.execute_batch(FENCE_SCHEMA)?;
+            setup.execute_batch("UPDATE cutovers SET fence = intent;")?;
         }
         if version < 7 {
             setup.execute_batch(RENDEZVOUS_SCHEMA)?;

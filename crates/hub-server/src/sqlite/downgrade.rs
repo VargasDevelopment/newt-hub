@@ -1,0 +1,111 @@
+use std::{fs, io, path::Path, time::Duration};
+
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, config::DbConfig};
+
+use super::{
+    APPLICATION_ID, CUTOVER_SCHEMA, FENCE_SCHEMA, RENDEZVOUS_SCHEMA, SCHEMA,
+    SETUP_JOIN_HISTORY_SCHEMA, SETUP_SCHEMA,
+};
+
+/// Remove the v7 rendezvous table from a stopped Hub's database. Keep the
+/// database and its WAL together until the previous binary opens them.
+pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let path = fs::canonicalize(path)?;
+    let mut journal = path.as_os_str().to_owned();
+    journal.push("-journal");
+    // SQLite can replay a hot rollback journal before reading the application
+    // ID. Hub runs in WAL mode, so leave rollback journals for separate recovery.
+    match fs::symlink_metadata(journal) {
+        Ok(_) => {
+            return Err("rollback journal present; database requires separate recovery".into());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(Duration::ZERO)?;
+    // A refused operation must not checkpoint an existing WAL at close.
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    // BEGIN EXCLUSIVE alone still permits concurrent readers in WAL mode.
+    connection.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+
+    let app_id: i64 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    if app_id != APPLICATION_ID {
+        return Err("not a Newt Hub database".into());
+    }
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != 7 {
+        return Err(format!("expected schema version 7, found {version}").into());
+    }
+
+    let reference = Connection::open_in_memory()?;
+    for ddl in [
+        SCHEMA,
+        SETUP_SCHEMA,
+        CUTOVER_SCHEMA,
+        SETUP_JOIN_HISTORY_SCHEMA,
+        FENCE_SCHEMA,
+    ] {
+        reference.execute_batch(ddl)?;
+    }
+    let v6 = schema(&reference)?;
+    reference.execute_batch(RENDEZVOUS_SCHEMA)?;
+    if schema(&tx)? != schema(&reference)? {
+        return Err("unexpected schema objects or definitions in v7 database".into());
+    }
+    check_integrity(&tx)?;
+    let _: String = tx.query_one("SELECT origin FROM hub", [], |row| row.get(0))?;
+
+    tx.execute_batch("DROP TABLE pairing_rendezvous; PRAGMA user_version = 6;")?;
+    check_integrity(&tx)?;
+    if schema(&tx)? != v6 {
+        return Err("resulting schema does not match v6".into());
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[derive(PartialEq)]
+struct SchemaObject {
+    kind: String,
+    name: String,
+    table: String,
+    definition: Option<String>,
+}
+
+fn schema(connection: &Connection) -> rusqlite::Result<Vec<SchemaObject>> {
+    let mut statement = connection
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")?;
+    statement
+        .query_map([], |row| {
+            Ok(SchemaObject {
+                kind: row.get(0)?,
+                name: row.get(1)?,
+                table: row.get(2)?,
+                definition: row.get(3)?,
+            })
+        })?
+        .collect()
+}
+
+fn check_integrity(connection: &Connection) -> Result<(), Box<dyn std::error::Error>> {
+    let mut statement = connection.prepare("PRAGMA integrity_check")?;
+    let mut rows = statement.query([])?;
+    if rows
+        .next()?
+        .map(|row| row.get::<_, String>(0))
+        .transpose()?
+        .as_deref()
+        == Some("ok")
+        && rows.next()?.is_none()
+    {
+        Ok(())
+    } else {
+        Err("SQLite integrity_check failed".into())
+    }
+}

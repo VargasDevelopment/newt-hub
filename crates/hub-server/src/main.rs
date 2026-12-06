@@ -69,6 +69,23 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.peek().is_some_and(|arg| arg == "downgrade-v6") {
+        args.next();
+        let (Some(database), None) = (args.next(), args.next()) else {
+            eprintln!("usage: newt-hub downgrade-v6 DATABASE");
+            return ExitCode::from(2);
+        };
+        return match newt_hub_server::sqlite::downgrade_v6(database.as_ref()) {
+            Ok(()) => {
+                println!("Newt Hub database downgraded to schema v6.");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("newt-hub downgrade-v6: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let add = args.peek().is_some_and(|arg| arg == "add-a-newt");
     if add {
         args.next();
