@@ -106,7 +106,7 @@ impl RequestMetrics {
         let response_bytes = number(response_bytes);
         let event = quoted(event);
         let ip = quoted(match self.operation {
-            Some(
+            None | Some(
                 Operation::SetupPublicFirst
                 | Operation::PairingOpen
                 | Operation::PairingRedeem
@@ -177,21 +177,24 @@ mod tests {
     fn pairing_and_merkle_routes_omit_verified_client_ips() {
         let ip = Some("192.0.2.15".parse().unwrap());
         for operation in [
-            Operation::SetupPublicFirst,
-            Operation::PairingOpen,
-            Operation::PairingRedeem,
-            Operation::PairingCancel,
-            Operation::CutoverBeginMerkle,
-            Operation::CutoverReadBatch,
-            Operation::CutoverStageBatch,
-            Operation::ManifestPage,
-            Operation::ManifestProof,
+            None,
+            Some(Operation::SetupPublicFirst),
+            Some(Operation::PairingOpen),
+            Some(Operation::PairingRedeem),
+            Some(Operation::PairingCancel),
+            Some(Operation::CutoverBeginMerkle),
+            Some(Operation::CutoverReadBatch),
+            Some(Operation::CutoverStageBatch),
+            Some(Operation::ManifestPage),
+            Some(Operation::ManifestProof),
         ] {
             let line = RequestMetrics {
-                operation: Some(operation),
+                operation,
                 ..RequestMetrics::default()
-            }.line(StatusCode::OK, Instant::now(), 0, None, None, ip);
-            assert!(line.contains(&format!(r#""operation":"{}""#, operation.suffix())));
+            }
+            .line(StatusCode::OK, Instant::now(), 0, None, None, ip);
+            let suffix = operation.map_or("other", Operation::suffix);
+            assert!(line.contains(&format!(r#""operation":"{suffix}""#)));
             assert!(line.contains(r#""client_ip":null"#));
             assert!(!line.contains("192.0.2.15"));
         }
