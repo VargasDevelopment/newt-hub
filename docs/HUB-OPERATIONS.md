@@ -32,6 +32,17 @@ deployment controls. `resume-sync` allows existing sync with setup still
 paused. `open` also allows private setup. After a security incident the
 founder authorizes either reopening command.
 
+## Enrollment and record capacity
+
+The launcher keeps file-free first-reader enrollment disabled unless
+`HUB_ENROLLMENT_CAPACITY` is set. The capacity counts retained collections.
+Pausing enrollment also blocks opening and redeeming file-free pairing codes.
+An authority can still cancel its pending pairing while enrollment is paused.
+
+`HUB_MAX_RECORDS` defaults to 4,096 live records per collection. Lowering it
+limits new records. Existing records stay readable, updatable and eligible for
+Merkle cutover.
+
 ## Challenge admission
 
 The SQLite worker gives each grant a burst of 1,024 challenges and refills at

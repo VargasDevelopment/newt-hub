@@ -443,6 +443,33 @@ fn sqlite_and_memory_stores_agree() {
 }
 
 #[test]
+fn pairing_v7_upgrade_preserves_rendezvous() {
+    let dir = Scratch::new();
+    let path = dir.0.join("pairing-v7.sqlite");
+    drop(SqliteStorage::open(&path, ORIGIN).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP TABLE manifest_rows;
+         ALTER TABLE cutovers DROP COLUMN source_count;
+         ALTER TABLE cutovers DROP COLUMN inventory_root;
+         PRAGMA user_version = 7;",
+    ).unwrap();
+    db.execute(
+        "INSERT INTO pairing_rendezvous VALUES (?1, ?2, 123456, 600, NULL, NULL)",
+        rusqlite::params![COLLECTION, [8u8; 16]],
+    ).unwrap();
+    drop(db);
+    let mut upgraded = SqliteStorage::open(&path, ORIGIN).unwrap();
+    upgraded.transaction(|tx| {
+        let rendezvous = tx.rendezvous_by_code(123456)?.unwrap();
+        assert_eq!(rendezvous.collection, COLLECTION);
+        assert_eq!(rendezvous.attempt, [8; 16]);
+        assert_eq!(rendezvous.expires, 600);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
     let dir = Scratch::new();
     let path = dir.0.join("cutover.sqlite");
