@@ -36,6 +36,8 @@ CONTROLS = (
     ("hub", CUTOVER, "|| !head.permits_cutover(&digest, signature).map_err(|_| Error::Refused)?",
      "", ABORT),
     ("hub", CUTOVER, "active.fence != *fence || ", "", ABORT),
+    ("hub", CUTOVER, "super::setup::end_pairing(tx, self.scope, self.now, None)?;", "",
+     "aborting_cutover_cannot_reopen_a_rendezvous"),
     ("hub", "crates/hub-protocol/src/hub/storage.rs", "self.cutovers.remove(&collection);",
      "self.cutovers.remove(&collection); self.retired.retain(|(scope, _)| *scope != collection);", ABORT),
     ("hub", "crates/hub-protocol/src/hub/roster_cache.rs",
@@ -44,9 +46,9 @@ CONTROLS = (
     ("hub", "crates/hub-protocol/src/hub/roster_cache.rs",
      "&& hit.get().successors == stored.successors", "",
      "a_changed_stored_signature_cannot_reuse_a_cached_roster"),
-    ("hub", SERVICE, "    match (access(tx, rosters, grant, now)?, signed.request) {",
+    ("hub", SERVICE, "    let access = access(tx, rosters, grant, now)?;",
      "    if matches!(signed.request, Request::SetupReconcile) { return encode(34, |out| out.bytes(&grant.collection)); }\n"
-     "    match (access(tx, rosters, grant, now)?, signed.request) {",
+     "    let access = access(tx, rosters, grant, now)?;",
      "a_challenge_and_valid_proof_do_not_authorize_a_grant_missing_from_the_roster"),
     ("hub", "crates/hub-protocol/src/client/cutover.rs",
      "return if digest == old.digest { Ok(()) } else { Err(Error::Refused) };", "return Ok(());",
@@ -59,6 +61,9 @@ CONTROLS = (
     ("hub", "crates/hub-protocol/src/client/cutover.rs",
      "&self.intent != intent || sha256(self.core()?.encoded()) != *core",
      "&self.intent != intent", "a_saved_removal_retry_requires_the_exact_intent_parent_signer_and_wraps"),
+    ("client", CLIENT, "MAX_ORIGIN + ID + HASH + 2 + HASH;",
+     "MAX_ORIGIN + ID + HASH + 1 + HASH;",
+     "the_largest_forms_fit_their_constants_exactly"),
     ("client", CLIENT, "ecdsa::sign::<P>(secret, digest, entropy)",
      "ecdsa::sign::<P>(secret, &[0; 32], entropy)",
      "a_body_is_served_once_and_its_receipt_answers_only_it"),
@@ -71,7 +76,7 @@ CONTROLS = (
     ("device", "crates/hub-protocol/src/device/seal.rs",
      "fields.field(1)?.bytes()? != intent || fields.field(2)?.bytes()? != core",
      "fields.field(1)?.bytes()? != intent", "a_cutover_key_reopens_only_for_the_exact_saved_intent"),
-    ("hub", CUTOVER, "sources.len() > max_sources", "sources.len() > super::MAX_RECORDS",
+    ("hub", CUTOVER, "sources.len() > limit", "sources.len() > crate::wire::MAX_ROTATION_ROWS",
      "a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced"),
 
     ("device", COMPARISON, "old.id.ct_eq(&new.id[..]) & !old.content.ct_eq(&new.content[..])",
@@ -98,8 +103,8 @@ CONTROLS = (
      "| ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {\n                (KeyChange(()), self.journal.commit_forget(&[VERSION, OFF]))",
      "| ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {\n                (KeyChange(()), self.journal.commit_off(&[VERSION, OFF]))",
      "private_forget_supersedes_a_newer_outer_record"),
-    ("hub", SETUP, "if tx.retired(&collection, &fixed(device.named(Name::Id)?)?)? {",
-     "if false && tx.retired(&collection, &fixed(device.named(Name::Id)?)?)? {",
+    ("hub", SETUP, "if tx.retired(&collection, &id)? {",
+     "if false && tx.retired(&collection, &id)? {",
      "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"),
     ("device", ACTIVATION,
      "(ForgetRole::SoleAuthority { warned_and_offered_transfer: true }, _) => return Ok(KeyChange(())),",
@@ -110,7 +115,7 @@ CONTROLS = (
      "private_confirmation_authorizes_forget_but_never_setup_over_a_live_key"),
     ("hub", CUTOVER, "if !self.authority\n            || intent.field(2)?.bytes()? != self.scope",
      "if intent.field(2)?.bytes()? != self.scope", "only_the_main_newt_can_freeze_a_removal"),
-    ("hub", CUTOVER, "|| staged.digest != fixed(digest)?", "",
+    ("hub", CUTOVER, "if expected != manifest.encoded() {", "if expected != manifest.encoded() && false {",
      "removal_rejects_a_changed_later_replacement_without_publishing_earlier_books"),
     ("pairing", SETUP, "|| invite.collection != tx.setup_collection()?", "",
      "a_first_file_cannot_claim_a_collection_initialized_in_the_meantime"),
@@ -118,21 +123,28 @@ CONTROLS = (
     ("pairing", SETUP, "tx.set_invite(None)?;", "", NO_ENROLLMENT),
     ("pairing", SETUP, "relay.expires = now;", "",
      "a_declined_join_revokes_the_old_grant_and_allows_a_new_file"),
-    ("pairing", SERVICE, "setup::check_hello(&pending, message)?;", "let _ = pending;", ENROLLS),
-    ("pairing", SERVICE, "|| (!authority && tx.setup_managed(&grant.collection)?)", "", ENROLLS),
+    ("pairing", SERVICE, "setup::check_hello(&join.descriptor, message)?;", "let _ = join;", ENROLLS),
+    ("pairing", SERVICE, "&& (tx.setup_managed(&grant.collection)?",
+     "&& (false", ENROLLS),
+    ("hub", SERVICE, "Some(setup::ActivePairing::Code(_))",
+     "Some(setup::ActivePairing::Code(_)) if false", "aborting_cutover_cannot_reopen_a_rendezvous"),
     ("pairing", SERVICE, "if promotion.is_none() && !tx.has_setup_join(&self.scope, descriptor)? {",
      "if false && promotion.is_none() && !tx.has_setup_join(&self.scope, descriptor)? {",
      "an_unpaired_device_add_is_refused_on_a_setup_managed_collection"),
     ("pairing", SETUP, "tx.record_setup_join(collection, descriptor.into())?;", "",
      "an_expired_pending_join_still_lets_main_land_the_resent_add_without_activating_the_joiner"),
     ("pairing", SETUP, "let evidence = relay.messages.get(10).ok_or(Error::Refused)?;",
-     "if relay.messages.get(10).is_none() { let device = codec().decode(Form::Device, &join.descriptor)?; return Ok(Some((join.grant, fixed(device.named(Name::Id)?)?))); } let evidence = &relay.messages[10];",
+     "if relay.messages.get(10).is_none() { let device = codec().decode(Form::Device, &join.descriptor)?; return Ok(Some(Promotion { grant: join.grant, device: fixed(device.named(Name::Id)?)? })); } let evidence = &relay.messages[10];",
      NO_ENROLLMENT),
-    ("pairing", SETUP, "    if now >= join.expires {\n        // Once the pending join expires, let the authority's staged add land\n        // without activating the expired pairing grant.\n        return Ok(None);\n    }",
-     "    if now >= join.expires {\n        return Err(Error::Refused);\n    }",
+    ("pairing", SETUP, "&join.collection == collection && join.expires > now",
+     "&join.collection == collection",
      "an_expired_pending_join_still_lets_main_land_the_resent_add_without_activating_the_joiner"),
-    ("pairing", SETUP, "    if now >= join.expires {\n        // Once the pending join expires, let the authority's staged add land\n        // without activating the expired pairing grant.\n        return Ok(None);\n    }",
-     "    if now >= join.expires {\n        let device = codec().decode(Form::Device, &join.descriptor)?;\n        return Ok(Some((join.grant, fixed(device.named(Name::Id)?)?)));\n    }",
+    ("pairing", SETUP, "    let Some(join) = join_for(tx, &at.collection, now)? else {",
+     """    if let Some(join) = tx.pending_join()?.filter(|join| join.collection == at.collection && join.expires <= now) {
+        let device = codec().decode(Form::Device, &join.descriptor)?;
+        return Ok(Some(Promotion { grant: join.grant, device: fixed(device.named(Name::Id)?)? }));
+    }
+    let Some(join) = join_for(tx, &at.collection, now)? else {""",
      "an_expired_pending_join_still_lets_main_land_the_resent_add_without_activating_the_joiner"),
     ("pairing", COMPARISON, "if commitment(start, b, output)? != self.commitment {",
      "if false && commitment(start, b, output)? != self.commitment {",
@@ -193,7 +205,27 @@ CONTROLS = (
      "transfer_to_an_unactivated_joiner_is_refused"),
 )
 
+MERKLE = "crates/hub-protocol/src/merkle.rs"
+BATCHES = "crates/hub-protocol/src/hub/merkle.rs"
+ATOMIC = "invalid_batch_and_root_leave_live_places_intact_and_abort_releases_staging"
+MERKLE_CONTROLS = (
+    ("merkle", MERKLE, "actual == Some(self.hash)", "actual.is_some()",
+     "odd_tail_range_matches_independent_vectors"),
+    ("merkle", MERKLE, "self.last >= *row.book()", "false",
+     "odd_tail_range_matches_independent_vectors"),
+    ("merkle", MERKLE, "l.checked_add(1) == Some(r) && ", "let _ = (l, r); ",
+     "absence_requires_adjacent_rows_or_authenticated_endpoints"),
+)
+
 SERVER_CONTROLS = (
+    ("--test=merkle", CUTOVER, "if super::merkle::manifest_root(entries.clone())? != claimed {",
+     "if super::merkle::manifest_root(entries.clone())? != claimed && false {", ATOMIC),
+    ("--test=merkle", CUTOVER, "self.verify_carried_sources(tx, &at, &sources)?;", "",
+     "a_second_rotation_requires_the_prior_replacement_even_if_inventory_and_root_agree"),
+    ("--test=merkle", CUTOVER, "retire(tx, self.scope, target)?;", "let _ = target;", ATOMIC),
+    ("--test=merkle", CUTOVER, "active.fence == fence.fence", "true", ATOMIC),
+    ("--test=merkle", BATCHES, "records.push((book, record));",
+     "tx.stage_record(self.scope, book, record.clone())?; records.push((book, record));", ATOMIC),
     ("--lib", SERVICE, "failed_proof(signed.grant);", "let _ = failed_proof;",
      "serve::tests::a_failed_proof_spends_a_grant_token_without_writing"),
     ("--test=https", SERVICE,
@@ -387,7 +419,9 @@ def main():
         shutil.copytree(ROOT / "deploy", work / "deploy")
         for file in ("Cargo.toml", "Cargo.lock"):
             shutil.copyfile(ROOT / file, work / file)
-        for control in CONTROLS:
+        (work / "tools").mkdir()
+        shutil.copy2(ROOT / "tools" / "dev-tls.sh", work / "tools" / "dev-tls.sh")
+        for control in (*CONTROLS, *MERKLE_CONTROLS):
             check(work, *control)
         for control in SERVER_CONTROLS:
             check_server(work, *control)

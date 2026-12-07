@@ -78,12 +78,14 @@ fn tls_pair() -> Tls {
         control_directory: None,
         trusted_proxy: None,
         log_device_key: None,
+        enrollment_capacity: None,
         origin: format!("https://{HOST}"),
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.0.join(format!("{HOST}.pem")),
         private_key: dir.0.join(format!("{HOST}.key")),
         database: dir.0.join("unused.sqlite"),
         deadlines: Deadlines::default(),
+        max_records: newt_hub_protocol::hub::MAX_RECORDS.try_into().unwrap(),
     };
     let mut roots = RootCertStore::empty();
     for certificate in CertificateDer::pem_file_iter(dir.0.join("ca.pem")).unwrap() {
@@ -542,7 +544,7 @@ fn a_worker_panic_stops_instance_wait() {
         .block_on(TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
         .unwrap();
     let (queue, worker, worker_stopped) =
-        start_worker(None, |_, _, _| panic!("synthetic worker failure")).unwrap();
+        start_worker(None, |_, _| panic!("synthetic worker failure")).unwrap();
     let instance = Instance::spawn(
         runtime,
         listener,

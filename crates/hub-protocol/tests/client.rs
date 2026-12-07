@@ -13,7 +13,7 @@ use newt_hub_protocol::{
     ecdsa::{self, SignError},
     hub::{
         self,
-        client::{self as host, Client, Failure, Transport},
+        client::{self as host, Client, Failure, Signer, Transport},
         service_proof,
     },
     roster::{Checkpoint, P256},
@@ -537,9 +537,29 @@ fn the_largest_forms_fit_their_constants_exactly() {
     let challenge = Challenge::decode(&ask).unwrap();
     let body = body.sign(&service, challenge, sign).unwrap();
     let receipt = net.hub.handle(Operation::RecordCas, body, net.now).unwrap();
-    assert_eq!(receipt.len(), MAX_RECEIPT);
+    assert_eq!(receipt.len(), MAX_RECEIPT - 1);
     assert_eq!(
         service.outcome(&receipt, Operation::RecordCas, &digest),
+        Ok(Outcome::Committed(sha256(&envelope)))
+    );
+    // Batch staging uses a two-byte operation in the same receipt scope.
+    let mut batch_receipt = [0; MAX_RECEIPT];
+    let mut out = newt_hub_protocol::Encoder::new(&mut batch_receipt);
+    out.array(10).unwrap();
+    for tag in [32, 1, 1] {
+        out.uint(tag).unwrap();
+    }
+    out.text(service.origin).unwrap();
+    out.bytes(service.grant).unwrap();
+    out.bytes(service.collection).unwrap();
+    out.uint(Operation::CutoverStageBatch as u64).unwrap();
+    out.bytes(&digest).unwrap();
+    out.uint(1).unwrap();
+    out.bytes(&sha256(&envelope)).unwrap();
+    let batch_receipt = out.finish();
+    assert_eq!(batch_receipt.len(), MAX_RECEIPT);
+    assert_eq!(
+        service.outcome(batch_receipt, Operation::CutoverStageBatch, &digest),
         Ok(Outcome::Committed(sha256(&envelope)))
     );
 
@@ -558,6 +578,57 @@ fn the_largest_forms_fit_their_constants_exactly() {
     let challenge = Challenge::decode(&ask).unwrap();
     let body = body.sign(&service, challenge, sign).unwrap();
     assert_eq!(body.len(), RECORD_BODY);
+
+    let authority = net.hub.issue_grant(collection, A).unwrap();
+    let main = Service { grant: &authority, ..service };
+    let challenge = net.hub.handle(Operation::Challenge, &main.ask(), net.now).unwrap();
+    let mut request = [0; Body::OVERHEAD + 1];
+    let mut open = client::pairing::PairingRequest::Open.body(&mut request).unwrap();
+    let signed = open.sign(&main, Challenge::decode(&challenge).unwrap(), |digest| {
+        Ok(Key::new(2).sign_prehash(digest))
+    }).unwrap();
+    let reply = net.hub.handle(Operation::PairingOpen, signed, net.now).unwrap();
+    assert_eq!(client::pairing::Opened::decode(&reply).unwrap().expires_at, net.now + hub::RELAY_TTL);
+    // RecordCas uses a one-byte operation. CutoverAbort needs two.
+    assert_eq!(receipt.len() + 1, MAX_RECEIPT);
+}
+
+#[test]
+fn widest_migration_batches_fit_the_device_and_server_body_bounds() {
+    use client::merkle::{BATCH, Fence, MAX_MIGRATION_ENVELOPE, read_capacity, stage_batch};
+    use newt_hub_protocol::merkle::Root;
+
+    let mut buffer = [0; 16_000];
+    for (version, envelope_size, post_size) in [(64, 750, 12_188), (u64::MAX, 771, 12_524)] {
+        let target = checkpoint(version, version);
+        let parent = checkpoint(version - 1, version - 1);
+        let mut envelope_bytes = [0; MAX_MIGRATION_ENVELOPE];
+        let envelope = client::seal_position(
+            &mut fresh(1),
+            &CONTENT,
+            &Position {
+                revision: u32::MAX,
+                predecessor: Some([9; 32]),
+                binding: Binding::Migration { parent, target, core: [7; 32] },
+                ..ordinary()
+            },
+            &mut envelope_bytes,
+        ).unwrap();
+        assert_eq!(envelope.len(), envelope_size);
+        let batch = stage_batch(
+            Fence { intent: [1; 32], fence: [2; 32] },
+            [envelope; BATCH].into_iter(),
+            &mut buffer,
+        ).unwrap();
+        assert_eq!(batch.request().len() + Body::OVERHEAD, post_size);
+    }
+    assert_eq!(MAX_MIGRATION_ENVELOPE, 771);
+    for count in [4_096, 65_536] {
+        let root = Root { count, hash: [3; 32] };
+        assert_eq!(read_capacity(root, Some(root)), BATCH);
+    }
+    let biggest = Root { count: u32::MAX, hash: [3; 32] };
+    assert!((1..BATCH).contains(&read_capacity(biggest, Some(biggest))));
 }
 
 #[test]

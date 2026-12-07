@@ -55,7 +55,7 @@ pub fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// The first independent wire vector of a form.
-fn vector(form: &str) -> Vec<u8> {
+pub fn vector(form: &str) -> Vec<u8> {
     hex(
         include_str!("../../../hub-protocol/tests/fixtures/wire.txt")
             .lines()
@@ -122,11 +122,15 @@ impl TryRng for Fixed {
 
 impl TryCryptoRng for Fixed {}
 
+pub fn entropy(seed: u8) -> NetworkEntropy<impl TryCryptoRng> {
+    NetworkEntropy::from_ready_source(Fixed(seed))
+}
+
 /// A first-revision envelope around the vector locator. Each nonce byte
 /// gives different envelope bytes for the same position.
 pub fn seal(writer: Checkpoint, book: [u8; 16], nonce: u8) -> Vec<u8> {
     client::seal_position(
-        &mut NetworkEntropy::from_ready_source(Fixed(nonce)),
+        &mut entropy(nonce),
         &[2; 32],
         &Position {
             book,
@@ -253,11 +257,24 @@ impl Https {
         content_types: &[&str],
         body: Vec<u8>,
     ) -> io::Result<(StatusCode, Vec<u8>)> {
+        self.send_with_headers(suffix, content_types, &[], body)
+    }
+
+    pub fn send_with_headers(
+        &mut self,
+        suffix: &str,
+        content_types: &[&str],
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> io::Result<(StatusCode, Vec<u8>)> {
+        let request = headers.iter().fold(
+            Request::post(format!("/v1/{suffix}")).header(header::HOST, self.host.to_str().as_ref()),
+            |request, (name, value)| request.header(*name, *value),
+        );
         let request = content_types
             .iter()
             .fold(
-                Request::post(format!("/v1/{suffix}"))
-                    .header(header::HOST, self.host.to_str().as_ref()),
+                request,
                 |request, value| request.header(header::CONTENT_TYPE, *value),
             )
             .body(Full::new(Bytes::from(body)))

@@ -11,6 +11,7 @@ use newt_hub_protocol::hub::{Operation, RecordOutcome};
 pub(crate) enum Event {
     Overloaded,
     GrantRateLimited,
+    RendezvousRateLimited,
     Fenced,
     Unavailable,
     StorageUnavailable,
@@ -21,6 +22,7 @@ impl Event {
     fn label(self) -> &'static str {
         match self {
             Self::Overloaded => "overloaded",
+            Self::RendezvousRateLimited => "rendezvous_rate_limited",
             Self::GrantRateLimited => "grant_rate_limited",
             Self::Fenced => "fenced",
             Self::Unavailable => "unavailable",
@@ -103,7 +105,20 @@ impl RequestMetrics {
         let request_bytes = number(self.request_bytes);
         let response_bytes = number(response_bytes);
         let event = quoted(event);
-        let ip = quoted(ip);
+        let ip = quoted(match self.operation {
+            None | Some(
+                Operation::SetupPublicFirst
+                | Operation::PairingOpen
+                | Operation::PairingRedeem
+                | Operation::PairingCancel
+                | Operation::CutoverBeginMerkle
+                | Operation::CutoverReadBatch
+                | Operation::CutoverStageBatch
+                | Operation::ManifestPage
+                | Operation::ManifestProof,
+            ) => None,
+            _ => ip,
+        });
         let request_id = hex(request_id.map(|id| id.0));
         let device_pseudonym = hex(self.observation.device.map(|device| device.0));
         let record_outcome = quoted(self.observation.record_outcome.map(record_label));
@@ -152,4 +167,36 @@ fn hex(value: Option<[u8; 16]>) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_and_merkle_routes_omit_verified_client_ips() {
+        let ip = Some("192.0.2.15".parse().unwrap());
+        for operation in [
+            None,
+            Some(Operation::SetupPublicFirst),
+            Some(Operation::PairingOpen),
+            Some(Operation::PairingRedeem),
+            Some(Operation::PairingCancel),
+            Some(Operation::CutoverBeginMerkle),
+            Some(Operation::CutoverReadBatch),
+            Some(Operation::CutoverStageBatch),
+            Some(Operation::ManifestPage),
+            Some(Operation::ManifestProof),
+        ] {
+            let line = RequestMetrics {
+                operation,
+                ..RequestMetrics::default()
+            }
+            .line(StatusCode::OK, Instant::now(), 0, None, None, ip);
+            let suffix = operation.map_or("other", Operation::suffix);
+            assert!(line.contains(&format!(r#""operation":"{suffix}""#)));
+            assert!(line.contains(r#""client_ip":null"#));
+            assert!(!line.contains("192.0.2.15"));
+        }
+    }
 }

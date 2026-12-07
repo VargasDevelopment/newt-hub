@@ -32,12 +32,22 @@ deployment controls. `resume-sync` allows existing sync with setup still
 paused. `open` also allows private setup. After a security incident the
 founder authorizes either reopening command.
 
+## Enrollment and record capacity
+
+The launcher keeps file-free first-reader enrollment disabled unless
+`HUB_ENROLLMENT_CAPACITY` is set. The capacity counts retained collections.
+Pausing enrollment also blocks opening and redeeming file-free pairing codes.
+An authority can still cancel its pending pairing while enrollment is paused.
+
+`HUB_MAX_RECORDS` defaults to 4,096 live records per collection. Lowering it
+limits new records. Existing records stay readable, updatable and eligible for
+Merkle cutover.
+
 ## Challenge admission
 
-The SQLite worker gives each grant a burst of 512 challenges and refills at
-four challenges per second. A sync normally needs a handful. The burst also
-covers reading and staging all 200 records in one cutover pass plus its
-control requests. A depleted bucket returns HTTP 503 with a `grant_rate_limited`
+The SQLite worker gives each grant a burst of 1,024 challenges and refills at
+four challenges per second. A full 4,096-record Merkle removal uses up to 546
+challenges, including the previous manifest. A depleted bucket returns HTTP 503 with a `grant_rate_limited`
 event and preserves the outstanding nonce. An invalid signature against a live
 challenge also spends a token if available, without writing to the database.
 Buckets start full after restart.
@@ -180,10 +190,11 @@ capture a verified database-only copy if the storage is readable. Select
 the previous known-good, control-aware deployment in Railway and roll back
 the app image with the current compatible configuration. Preserve the
 volume and the current database. If the earlier image cannot read the schema
-or honor the fence, keep service offline and prepare a forward correction.
-Verify the mode, HTTPS and DB startup. Test with synthetic data, then
-restore only the authorized service mode. Escalate if any recovery evidence
-is uncertain.
+or honor the fence, keep service offline. For SQLite v8 to v6, use the
+[offline rollback procedure](../deploy/ROLLBACK.md). For other incompatible
+schemas, prepare a forward correction. Verify the mode, HTTPS and DB startup.
+Test with synthetic data, then restore only the authorized service mode.
+Escalate if any recovery evidence is uncertain.
 
 ## Backup and offline restore
 

@@ -4,6 +4,7 @@
 //! durable roster and owned buffers.
 
 pub mod cutover;
+pub mod merkle;
 pub mod pairing;
 
 use zeroize::Zeroize;
@@ -27,8 +28,9 @@ pub type Result<T> = core::result::Result<T, Error>;
 const ID: usize = 1 + 16;
 const HASH: usize = 2 + 32;
 // [purpose, version, suite, origin, grant, collection, operation, digest of
-// the request], which a proof and a receipt both hold.
-const SCOPE: usize = 1 + 2 + 1 + 1 + 3 + MAX_ORIGIN + ID + HASH + 1 + HASH;
+// the request], which a proof and a receipt both hold. Operations 24 and
+// higher in the one-byte integer range need a two-byte CBOR encoding.
+const SCOPE: usize = 1 + 2 + 1 + 1 + 3 + MAX_ORIGIN + ID + HASH + 2 + HASH;
 /// The largest service proof preimage: its scope and the challenge.
 const MAX_PROOF: usize = SCOPE + HASH;
 // The CBOR head of a bucket.
@@ -115,9 +117,17 @@ pub enum Operation {
     PairingCancel = 22,
     SetupReconcile = 23,
     CutoverAbort = 24,
+    SetupPublicFirst = 25,
+    PairingOpen = 26,
+    PairingRedeem = 27,
+    CutoverBeginMerkle = 28,
+    CutoverReadBatch = 29,
+    CutoverStageBatch = 30,
+    ManifestPage = 31,
+    ManifestProof = 32,
 }
 
-const ROUTES: [(Operation, &str); 18] = [
+const ROUTES: &[(Operation, &str)] = &[
     (Operation::Challenge, "challenge"),
     (Operation::Relay, "pairing/relay"),
     (Operation::RosterRead, "roster/read"),
@@ -131,11 +141,19 @@ const ROUTES: [(Operation, &str); 18] = [
     (Operation::MutationStatus, "mutation/status"),
     (Operation::RosterList, "roster/list"),
     (Operation::SetupFirst, "setup/first"),
+    (Operation::SetupPublicFirst, "setup/public-first"),
     (Operation::SetupJoin, "setup/join"),
+    (Operation::PairingOpen, "pairing/open"),
+    (Operation::PairingRedeem, "pairing/redeem"),
     (Operation::PairingPending, "pairing/pending"),
     (Operation::PairingCancel, "pairing/cancel"),
     (Operation::SetupReconcile, "setup/reconcile"),
     (Operation::CutoverAbort, "cutover/abort"),
+    (Operation::CutoverBeginMerkle, "cutover/begin_merkle"),
+    (Operation::CutoverReadBatch, "cutover/read_batch"),
+    (Operation::CutoverStageBatch, "cutover/stage_batch"),
+    (Operation::ManifestPage, "manifest/page"),
+    (Operation::ManifestProof, "manifest/proof"),
 ];
 
 impl Operation {
@@ -631,8 +649,45 @@ impl<'a> Envelope<'a> {
         &self,
         head: &Checkpoint,
         successor: &SignedSuccessor<'_>,
-        mut adopted: impl FnMut(u64) -> Option<Hash>,
+        adopted: impl FnMut(u64) -> Option<Hash>,
     ) -> Result<MigrationProof> {
+        let (manifest, writer) = self.migration_context(head, successor, adopted)?;
+        if Some(manifest.tag()?) != Form::RotationManifest.tag() {
+            return Err(Error::Refused);
+        }
+        let book = self.header.field(3)?.bytes()?;
+        for row in manifest.view(Form::RotationManifest).named(Name::Rows)?.items()? {
+            let row = row?.view(Form::ManifestRow);
+            let source = row.named(Name::Source)?.view(Form::InventoryRow);
+            if source.named(Name::Id)?.bytes()? == book {
+                return self.verify_migration_row(row, writer);
+            }
+        }
+        Err(Error::Refused)
+    }
+
+    /// Admit a migrated record using a manifest/proof reply and the exact
+    /// rotation independently authenticated and adopted by this device.
+    pub fn verify_merkle_migration(
+        &self,
+        head: &Checkpoint,
+        successor: &SignedSuccessor<'_>,
+        adopted: impl FnMut(u64) -> Option<Hash>,
+        reply: &[u8],
+    ) -> Result<MigrationProof> {
+        let (manifest, writer) = self.migration_context(head, successor, adopted)?;
+        let root = crate::merkle::Root::decode(manifest.encoded())?;
+        let book = fixed(self.header.field(3)?)?;
+        let row = merkle::proved(root, &book, reply)?.ok_or(Error::Refused)?;
+        self.verify_migration_row(codec().decode(Form::ManifestRow, row.encoded())?, writer)
+    }
+
+    fn migration_context<'b>(
+        &self,
+        head: &Checkpoint,
+        successor: &SignedSuccessor<'b>,
+        mut adopted: impl FnMut(u64) -> Option<Hash>,
+    ) -> Result<(Value<'b>, Checkpoint)> {
         let epoch = self.current(head)?;
         let Cites::Migration(binding) = self.cites()? else { return Err(Error::Refused) };
         let parent = self.migration_parent()?.ok_or(Error::Refused)?;
@@ -653,27 +708,24 @@ impl<'a> Envelope<'a> {
         {
             return Err(Error::Refused);
         }
-        let book = self.header.field(3)?;
+        Ok((body.field(2)?, Checkpoint {
+            collection: head.collection, version, head: target, epoch,
+        }))
+    }
+
+    fn verify_migration_row(&self, row: View<'_>, writer: Checkpoint) -> Result<MigrationProof> {
         let revision = self.revision()?.checked_sub(1).ok_or(Error::Refused)?;
         let from = self.predecessor()?.ok_or(Error::Refused)?;
         let digest = self.digest();
-        let manifest = body.field(2)?.view(Form::RotationManifest);
-        for row in manifest.named(Name::Rows)?.items()? {
-            let row = row?.view(Form::ManifestRow);
-            let source = row.named(Name::Source)?.view(Form::InventoryRow);
-            if source.named(Name::Id)?.bytes()? == book.bytes()? {
-                if source.named(Name::Revision)?.uint()? != u64::from(revision)
-                    || source.named(Name::Digest)?.bytes()? != from
-                    || row.named(Name::Replacement)?.bytes()? != digest
-                {
-                    return Err(Error::Refused);
-                }
-                return Ok(MigrationProof { writer: Checkpoint {
-                    collection: head.collection, version, head: target, epoch,
-                }, digest });
-            }
+        let source = row.named(Name::Source)?.view(Form::InventoryRow);
+        if source.named(Name::Id)?.bytes()? != self.header.field(3)?.bytes()?
+            || source.named(Name::Revision)?.uint()? != u64::from(revision)
+            || source.named(Name::Digest)?.bytes()? != from
+            || row.named(Name::Replacement)?.bytes()? != digest
+        {
+            return Err(Error::Refused);
         }
-        Err(Error::Refused)
+        Ok(MigrationProof { writer, digest })
     }
 
     /// Open only the exact envelope the checked manifest authorized.
@@ -923,4 +975,33 @@ fn end(input: &Decoder<'_>) -> Result<()> {
         return Err(Error::Wire(crate::Error::NonCanonical));
     }
     Ok(())
+}
+
+/// Immutable file-free enrollment payload. Persist this, the grant and reader
+/// keys before sending. Sign its digest with `service_proof`, operation 25,
+/// collection SHA-256(genesis), and an all-zero challenge.
+pub fn public_setup_payload<'a>(
+    grant: &Id,
+    genesis: &[u8],
+    output: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    let mut out = Encoder::new(output);
+    out.array(2)?;
+    out.bytes(grant)?;
+    out.raw(genesis)?;
+    Ok(out.finish())
+}
+
+/// Wrap the immutable payload and service-key possession signature. Retries
+/// send these same bytes; confirmation uses signed `setup/reconcile`.
+pub fn public_setup_request<'a>(
+    payload: &[u8],
+    signature: &[u8; 64],
+    output: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    let mut out = Encoder::new(output);
+    out.array(2)?;
+    out.raw(payload)?;
+    out.bytes(signature)?;
+    Ok(out.finish())
 }

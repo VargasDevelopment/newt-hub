@@ -485,6 +485,17 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
             client::open_position(&active.roster, &active.content_key, &book, &reply).unwrap();
         assert_eq!(opened.locator, locator);
     }
+    // The promoted member cannot read a later setup-file relay.
+    let third = descriptor(C, &Key::new(5), &Key::new(6), C_WRAP_PUBLIC);
+    let third_attempt = [70; 16];
+    let mut invite = [0; 32];
+    assert_eq!(net.hub.new_invite(&mut invite, net.now), Ok(false));
+    redeem(&mut net, false, &invite, third_attempt, &third).unwrap();
+    let read = client::relay(&third_attempt, 1, None).unwrap();
+    assert_eq!(
+        client_b.call(&mut net, Operation::Relay, &read),
+        Err(client::Error::Refused),
+    );
     // The saved chain survives a restart.
     let reopened = DurableRoster::open(&dir_b, &collection).unwrap();
     assert_eq!(
@@ -1716,6 +1727,11 @@ fn a_declined_join_revokes_the_old_grant_and_allows_a_new_file() {
         joining
             .call(&mut net, Operation::SetupReconcile, &[0x80])
             .is_err()
+    );
+    let main = Client::new(ORIGIN, &cast.trust, [8; 16], collection, Key::new(2)).unwrap();
+    assert_eq!(
+        main.call(&mut net, Operation::Relay, &client::relay(&ATTEMPT, 1, None).unwrap()),
+        Err(client::Error::Refused),
     );
     assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));
     let replacement = [7; 16];

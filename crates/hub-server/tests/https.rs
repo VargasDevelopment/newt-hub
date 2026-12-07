@@ -45,12 +45,14 @@ fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
         control_directory: None,
         trusted_proxy: None,
         log_device_key: None,
+        enrollment_capacity: None,
         origin: origin.into(),
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.join(format!("{host}.pem")),
         private_key: dir.join(format!("{host}.key")),
         database: dir.join(format!("{host}.sqlite")),
         deadlines: Deadlines::default(),
+        max_records: newt_hub_protocol::hub::MAX_RECORDS.try_into().unwrap(),
     }
 }
 

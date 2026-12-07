@@ -1,5 +1,5 @@
-//! Private single-collection onboarding. Invite redemption and its effects
-//! share the same transaction, including when two clients race the file.
+//! First-reader enrollment and private single-collection setup files.
+//! Enrollment policy and effects share one transaction, including retries.
 
 use std::{vec, vec::Vec};
 
@@ -8,7 +8,7 @@ use crate::device::pairing::Evidence;
 use super::{
     Decoder, Entropy, Error, Form, Grant, Hash, Hub, Id, MAX_RELAY_MESSAGE, Name, P256, RELAY_TTL,
     Relay, Result, Scope, Storage, Transaction, VerifiedRoster, codec, encode, fixed, sha256,
-    storage::{Collection, Invite, PendingJoin},
+    storage::{Collection, Invite, PendingJoin, Rendezvous},
     unfenced,
 };
 
@@ -23,7 +23,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             let collection = tx.setup_collection()?;
             if let Some(id) = &collection {
                 unfenced(tx, id)?;
-                if tx.pending_join()?.is_some_and(|join| now < join.expires) {
+                if active_pairing(tx, id, now)?.is_some() {
                     return Err(Error::Refused);
                 }
             }
@@ -61,7 +61,12 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 return Err(Error::Refused);
             }
             let collection = match invite.collection {
-                None => bootstrap(tx, grant, payload.encoded())?,
+                None => save_bootstrap(
+                    tx,
+                    grant,
+                    payload.encoded(),
+                    initial_grant(payload.encoded())?,
+                )?,
                 Some(id) => join(tx, id, grant, payload.encoded(), now)?,
             };
             tx.manage_setup(collection)?;
@@ -75,7 +80,7 @@ fn expiry(now: u64) -> Result<u64> {
     now.checked_add(RELAY_TTL).ok_or(Error::Invalid)
 }
 
-fn bootstrap(tx: &mut impl Transaction, grant: Id, genesis: &[u8]) -> Result<Hash> {
+fn initial_grant(genesis: &[u8]) -> Result<Grant> {
     let collection = sha256(genesis);
     let initial = codec()
         .decode(Form::Genesis, genesis)?
@@ -87,23 +92,24 @@ fn bootstrap(tx: &mut impl Transaction, grant: Id, genesis: &[u8]) -> Result<Has
     let (service_key, true) = roster.device_service(&device).ok_or(Error::Invalid)? else {
         return Err(Error::Invalid);
     };
-    tx.save_collection(
+    Ok(Grant {
         collection,
+        service_key,
+        scope: Scope::Device(device),
+    })
+}
+
+fn save_bootstrap(tx: &mut impl Transaction, id: Id, genesis: &[u8], grant: Grant) -> Result<Hash> {
+    tx.save_collection(
+        grant.collection,
         Collection {
             genesis: genesis.into(),
             successors: Vec::new(),
             fenced: false,
         },
     )?;
-    tx.save_grant(
-        grant,
-        Grant {
-            collection,
-            service_key,
-            scope: Scope::Device(device),
-        },
-    )?;
-    Ok(collection)
+    tx.save_grant(id, grant)?;
+    Ok(grant.collection)
 }
 
 fn join(
@@ -114,17 +120,11 @@ fn join(
     now: u64,
 ) -> Result<Hash> {
     unfenced(tx, &collection)?;
-    if tx
-        .pending_join()?
-        .is_some_and(|pending| now < pending.expires)
-    {
+    if active_pairing(tx, &collection, now)?.is_some() {
         return Err(Error::Refused);
     }
-    let device = codec().decode(Form::Device, descriptor)?;
-    if device.named(Name::Role)?.uint()? != 2 {
-        return Err(Error::Invalid);
-    }
-    if tx.retired(&collection, &fixed(device.named(Name::Id)?)?)? {
+    let (id, service_key) = ordinary_device(codec().decode(Form::Device, descriptor)?)?;
+    if tx.retired(&collection, &id)? {
         return Err(Error::Refused);
     }
     let expires = expiry(now)?;
@@ -132,7 +132,7 @@ fn join(
         grant,
         Grant {
             collection,
-            service_key: fixed(device.named(Name::Service)?)?,
+            service_key,
             scope: Scope::Pairing {
                 attempt: grant,
                 expires,
@@ -176,8 +176,8 @@ pub(super) fn added_device<'a>(
 
 pub(super) fn pending(tx: &mut impl Transaction, collection: Hash, now: u64) -> Result<Vec<u8>> {
     unfenced(tx, &collection)?;
-    match tx.pending_join()? {
-        Some(join) if join.collection == collection && now < join.expires => {
+    match live_file_join(tx, &collection, now)? {
+        Some(join) => {
             encode(17, |out| out.bytes(&join.grant))
         }
         _ => Ok(vec![0xf6]),
@@ -191,23 +191,131 @@ pub(super) fn cancel(
     now: u64,
 ) -> Result<Vec<u8>> {
     unfenced(tx, &collection)?;
-    let pending = tx.pending_join()?.ok_or(Error::Refused)?;
-    if pending.collection != collection || pending.grant != attempt {
+    let active = active_pairing(tx, &collection, now)?.map(|pairing| pairing.attempt());
+    if active != Some(attempt) {
         return Err(Error::Refused);
     }
-    let mut relay = super::live_relay(tx, &collection, &attempt, now)?;
-    relay.expires = now;
-    relay.messages.clear();
-    tx.save_relay(collection, relay)?;
-    tx.set_pending_join(None)?;
+    super::live_relay(tx, &collection, &attempt, now)?;
+    end_pairing(tx, collection, now, None)?;
     Ok(vec![0xf6])
 }
 
 /// Step 2 must name the exact descriptor bound to the join grant.
-pub(super) fn check_hello(join: &PendingJoin, message: &[u8]) -> Result<()> {
+pub(super) fn check_hello(descriptor: &[u8], message: &[u8]) -> Result<()> {
     let hello = codec().decode(Form::PairingHello, message)?;
-    if hello.field(0)?.uint()? != 2 || hello.field(2)?.encoded() != join.descriptor {
+    if hello.field(0)?.uint()? != 2 || hello.field(2)?.encoded() != descriptor {
         return Err(Error::Refused);
+    }
+    Ok(())
+}
+
+pub(super) struct Join {
+    pub attempt: Id,
+    pub descriptor: Vec<u8>,
+    grant: Id,
+}
+
+fn live_file_join(
+    tx: &mut impl Transaction,
+    collection: &Hash,
+    now: u64,
+) -> Result<Option<PendingJoin>> {
+    Ok(tx.pending_join()?.filter(|join| {
+        &join.collection == collection && join.expires > now
+    }))
+}
+
+pub(super) enum ActivePairing {
+    File(PendingJoin),
+    Code(Rendezvous),
+}
+
+impl ActivePairing {
+    fn attempt(&self) -> Id {
+        match self {
+            Self::File(join) => join.grant,
+            Self::Code(row) => row.attempt,
+        }
+    }
+
+    fn into_join(self) -> Option<Join> {
+        let attempt = self.attempt();
+        match self {
+            Self::File(join) => Some(Join {
+                attempt,
+                grant: join.grant,
+                descriptor: join.descriptor,
+            }),
+            Self::Code(row) => row.joiner.map(|joiner| Join {
+                attempt,
+                grant: joiner.grant,
+                descriptor: joiner.descriptor,
+            }),
+        }
+    }
+}
+
+pub(super) fn active_pairing(
+    tx: &mut impl Transaction,
+    collection: &Hash,
+    now: u64,
+) -> Result<Option<ActivePairing>> {
+    match tx.rendezvous(collection)?.filter(|row| row.expires > now) {
+        Some(row) => Ok(Some(ActivePairing::Code(row))),
+        None => Ok(live_file_join(tx, collection, now)?.map(ActivePairing::File)),
+    }
+}
+
+pub(super) fn join_for(tx: &mut impl Transaction, collection: &Hash, now: u64) -> Result<Option<Join>> {
+    Ok(active_pairing(tx, collection, now)?.and_then(ActivePairing::into_join))
+}
+
+pub(super) fn ordinary_device(device: crate::wire::View<'_>) -> Result<(Id, [u8; 65])> {
+    if device.named(Name::Role)?.uint()? != 2 {
+        return Err(Error::Invalid);
+    }
+    Ok((fixed(device.named(Name::Id)?)?, fixed(device.named(Name::Service)?)?))
+}
+
+pub(super) struct Promotion {
+    grant: Id,
+    device: Id,
+}
+
+/// All terminal paths close routing, the relay and unpromoted grants together.
+/// A promoted grant keeps any challenge the joining Newt already obtained.
+pub(super) fn end_pairing(
+    tx: &mut impl Transaction,
+    collection: Hash,
+    now: u64,
+    promotion: Option<Promotion>,
+) -> Result<()> {
+    let promoted = if let Some(promotion) = promotion {
+        tx.activate_join_grant(&promotion.grant, promotion.device)?;
+        Some(promotion.grant)
+    } else {
+        None
+    };
+    let rendezvous = tx.rendezvous(&collection)?;
+    let pending = tx.pending_join()?.filter(|join| join.collection == collection);
+    let code_grant = rendezvous.as_ref().and_then(|row| row.joiner.as_ref()).map(|join| join.grant);
+    let file_grant = pending.as_ref().map(|join| join.grant);
+    for grant in [code_grant, file_grant].into_iter().flatten() {
+        if Some(grant) != promoted {
+            tx.expire_pairing_grant(&grant)?;
+            tx.save_challenge(grant, None)?;
+        }
+    }
+    if rendezvous.is_some() {
+        tx.delete_rendezvous(&collection)?;
+    }
+    if pending.is_some() {
+        tx.set_pending_join(None)?;
+    }
+    if let Some(mut relay) = tx.relay(&collection)? {
+        relay.expires = now;
+        relay.messages.clear();
+        tx.save_relay(collection, relay)?;
     }
     Ok(())
 }
@@ -220,12 +328,9 @@ pub(super) fn promotion(
     previous: &VerifiedRoster,
     next: &VerifiedRoster,
     now: u64,
-) -> Result<Option<(Id, Id)>> {
+) -> Result<Option<Promotion>> {
     let at = next.checkpoint();
-    let Some(join) = tx
-        .pending_join()?
-        .filter(|join| join.collection == at.collection)
-    else {
+    let Some(join) = join_for(tx, &at.collection, now)? else {
         return Ok(None);
     };
     let lists =
@@ -233,12 +338,7 @@ pub(super) fn promotion(
     if !lists(next)? || lists(previous)? {
         return Ok(None);
     }
-    if now >= join.expires {
-        // Once the pending join expires, let the authority's staged add land
-        // without activating the expired pairing grant.
-        return Ok(None);
-    }
-    let relay = super::live_relay(tx, &at.collection, &join.grant, now)?;
+    let relay = super::live_relay(tx, &at.collection, &join.attempt, now)?;
     let evidence = relay.messages.get(10).ok_or(Error::Refused)?;
     if evidence.len() > MAX_RELAY_MESSAGE {
         return Err(Error::Refused);
@@ -293,5 +393,77 @@ pub(super) fn promotion(
         return Err(Error::Refused);
     }
     let device = codec().decode(Form::Device, &join.descriptor)?;
-    Ok(Some((join.grant, fixed(device.named(Name::Id)?)?)))
+    Ok(Some(Promotion {
+        grant: join.grant,
+        device: fixed(device.named(Name::Id)?)?,
+    }))
+}
+
+impl<S: Storage, E: Entropy> Hub<S, E> {
+    /// Startup policy. None keeps public enrollment off. Capacity counts every
+    /// retained collection, including fenced collections; it is not a quota
+    /// on existing readers' signed requests.
+    pub fn set_enrollment_capacity(&mut self, capacity: Option<usize>) {
+        self.enrollment_capacity = capacity;
+    }
+
+    pub(super) fn enroll_first(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let capacity = self.enrollment_capacity.ok_or(Error::EnrollmentPaused)?;
+        let mut input = Decoder::new(bytes);
+        if input.array(2)? != 2 {
+            return Err(Error::Invalid);
+        }
+        let start = input.remaining();
+        if input.array(2)? != 2 {
+            return Err(Error::Invalid);
+        }
+        let grant = *input.fixed::<16>()?;
+        let genesis = codec().take(Form::Genesis, &mut input)?;
+        let request = &start[..start.len() - input.remaining().len()];
+        let signature = *input.fixed::<64>()?;
+        if grant == [0; 16] || !input.remaining().is_empty() {
+            return Err(Error::Invalid);
+        }
+        let initial = initial_grant(genesis.encoded())?;
+        let collection = initial.collection;
+        // No grant exists yet to hold a challenge. A deterministic possession
+        // proof binds the entire immutable enrollment to this origin and route.
+        // Replays can only recover this exact grant, never add another device.
+        let proof = super::service_proof(
+            &self.origin,
+            &grant,
+            &collection,
+            super::Operation::SetupPublicFirst,
+            &[0; 32],
+            &sha256(request),
+        )?;
+        if !super::p256_prehash(&initial.service_key, &sha256(&proof), &signature) {
+            return Err(Error::Refused);
+        }
+        self.storage.transaction(|tx| {
+            if let Some(existing) = tx.grant(&grant)? {
+                if existing != initial {
+                    return Err(Error::Refused);
+                }
+                // Exact retries do not consume capacity, but cannot revive a
+                // retired device or bypass an operational collection fence.
+                super::check_not_retired(tx, &existing)?;
+                unfenced(tx, &collection)?;
+                let stored = tx.collection(&collection)?.ok_or(Error::Refused)?;
+                if stored.genesis != genesis.encoded() {
+                    return Err(Error::Refused);
+                }
+            } else {
+                if tx.collection(&collection)?.is_some() {
+                    return Err(Error::Refused);
+                }
+                if tx.collection_count()? >= capacity {
+                    return Err(Error::EnrollmentCapacity);
+                }
+                save_bootstrap(tx, grant, genesis.encoded(), initial)?;
+                tx.manage_setup(collection)?;
+            }
+            encode(34, |out| out.bytes(&collection))
+        })
+    }
 }

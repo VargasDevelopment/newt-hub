@@ -7,99 +7,21 @@ use std::{fmt, fs, io, path::Path, time::Duration};
 use newt_hub_protocol::hub::{
     Error, Hash, Id, Result,
     storage::{
-        Challenge, Collection, Cutover, Grant, Invite, PendingJoin, Receipt, ReceiptKey, Record, Relay,
+        Challenge, Collection, Cutover, Grant, Invite, ManifestEntry, PendingJoin, Receipt, ReceiptKey, Record, Relay, Rendezvous, RendezvousJoiner,
         Scope, Source, Storage, Transaction,
     },
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
-const SCHEMA_VERSION: i64 = 6;
+mod downgrade;
+mod schema;
+pub use downgrade::downgrade_v6;
+
+use schema::VERSION as SCHEMA_VERSION;
 // "NHUB": marks the file as a Hub database before anything changes it.
 const APPLICATION_ID: i64 = 0x4e48_5542;
 // Matches the core's per-collection receipt bound.
 const MAX_RECEIPTS: i64 = 256;
-
-const SCHEMA: &str = "
--- The one origin every stored grant, challenge and receipt belongs to.
-CREATE TABLE hub (origin TEXT NOT NULL) STRICT;
-CREATE TABLE collections (
-    id BLOB PRIMARY KEY, genesis BLOB NOT NULL, fenced INTEGER NOT NULL
-) STRICT;
-CREATE TABLE successors (
-    collection BLOB NOT NULL, position INTEGER NOT NULL, bytes BLOB NOT NULL,
-    PRIMARY KEY (collection, position)
-) STRICT;
--- A pairing grant has an expiry; a device grant has none.
-CREATE TABLE grants (
-    id BLOB PRIMARY KEY, collection BLOB NOT NULL, service_key BLOB NOT NULL,
-    scope BLOB NOT NULL, expires INTEGER
-) STRICT;
-CREATE TABLE challenges (
-    grant_id BLOB PRIMARY KEY, nonce BLOB NOT NULL, expires INTEGER NOT NULL
-) STRICT;
--- Each wrap is kept under the successor head that issued it, until a later
--- head stops carrying it.
-CREATE TABLE wraps (
-    collection BLOB NOT NULL, issuing BLOB NOT NULL, recipient BLOB NOT NULL,
-    bytes BLOB NOT NULL,
-    PRIMARY KEY (collection, issuing, recipient)
-) STRICT;
-CREATE TABLE relays (
-    collection BLOB PRIMARY KEY, attempt BLOB NOT NULL, expires INTEGER NOT NULL
-) STRICT;
-CREATE TABLE relay_messages (
-    collection BLOB NOT NULL, step INTEGER NOT NULL, message BLOB NOT NULL,
-    PRIMARY KEY (collection, step)
-) STRICT;
-CREATE TABLE records (
-    collection BLOB NOT NULL, book BLOB NOT NULL, revision INTEGER NOT NULL,
-    digest BLOB NOT NULL, envelope BLOB NOT NULL,
-    PRIMARY KEY (collection, book)
-) STRICT;
-CREATE TABLE receipts (
-    grant_id BLOB NOT NULL, operation INTEGER NOT NULL, request BLOB NOT NULL,
-    collection BLOB NOT NULL, epoch INTEGER NOT NULL, outcome INTEGER NOT NULL,
-    identity BLOB, expires INTEGER NOT NULL,
-    PRIMARY KEY (grant_id, operation, request)
-) STRICT;
-CREATE INDEX receipts_by_collection ON receipts (collection, expires);
-";
-
-const SETUP_SCHEMA: &str = "
-CREATE TABLE setup_invite (
-    slot INTEGER PRIMARY KEY CHECK (slot = 0), digest BLOB NOT NULL,
-    collection BLOB, expires INTEGER NOT NULL
-) STRICT;
-CREATE TABLE pending_join (
-    slot INTEGER PRIMARY KEY CHECK (slot = 0), collection BLOB NOT NULL,
-    grant_id BLOB NOT NULL, expires INTEGER NOT NULL, descriptor BLOB NOT NULL
-) STRICT;
-CREATE TABLE setup_managed (
-    collection BLOB PRIMARY KEY
-) STRICT;
-";
-
-const CUTOVER_SCHEMA: &str = "
-CREATE TABLE cutovers (
-    collection BLOB PRIMARY KEY, intent BLOB NOT NULL, core BLOB NOT NULL
-) STRICT;
-CREATE TABLE retired_devices (
-    collection BLOB NOT NULL, device BLOB NOT NULL, PRIMARY KEY (collection, device)
-) STRICT;
-CREATE TABLE staged_records (
-    collection BLOB NOT NULL, book BLOB NOT NULL, revision INTEGER NOT NULL,
-    digest BLOB NOT NULL, envelope BLOB NOT NULL, PRIMARY KEY (collection, book)
-) STRICT;
-";
-
-const SETUP_JOIN_HISTORY_SCHEMA: &str = "
-CREATE TABLE setup_joins (
-    collection BLOB NOT NULL, descriptor BLOB NOT NULL,
-    PRIMARY KEY (collection, descriptor)
-) STRICT;
-INSERT OR IGNORE INTO setup_joins (collection, descriptor)
-SELECT collection, descriptor FROM pending_join;
-";
 
 pub struct SqliteStorage {
     connection: Connection,
@@ -209,27 +131,17 @@ impl SqliteStorage {
         let setup = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let new = check(&setup, origin)?;
         let version = setup.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        if version == 7 {
+            // The standalone Merkle branch also used v7. Only the pairing
+            // branch used this table and the operation IDs carried into v8.
+            setup.prepare("SELECT code FROM pairing_rendezvous")?;
+        }
+        schema::migrate(&setup, version, SCHEMA_VERSION)?;
         if new {
-            setup.execute_batch(SCHEMA)?;
             setup.execute("INSERT INTO hub (origin) VALUES (?1)", [origin])?;
             setup.pragma_update(None, "application_id", APPLICATION_ID)?;
         }
-        if version < 3 {
-            setup.execute_batch(SETUP_SCHEMA)?;
-        }
-        if version < 4 {
-            setup.execute_batch(CUTOVER_SCHEMA)?;
-        }
-        if version < 5 {
-            setup.execute_batch(SETUP_JOIN_HISTORY_SCHEMA)?;
-        }
-        if version < 6 {
-            // An existing fence has no begin challenge saved. Give it its
-            // intent digest as the identifier so it can also be abandoned.
-            setup.execute_batch(
-                "ALTER TABLE cutovers ADD COLUMN fence BLOB;
-                 UPDATE cutovers SET fence = intent;",
-            )?;
+        if version < SCHEMA_VERSION {
             setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         setup.commit()?;
@@ -310,7 +222,39 @@ fn uint(value: i64) -> Result<u64> {
     u64::try_from(value).map_err(|_| Error::Storage)
 }
 
+impl SqliteTx<'_> {
+    fn find_rendezvous(
+        &self,
+        sql: &str,
+        key: &dyn rusqlite::ToSql,
+    ) -> Result<Option<Rendezvous>> {
+        self.0
+            .query_row(sql, [key], |row| {
+                Ok(Rendezvous {
+                    collection: row.get(0)?,
+                    attempt: row.get(1)?,
+                    code: row.get(2)?,
+                    expires: u64::try_from(row.get::<_, i64>(3)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    joiner: match row.get(4)? {
+                        Some(grant) => Some(RendezvousJoiner {
+                            grant,
+                            descriptor: row.get(5)?,
+                        }),
+                        None => None,
+                    },
+                })
+            })
+            .optional()
+            .map_err(storage)
+    }
+}
+
 impl Transaction for SqliteTx<'_> {
+    fn collection_count(&mut self) -> Result<usize> {
+        let count: i64 = self.0.query_row("SELECT count(*) FROM collections", [], |row| row.get(0)).map_err(storage)?;
+        usize::try_from(count).map_err(|_| Error::Storage)
+    }
+
     fn setup_collection(&mut self) -> Result<Option<Hash>> {
         let mut stmt = self
             .0
@@ -410,6 +354,61 @@ impl Transaction for SqliteTx<'_> {
                 .execute("DELETE FROM pending_join WHERE slot = 0", [])
                 .map_err(storage)?;
         }
+        Ok(())
+    }
+
+    fn rendezvous(&mut self, collection: &Hash) -> Result<Option<Rendezvous>> {
+        self.find_rendezvous(
+            "SELECT collection, attempt, code, expires, grant_id, descriptor
+             FROM pairing_rendezvous WHERE collection = ?1",
+            collection,
+        )
+    }
+
+    fn rendezvous_by_code(&mut self, code: u32) -> Result<Option<Rendezvous>> {
+        self.find_rendezvous(
+            "SELECT collection, attempt, code, expires, grant_id, descriptor
+             FROM pairing_rendezvous WHERE code = ?1",
+            &code,
+        )
+    }
+
+    fn save_rendezvous(&mut self, row: Rendezvous) -> Result<()> {
+        let (grant, descriptor) = match row.joiner {
+            Some(joiner) => (Some(joiner.grant), Some(joiner.descriptor)),
+            None => (None, None),
+        };
+        self.0
+            .execute(
+                "INSERT INTO pairing_rendezvous (collection, attempt, code, expires, grant_id, descriptor)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(collection) DO UPDATE SET attempt = excluded.attempt,
+                    code = excluded.code, expires = excluded.expires,
+                    grant_id = excluded.grant_id, descriptor = excluded.descriptor",
+                params![row.collection, row.attempt, row.code, int(row.expires)?, grant, descriptor],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn delete_rendezvous(&mut self, collection: &Hash) -> Result<()> {
+        self.0
+            .execute("DELETE FROM pairing_rendezvous WHERE collection = ?1", [collection])
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn prune_rendezvous(&mut self, now: u64) -> Result<()> {
+        self.0
+            .execute("DELETE FROM pairing_rendezvous WHERE expires <= ?1", [int(now)?])
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn expire_pairing_grant(&mut self, id: &Id) -> Result<()> {
+        self.0
+            .execute("UPDATE grants SET expires = 0 WHERE id = ?1 AND expires IS NOT NULL", [id])
+            .map_err(storage)?;
         Ok(())
     }
 
@@ -769,20 +768,54 @@ impl Transaction for SqliteTx<'_> {
 
     fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>> {
         self.0.query_row(
-            "SELECT intent, core, fence FROM cutovers WHERE collection = ?1", [collection],
-            |row| Ok(Cutover { intent: row.get(0)?, core: row.get(1)?, fence: row.get(2)? }),
+            "SELECT intent, core, fence, source_count, inventory_root FROM cutovers WHERE collection = ?1",
+            [collection],
+            |row| Ok(Cutover {
+                intent: row.get(0)?, core: row.get(1)?, fence: row.get(2)?,
+                inventory: match row.get::<_, Option<u32>>(3)? {
+                    Some(count) => Some(newt_hub_protocol::merkle::Root { count, hash: row.get(4)? }),
+                    None => None,
+                },
+            }),
         ).optional().map_err(storage)
     }
 
     fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()> {
         if let Some(row) = cutover {
             self.0.execute(
-                "INSERT INTO cutovers (collection, intent, core, fence) VALUES (?1, ?2, ?3, ?4)",
-                params![collection, row.intent, row.core, row.fence],
+                "INSERT INTO cutovers (collection, intent, core, fence, source_count, inventory_root)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![collection, row.intent, row.core, row.fence,
+                        row.inventory.map(|root| root.count), row.inventory.map(|root| root.hash)],
             ).map_err(storage)?;
         } else {
             self.0.execute("DELETE FROM staged_records WHERE collection = ?1", [collection]).map_err(storage)?;
             self.0.execute("DELETE FROM cutovers WHERE collection = ?1", [collection]).map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    fn manifest(&mut self, collection: &Hash, version: u64) -> Result<Vec<ManifestEntry>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT book, source_rev, source_digest, replacement_digest
+             FROM manifest_rows WHERE collection = ?1 AND version = ?2 ORDER BY idx",
+        ).map_err(storage)?;
+        statement.query_map(params![collection, i64::try_from(version).map_err(|_| Error::Storage)?], |row| Ok(ManifestEntry {
+            source: Source { book: row.get(0)?, revision: row.get(1)?, digest: row.get(2)? },
+            replacement: row.get(3)?,
+        })).and_then(Iterator::collect).map_err(storage)
+    }
+
+    fn save_manifest(&mut self, collection: Hash, version: u64, rows: Vec<ManifestEntry>) -> Result<()> {
+        let version = i64::try_from(version).map_err(|_| Error::Storage)?;
+        let mut insert = self.0.prepare_cached(
+            "INSERT INTO manifest_rows
+             (collection, version, idx, book, source_rev, source_digest, replacement_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        ).map_err(storage)?;
+        for (index, entry) in rows.into_iter().enumerate() {
+            insert.execute(params![collection, version, index as u32, entry.source.book,
+                entry.source.revision, entry.source.digest, entry.replacement]).map_err(storage)?;
         }
         Ok(())
     }

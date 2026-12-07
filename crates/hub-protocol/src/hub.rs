@@ -4,7 +4,9 @@
 
 pub mod client;
 mod cutover;
+mod merkle;
 pub mod pairing;
+mod rendezvous;
 mod request;
 mod roster_cache;
 mod setup;
@@ -35,7 +37,7 @@ pub const MAX_BODY: usize = 64 * 1024;
 pub const CHALLENGE_TTL: u64 = 60;
 pub const RELAY_TTL: u64 = 10 * 60;
 const RECEIPT_TTL: u64 = 24 * 60 * 60;
-const MAX_RECORDS: usize = crate::wire::MAX_ROTATION_ROWS;
+pub const MAX_RECORDS: u32 = 4_096;
 use crate::client::pairing::LAST_STEP as RELAY_STEPS;
 pub use crate::client::pairing::MAX_MESSAGE as MAX_RELAY_MESSAGE;
 
@@ -46,6 +48,8 @@ pub enum Error {
     Invalid,
     Refused,
     Overloaded,
+    EnrollmentCapacity,
+    EnrollmentPaused,
     Entropy,
     Storage,
 }
@@ -100,6 +104,8 @@ pub struct Hub<S, E> {
     storage: S,
     entropy: E,
     rosters: RosterCache,
+    enrollment_capacity: Option<usize>,
+    max_records: u32,
 }
 
 impl<S: Storage, E: Entropy> Hub<S, E> {
@@ -112,7 +118,14 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             storage,
             entropy,
             rosters: RosterCache::default(),
+            enrollment_capacity: None,
+            max_records: MAX_RECORDS,
         })
+    }
+
+    pub fn with_max_records(mut self, max_records: core::num::NonZeroU32) -> Self {
+        self.max_records = max_records.get();
+        self
     }
 
     /// Trusted provisioning boundary until setup lands. Never route it.
@@ -204,8 +217,14 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         if body.len() > MAX_BODY {
             return Err(Error::Invalid);
         }
+        if operation == Operation::SetupPublicFirst {
+            return self.enroll_first(body);
+        }
         if matches!(operation, Operation::SetupFirst | Operation::SetupJoin) {
             return self.redeem(operation == Operation::SetupFirst, body, now);
+        }
+        if operation == Operation::PairingRedeem {
+            return self.redeem_code(body, now);
         }
         if operation == Operation::Challenge {
             return self.handle_challenge(body, now, |_| true);
@@ -213,6 +232,8 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         let signed = Signed::decode(operation, body)?;
         let origin = self.origin.as_str();
         let rosters = &mut self.rosters;
+        let max_records = self.max_records;
+        let entropy = &mut self.entropy;
         let mut observed = RequestReport::default();
         let result = self.storage.transaction(|tx| {
             let grant = tx.grant(&signed.grant)?.ok_or(Error::Refused)?;
@@ -241,7 +262,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 request,
             };
             // A refusal after a valid proof still commits the consumed challenge.
-            match serve(tx, rosters, origin, now, key, &grant, signed, &mut observed) {
+            match serve(tx, rosters, origin, now, key, &grant, signed, &mut observed, entropy, max_records) {
                 Err(Error::Refused) => Ok(Err(Error::Refused)),
                 result => result.map(Ok),
             }
@@ -294,6 +315,9 @@ fn save_grant<E: Entropy>(
 ) -> Result<Id> {
     let mut id = [0; 16];
     entropy.fill(&mut id)?;
+    if id == [0; 16] || matches!(scope, Scope::Pairing { attempt, .. } if id == attempt) {
+        return Err(Error::Entropy);
+    }
     tx.save_grant(
         id,
         Grant {
@@ -353,7 +377,10 @@ fn access<'a>(
             if expires <= now {
                 return Err(Error::Refused);
             }
-            live_relay(tx, &grant.collection, &attempt, now)?;
+            let relay = live_relay(tx, &grant.collection, &attempt, now)?;
+            if relay.expires != expires {
+                return Err(Error::Refused);
+            }
             Ok(Access::Pairing(attempt))
         }
     }
@@ -376,6 +403,8 @@ fn serve(
     grant: &Grant,
     signed: Signed<'_>,
     report: &mut RequestReport,
+    entropy: &mut impl Entropy,
+    max_records: u32,
 ) -> Result<Vec<u8>> {
     let access = access(tx, rosters, grant, now)?;
     if let Access::Device { device, .. } = &access {
@@ -407,10 +436,20 @@ fn serve(
                 message,
             },
         ) => {
-            if collection.fenced || (!authority && tx.setup_managed(&grant.collection)?) {
+            if collection.fenced
+                || (!authority
+                    && (tx.setup_managed(&grant.collection)?
+                        || matches!(
+                            setup::active_pairing(tx, &grant.collection, now)?,
+                            Some(setup::ActivePairing::Code(_))
+                        )))
+            {
                 return Err(Error::Refused);
             }
             relay(tx, grant.collection, false, attempt, step, message, now)
+        }
+        (Access::Device { authority: true, .. }, Request::PairingOpen) => {
+            rendezvous::open(tx, entropy, grant.collection, now)
         }
         (
             Access::Device {
@@ -443,6 +482,7 @@ fn serve(
             authority,
             collection: &collection,
             chain,
+            max_records,
         }
         .dispatch(tx, request, report),
     }
@@ -481,18 +521,17 @@ fn relay(
     };
     if joiner
         && step == 2
-        && let Some(pending) = tx
-            .pending_join()?
-            .filter(|join| join.collection == collection && join.grant == attempt)
+        && let Some(join) = setup::join_for(tx, &collection, now)?
+            .filter(|join| join.attempt == attempt)
     {
-        setup::check_hello(&pending, message)?;
+        setup::check_hello(&join.descriptor, message)?;
     }
     if step.is_multiple_of(2) != joiner {
         return Err(Error::Refused);
     }
     let mut relay = match tx.relay(&collection)?.filter(|relay| relay.expires > now) {
         Some(relay) if relay.attempt == attempt => relay,
-        None if step == 1 => Relay {
+        None if step == 1 && !tx.setup_managed(&collection)? => Relay {
             attempt,
             expires: now.checked_add(RELAY_TTL).ok_or(Error::Invalid)?,
             messages: Vec::new(),
@@ -521,6 +560,7 @@ struct Context<'a> {
     authority: bool,
     collection: &'a Collection,
     chain: &'a [VerifiedRoster],
+    max_records: u32,
 }
 
 impl Context<'_> {
@@ -534,6 +574,7 @@ impl Context<'_> {
         let current = head.checkpoint();
         match request {
             Request::Relay { .. }
+            | Request::PairingOpen
             | Request::PairingPending
             | Request::PairingCancel(_)
             | Request::SetupReconcile => Err(Error::Refused),
@@ -681,9 +722,8 @@ impl Context<'_> {
                     None
                 };
                 self.publish(tx, head, &state, signed, wraps, false)?;
-                if let Some((grant, device)) = promotion {
-                    tx.activate_join_grant(&grant, device)?;
-                    tx.set_pending_join(None)?;
+                if let Some(promotion) = promotion {
+                    setup::end_pairing(tx, self.scope, self.now, Some(promotion))?;
                 }
                 if let Some(descriptor) = added {
                     tx.clear_setup_join(&self.scope, descriptor)?;
@@ -691,7 +731,17 @@ impl Context<'_> {
                 self.remember(tx, current.epoch, Some(next.head))
             }
             Request::CutoverBegin(intent, signature, max_sources) =>
-                self.cutover_begin(tx, head, intent, &signature, max_sources),
+                self.cutover_begin(tx, head, intent, &signature, Some(max_sources)),
+            Request::CutoverBeginMerkle(intent, signature) =>
+                self.cutover_begin(tx, head, intent, &signature, None),
+            Request::CutoverReadBatch(fence, start, count) =>
+                self.cutover_read_batch(tx, current, fence, start, count),
+            Request::CutoverStageBatch(fence, envelopes) =>
+                self.cutover_stage_batch(tx, current, fence, &envelopes),
+            Request::ManifestPage(head, start, count) =>
+                self.manifest_page(tx, &head, start, count),
+            Request::ManifestProof(head, book) =>
+                self.manifest_proof(tx, &head, &book),
             Request::CutoverStage(intent, envelope) => self.cutover_stage(tx, current, &intent, envelope),
             Request::CutoverCommit(intent, signed, wraps) => self.cutover_commit(tx, head, &intent, signed, wraps),
             Request::CutoverAbort(intent, fence, signature) =>
@@ -807,7 +857,7 @@ impl Context<'_> {
             }
             None => {
                 let creates = base.is_none() && predecessor.is_null() && revision == 1;
-                if creates && tx.record_count(&collection)? >= MAX_RECORDS {
+                if creates && tx.record_count(&collection)? >= self.max_records as usize {
                     return Err(Error::Refused);
                 }
                 creates

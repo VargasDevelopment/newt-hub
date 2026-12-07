@@ -20,6 +20,21 @@ pub struct PendingJoin {
     pub descriptor: Vec<u8>,
 }
 
+#[derive(Clone)]
+pub struct Rendezvous {
+    pub collection: Hash,
+    pub attempt: Id,
+    pub expires: u64,
+    pub code: u32,
+    pub joiner: Option<RendezvousJoiner>,
+}
+
+#[derive(Clone)]
+pub struct RendezvousJoiner {
+    pub grant: Id,
+    pub descriptor: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collection {
     pub genesis: Vec<u8>,
@@ -70,9 +85,17 @@ pub struct Cutover {
     pub intent: Hash,
     pub core: Hash,
     pub fence: Hash,
+    pub inventory: Option<crate::merkle::Root>,
 }
 
 pub use crate::client::cutover::Source;
+
+/// Drop rows are deferred; every persisted row has a live replacement.
+#[derive(Clone, Copy)]
+pub struct ManifestEntry {
+    pub source: Source,
+    pub replacement: Hash,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReceiptKey {
@@ -104,12 +127,20 @@ pub trait Storage {
 }
 
 pub trait Transaction {
+    /// All retained collections count, including fenced ones.
+    fn collection_count(&mut self) -> Result<usize>;
     /// The private setup command serves one collection per Hub database.
     fn setup_collection(&mut self) -> Result<Option<Hash>>;
     fn invite(&mut self) -> Result<Option<Invite>>;
     fn set_invite(&mut self, invite: Option<Invite>) -> Result<()>;
     fn pending_join(&mut self) -> Result<Option<PendingJoin>>;
     fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()>;
+    fn rendezvous(&mut self, collection: &Hash) -> Result<Option<Rendezvous>>;
+    fn rendezvous_by_code(&mut self, code: u32) -> Result<Option<Rendezvous>>;
+    fn save_rendezvous(&mut self, rendezvous: Rendezvous) -> Result<()>;
+    fn delete_rendezvous(&mut self, collection: &Hash) -> Result<()>;
+    fn prune_rendezvous(&mut self, now: u64) -> Result<()>;
+    fn expire_pairing_grant(&mut self, id: &Id) -> Result<()>;
     fn record_setup_join(&mut self, collection: Hash, descriptor: Vec<u8>) -> Result<()>;
     fn has_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<bool>;
     fn clear_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<()>;
@@ -156,6 +187,8 @@ pub trait Transaction {
     fn inventory(&mut self, collection: &Hash) -> Result<Vec<Source>>;
     fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>>;
     fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()>;
+    fn manifest(&mut self, collection: &Hash, version: u64) -> Result<Vec<ManifestEntry>>;
+    fn save_manifest(&mut self, collection: Hash, version: u64, rows: Vec<ManifestEntry>) -> Result<()>;
     fn retired(&mut self, collection: &Hash, device: &Id) -> Result<bool>;
     fn retire(&mut self, collection: Hash, device: Id) -> Result<()>;
     fn staged_record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>>;
@@ -171,6 +204,7 @@ pub trait Transaction {
 pub struct MemoryStorage {
     invite: Option<Invite>,
     pending: Option<PendingJoin>,
+    rendezvous: BTreeMap<Hash, Rendezvous>,
     setup_joins: BTreeSet<(Hash, Vec<u8>)>,
     setup_managed: BTreeSet<Hash>,
     collections: BTreeMap<Hash, Collection>,
@@ -183,6 +217,7 @@ pub struct MemoryStorage {
     cutovers: BTreeMap<Hash, Cutover>,
     retired: BTreeSet<(Hash, Id)>,
     staged: BTreeMap<(Hash, Id), Record>,
+    manifests: BTreeMap<(Hash, u64), Vec<ManifestEntry>>,
 }
 
 impl Storage for MemoryStorage {
@@ -197,6 +232,10 @@ impl Storage for MemoryStorage {
 }
 
 impl Transaction for MemoryStorage {
+    fn collection_count(&mut self) -> Result<usize> {
+        Ok(self.collections.len())
+    }
+
     fn setup_collection(&mut self) -> Result<Option<Hash>> {
         if self.collections.len() > 1 {
             return Err(Error::Refused);
@@ -219,6 +258,38 @@ impl Transaction for MemoryStorage {
 
     fn set_pending_join(&mut self, pending: Option<PendingJoin>) -> Result<()> {
         self.pending = pending;
+        Ok(())
+    }
+
+    fn rendezvous(&mut self, collection: &Hash) -> Result<Option<Rendezvous>> {
+        Ok(self.rendezvous.get(collection).cloned())
+    }
+
+    fn rendezvous_by_code(&mut self, code: u32) -> Result<Option<Rendezvous>> {
+        Ok(self.rendezvous.values().find(|row| row.code == code).cloned())
+    }
+
+    fn save_rendezvous(&mut self, rendezvous: Rendezvous) -> Result<()> {
+        self.rendezvous.insert(rendezvous.collection, rendezvous);
+        Ok(())
+    }
+
+    fn delete_rendezvous(&mut self, collection: &Hash) -> Result<()> {
+        self.rendezvous.remove(collection);
+        Ok(())
+    }
+
+    fn prune_rendezvous(&mut self, now: u64) -> Result<()> {
+        self.rendezvous.retain(|_, row| row.expires > now);
+        Ok(())
+    }
+
+    fn expire_pairing_grant(&mut self, id: &Id) -> Result<()> {
+        if let Some(grant) = self.grants.get_mut(id)
+            && let Scope::Pairing { expires, .. } = &mut grant.scope
+        {
+            *expires = 0;
+        }
         Ok(())
     }
 
@@ -371,6 +442,15 @@ impl Transaction for MemoryStorage {
             self.cutovers.remove(&collection);
             self.staged.retain(|(scope, _), _| *scope != collection);
         }
+        Ok(())
+    }
+
+    fn manifest(&mut self, collection: &Hash, version: u64) -> Result<Vec<ManifestEntry>> {
+        Ok(self.manifests.get(&(*collection, version)).cloned().unwrap_or_default())
+    }
+
+    fn save_manifest(&mut self, collection: Hash, version: u64, rows: Vec<ManifestEntry>) -> Result<()> {
+        self.manifests.insert((collection, version), rows);
         Ok(())
     }
 

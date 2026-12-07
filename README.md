@@ -182,3 +182,31 @@ The server tests run `tools/dev-tls.sh` and so need the `openssl` CLI.
 
 The private managed profile has separate [founder deployment](docs/FOUNDER-DEPLOY.md)
 and [operator instructions](docs/HUB-OPERATIONS.md).
+
+## Private file-free enrollment
+
+The server defaults to refusing file-free enrollment. Set
+`HUB_ENROLLMENT_CAPACITY` to an unsigned collection count in the server process
+environment and restart to enable it (`0` admits no new collections). Unset it
+to disable it. The existing `pause-enrollment` control also pauses this endpoint;
+closing enrollment leaves existing signed sync and reconciliation working.
+The cap counts all retained collections, including fenced ones, so fencing
+never silently frees enrollment space. Count, collection, grant and setup
+membership are committed in one SQLite immediate transaction. Private local
+operator provisioning remains an explicit bypass of public enrollment policy.
+Multiple processes with inconsistent capacities are unsupported: use the
+existing one-instance-per-database deployment model.
+
+The [integration contract](docs/PROTOCOL.md#file-free-first-reader-enrollment-private-default-off)
+contains the proof, response and durability requirements. No setup file is
+needed for a first reader using this endpoint. The existing setup-file path
+remains available. The [second-reader rendezvous](docs/PROTOCOL.md#file-free-second-reader-pairing)
+uses the same pairing relay and signed roster without a setup file.
+
+Synthetic tests and their negative controls run entirely against temporary
+SQLite databases and loopback TLS:
+
+```sh
+CARGO_HOME="$PWD/.cargo-home" cargo test --locked --offline --all-features --test enrollment
+python3 tools/test-enrollment-controls.py
+```
