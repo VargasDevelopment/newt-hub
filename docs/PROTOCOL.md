@@ -520,12 +520,11 @@ of 3 per client IP (IPv6 /64) and 8 globally, with one attempt restored every
 Use the verified proxy's client address when available, otherwise the TCP
 peer. Open and redeem honor the existing enrollment pause.
 
-SQLite v7 adds only `pairing_rendezvous`. Startup migrates v6 atomically and
-keeps the existing collections, grants, records and setup tables. Expired
-rendezvous rows are pruned when opening a code. The offline
-`newt-hub downgrade-v6 DATABASE` command removes the rendezvous table and
-returns the version to 6 in one transaction. It checks the full schema and
-SQLite integrity before committing. Existing device grants and records
-survive. Unpromoted grants retain their original attempt scope and expiry.
-Outstanding six-digit codes are discarded. See the
-[offline rollback procedure](../deploy/ROLLBACK.md).
+SQLite v8 combines the rendezvous table with Merkle inventory and manifest
+storage. Startup migrates production v6 and pairing-only v7 in one transaction,
+preserving collections, grants, records and setup state. The offline
+`newt-hub downgrade-v6 DATABASE` command checks the schema and integrity before
+removing the new storage in one transaction. Active file-free pairing, a pending
+or committed Merkle cutover, or a collection above the v6 inline cutover limit
+blocks downgrade. Expired codes are discarded. Unpromoted grants retain their
+original attempt scope and expiry. See the [offline rollback procedure](../deploy/ROLLBACK.md).

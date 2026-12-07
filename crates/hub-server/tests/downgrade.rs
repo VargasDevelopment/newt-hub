@@ -141,6 +141,26 @@ fn refuses_state_that_v6_cannot_preserve() {
 }
 
 #[test]
+fn refuses_collection_above_the_v6_record_limit() {
+    let dir = Scratch::new();
+    let path = dir.0.join("oversized.sqlite");
+    hub(&path);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE seq(n) AS (
+             VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 201
+         )
+         INSERT INTO records SELECT x'aa', CAST(n AS BLOB), 1, x'cc', x'dd' FROM seq;",
+    ).unwrap();
+    drop(db);
+    refused(&path, "v6 inline cutover limit");
+    let db = Connection::open(&path).unwrap();
+    db.execute("DELETE FROM records WHERE book = CAST(201 AS BLOB)", []).unwrap();
+    drop(db);
+    assert!(downgrade(&path).status.success());
+}
+
+#[test]
 fn refuses_non_unified_versions_even_with_unified_schema() {
     let dir = Scratch::new();
     for version in [5, 6, 7, 9] {

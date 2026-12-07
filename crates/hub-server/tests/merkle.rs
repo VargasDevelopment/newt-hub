@@ -5,7 +5,7 @@ use std::{net::Ipv4Addr, path::Path};
 
 use newt_hub_protocol::{
     Encoder,
-    client::{Body, Read, Service, cutover, merkle as wire},
+    client::{Body, Read, Service, cutover, merkle as wire, pairing::{Opened, redeem_code}},
     crypto::{NetworkEntropy, TryCryptoRng, TryRng, sha256},
     hub::{
         MAX_BODY, MAX_RECORDS, Operation,
@@ -478,7 +478,20 @@ fn invalid_batch_and_root_leave_live_places_intact_and_abort_releases_staging() 
     let mut net = local.transport();
     let attempt = Attempt::new(&local.parent, B);
     let collection = attempt.at.collection;
+    let opened = main.call(&mut net, Operation::PairingOpen, &[0x80]).unwrap();
+    let code = Opened::decode(&opened).unwrap().code;
     let (fence, root) = attempt.begin(&main, &mut net, &local.grants[0]);
+    assert_eq!(
+        main.call(&mut net, Operation::PairingOpen, &[0x80]),
+        Err(Error::Refused),
+    );
+    let mut redeem = [0; 512];
+    let redeem = redeem_code(code, &third_device(), &mut redeem).unwrap();
+    assert_eq!(
+        net.send(Operation::PairingRedeem.suffix(), &["application/cbor"], redeem.to_vec())
+            .unwrap().0,
+        403,
+    );
     assert_eq!(
         target.call(
             &mut net,

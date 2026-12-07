@@ -150,7 +150,7 @@ environment before restoring a previous deployment.
 For a same-schema failure, stop promotions and redeploy the previous known-good
 GitHub SHA on the existing volume, or use Railway's retained successful
 deployment after comparing settings. Keep the volume attached and verify
-sync, mode, and backup after recovery. For SQLite v7 to v6, follow the
+sync, mode, and backup after recovery. For SQLite v8 to v6, follow the
 [offline rollback procedure](../deploy/ROLLBACK.md) after deployment approval.
 For other incompatible migrations, fix forward or follow a separately reviewed
 offline recovery plan. A database restore can lose writes since the snapshot

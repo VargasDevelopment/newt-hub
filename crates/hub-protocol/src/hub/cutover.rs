@@ -96,7 +96,11 @@ impl Context<'_> {
             None if !self.collection.fenced => {
                 let target = head.removal_target(&core, &mut [0; 2048]).ok_or(Error::Refused)?;
                 let inventory = if max_sources.is_none() {
-                    Some(super::merkle::inventory_root(&tx.inventory(&self.scope)?)?)
+                    let sources = tx.inventory(&self.scope)?;
+                    if sources.iter().any(|source| source.revision == u32::MAX) {
+                        return Err(Error::Refused);
+                    }
+                    Some(super::merkle::inventory_root(&sources)?)
                 } else {
                     None
                 };

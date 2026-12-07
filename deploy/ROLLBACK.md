@@ -21,7 +21,8 @@
 
    The command requires exclusive SQLite access and refuses an unexpected
    version, schema, rollback journal or failed integrity check. Active file-free
-   pairing, pending Merkle cutovers and committed Merkle rotations block rollback.
+   pairing, pending Merkle cutovers, committed Merkle rotations and collections
+   above 200 live records block rollback.
    A committed Merkle rotation requires a Hub version that supports its roster and
    manifest. On failure,
    keep the Hub offline and investigate. Keep the database and any SQLite

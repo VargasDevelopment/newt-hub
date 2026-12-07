@@ -196,7 +196,7 @@ fn open_refuses_foreign_or_rebound_databases_unchanged() {
         "tagged",
         "PRAGMA application_id = 7; PRAGMA user_version = 1;",
     );
-    for (name, version) in [("older", 1), ("future", 8)] {
+    for (name, version) in [("older", 1), ("future", 9)] {
         setup(
             name,
             &format!(
@@ -666,7 +666,7 @@ fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
         .unwrap();
     assert!(current_mode.eq_ignore_ascii_case("wal"), "{current_mode}");
     let current_before = logical_snapshot(&current_path);
-    assert_eq!(current_before.1, 7);
+    assert_eq!(current_before.1, 8);
     let collection_hex = hex(&collection);
 
     let err_col =

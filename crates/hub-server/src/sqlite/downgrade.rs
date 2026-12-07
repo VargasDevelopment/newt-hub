@@ -2,10 +2,7 @@ use std::{fs, io, path::Path, time::Duration};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, config::DbConfig};
 
-use super::{
-    APPLICATION_ID, CUTOVER_SCHEMA, FENCE_SCHEMA, MERKLE_SCHEMA, RENDEZVOUS_SCHEMA, SCHEMA, SCHEMA_VERSION,
-    SETUP_JOIN_HISTORY_SCHEMA, SETUP_SCHEMA,
-};
+use super::{APPLICATION_ID, SCHEMA_VERSION, schema::migrate};
 
 /// Remove the unified schema additions from a stopped Hub's database. Keep the
 /// database and its WAL together until the previous binary opens them.
@@ -44,18 +41,9 @@ pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let reference = Connection::open_in_memory()?;
-    for ddl in [
-        SCHEMA,
-        SETUP_SCHEMA,
-        CUTOVER_SCHEMA,
-        SETUP_JOIN_HISTORY_SCHEMA,
-        FENCE_SCHEMA,
-    ] {
-        reference.execute_batch(ddl)?;
-    }
+    migrate(&reference, 0, 6)?;
     let v6 = schema(&reference)?;
-    reference.execute_batch(RENDEZVOUS_SCHEMA)?;
-    reference.execute_batch(MERKLE_SCHEMA)?;
+    migrate(&reference, 6, SCHEMA_VERSION)?;
     if schema(&tx)? != schema(&reference)? {
         return Err("unexpected schema objects or definitions in unified database".into());
     }
@@ -79,6 +67,14 @@ pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     if merkle_state {
         return Err("Merkle cutover state prevents downgrade".into());
+    }
+    let oversized: bool = tx.query_one(
+        "SELECT EXISTS(SELECT 1 FROM records GROUP BY collection HAVING count(*) > ?1)",
+        [newt_hub_protocol::wire::MAX_ROTATION_ROWS as u32],
+        |row| row.get(0),
+    )?;
+    if oversized {
+        return Err("collection exceeds the v6 inline cutover limit".into());
     }
     tx.execute_batch(
         "DROP TABLE pairing_rendezvous;
