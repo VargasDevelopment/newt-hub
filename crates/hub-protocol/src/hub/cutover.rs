@@ -266,8 +266,8 @@ impl Context<'_> {
             if super::merkle::inventory_root(&sources)? != root {
                 return Err(Error::Storage);
             }
-            self.verify_carried_sources(tx, &at, &sources)?;
         }
+        self.verify_carried_sources(tx, &at, &sources)?;
         let replacements = self.replacements(tx, &cutover, &at, sources)?;
         let entries = replacements.iter().map(|(entry, _)| *entry);
         if cutover.inventory.is_some() {

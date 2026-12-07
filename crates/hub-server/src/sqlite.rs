@@ -808,10 +808,6 @@ impl Transaction for SqliteTx<'_> {
 
     fn save_manifest(&mut self, collection: Hash, version: u64, rows: Vec<ManifestEntry>) -> Result<()> {
         let version = i64::try_from(version).map_err(|_| Error::Storage)?;
-        self.0.execute(
-            "INSERT INTO manifest_versions VALUES (?1, ?2)",
-            params![collection, version],
-        ).map_err(storage)?;
         let mut insert = self.0.prepare_cached(
             "INSERT INTO manifest_rows
              (collection, version, idx, book, source_rev, source_digest, replacement_digest)

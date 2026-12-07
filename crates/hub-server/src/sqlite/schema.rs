@@ -102,10 +102,6 @@ const MERKLE_SCHEMA: &str = "
 ALTER TABLE cutovers ADD COLUMN inventory_root BLOB;
 ALTER TABLE cutovers ADD COLUMN source_count INTEGER
     CHECK ((inventory_root IS NULL) = (source_count IS NULL));
-CREATE TABLE manifest_versions (
-    collection BLOB NOT NULL, version INTEGER NOT NULL,
-    PRIMARY KEY (collection, version)
-) STRICT;
 CREATE TABLE manifest_rows (
     collection BLOB NOT NULL, version INTEGER NOT NULL, idx INTEGER NOT NULL,
     book BLOB NOT NULL, source_rev INTEGER NOT NULL, source_digest BLOB NOT NULL,

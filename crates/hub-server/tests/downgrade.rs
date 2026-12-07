@@ -84,10 +84,10 @@ fn preserves_every_v6_table_and_row() {
         INSERT INTO records VALUES (x'aa', x'33', 1, x'44', x'55');
         INSERT INTO pairing_rendezvous VALUES (x'aa', x'22', 123456, 600, x'02', x'ff');
     ").unwrap();
+    db.execute("UPDATE successors SET bytes = ?1", [support::fixture("first-add")]).unwrap();
     let mut expected = rows(&db);
     assert_eq!(expected.remove("pairing_rendezvous").unwrap().len(), 1);
     assert!(expected.remove("manifest_rows").unwrap().is_empty());
-    assert!(expected.remove("manifest_versions").unwrap().is_empty());
     for row in expected.get_mut("cutovers").unwrap() {
         row.truncate(4);
     }
@@ -126,9 +126,9 @@ fn refuses_state_that_v6_cannot_preserve() {
             "Merkle cutover state",
         ),
         (
-            "empty-rotation",
-            "INSERT INTO manifest_versions VALUES (x'aa', 1)",
-            "Merkle cutover state",
+            "unreadable-roster",
+            "INSERT INTO successors VALUES (x'aa', 1, x'ff')",
+            "invalid stored roster successor",
         ),
     ] {
         let path = dir.0.join(format!("{name}.sqlite"));

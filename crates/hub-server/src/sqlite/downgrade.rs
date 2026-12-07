@@ -1,5 +1,7 @@
 use std::{fs, io, path::Path, time::Duration};
 
+use newt_hub_protocol::{verify::p256_point, wire::{Codec, Form, V1Bounds}};
+
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, config::DbConfig};
 
 use super::{APPLICATION_ID, SCHEMA_VERSION, schema::migrate};
@@ -60,12 +62,11 @@ pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
     let merkle_state: bool = tx.query_one(
         "SELECT EXISTS(SELECT 1 FROM cutovers WHERE inventory_root IS NOT NULL)
-             OR EXISTS(SELECT 1 FROM manifest_versions)
              OR EXISTS(SELECT 1 FROM manifest_rows)",
         [],
         |row| row.get(0),
     )?;
-    if merkle_state {
+    if merkle_state || has_merkle_successor(&tx)? {
         return Err("Merkle cutover state prevents downgrade".into());
     }
     let oversized: bool = tx.query_one(
@@ -79,7 +80,6 @@ pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     tx.execute_batch(
         "DROP TABLE pairing_rendezvous;
          DROP TABLE manifest_rows;
-         DROP TABLE manifest_versions;
          ALTER TABLE cutovers DROP COLUMN source_count;
          ALTER TABLE cutovers DROP COLUMN inventory_root;
          PRAGMA user_version = 6;",
@@ -90,6 +90,25 @@ pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
     tx.commit()?;
     Ok(())
+}
+
+// Empty Merkle rotations still have a signed ManifestRoot in the roster.
+fn has_merkle_successor(connection: &Connection) -> Result<bool, Box<dyn std::error::Error>> {
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let mut statement = connection.prepare("SELECT bytes FROM successors")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let bytes: Vec<u8> = row.get(0)?;
+        let manifest = codec
+            .decode(Form::SignedSuccessor, &bytes)
+            .and_then(|signed| codec.decode(Form::SignedBody, signed.field(0)?.encoded()))
+            .and_then(|body| Ok(body.field(2)?))
+            .map_err(|_| "invalid stored roster successor")?;
+        if codec.decode(Form::ManifestRoot, manifest.encoded()).is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(PartialEq)]
