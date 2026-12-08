@@ -156,12 +156,13 @@ at 5 GB or 500,000 Class A operations. Avoid capacity decisions from the
 synthetic run alone.
 
 The app emits timestamp, a server-generated request ID, route class, HTTP
-status, duration, byte counts, coarse failure class, record outcome and
-verified client IP. Byte counts are null when unavailable. Record outcomes
-come from the authorized operation, including `found`, `absent`, `conflict`,
-`committed` and `receipt_replayed`. A failed transaction never emits
-`committed`. Queue saturation reports `overloaded`. Rate-limit blocks at
-Cloudflare never enter the app.
+status, duration, byte counts, coarse failure class, and record outcome. Raw
+client IP addresses are omitted from application logs across all routes. Byte
+counts are null when unavailable. Record outcomes come from the authorized
+operation, including `found`, `absent`, `conflict`, `committed` and
+`receipt_replayed`. A failed transaction never emits `committed`. Queue
+saturation reports `overloaded`. Rate-limit blocks at Cloudflare never enter
+the app.
 
 The optional `HUB_LOG_DEVICE_KEY` is a dedicated, deployment-specific
 32-byte random key encoded as 64 hexadecimal characters. Generate it with
@@ -179,9 +180,10 @@ justified security-case export has restricted access, an owner and an expiry.
 Self-hosters choose their own stdout sink, access and retention.
 
 The app trusts the configured forwarding header only when the socket peer
-matches a DNS address of the connector in the isolated Railway environment.
-A fresh lookup covers connector redeploys. Exercise protected-field canaries
-and confirm this peer match before a managed rollout.
+matches a DNS address of the connector in the isolated Railway environment, and
+uses it solely for in-memory admission and rate limiting (never serialized to
+application logs). A fresh lookup covers connector redeploys. Exercise
+protected-field canaries and confirm this peer match before a managed rollout.
 
 ## Rollback
 

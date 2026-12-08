@@ -540,8 +540,6 @@ async fn log_request(mut request: Request, next: Next) -> Response {
     let day = LogDay::from_time(time);
     request.extensions_mut().insert(day);
     let request_id = RequestId::generate();
-    let ip = request.extensions().get::<Peer>()
-        .and_then(|peer| peer.forwarded_ip(request.headers()));
     let response = next.run(request).await;
     let metrics = response
         .extensions()
@@ -554,7 +552,6 @@ async fn log_request(mut request: Request, next: Next) -> Response {
         time.unwrap_or_default().as_millis(),
         request_id,
         response.body().size_hint().exact(),
-        ip,
     ));
     response
 }
