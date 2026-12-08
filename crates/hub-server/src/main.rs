@@ -27,7 +27,8 @@ fn main() -> ExitCode {
         let Some(command) = args.next() else {
             eprintln!(
                 "usage: newt-hub control COMMAND DIRECTORY\n       \
-                 newt-hub control retire COLLECTION DEVICE DATABASE DIRECTORY"
+                 newt-hub control retire COLLECTION DEVICE DATABASE DIRECTORY\n       \
+                 newt-hub control retire-collection COLLECTION DATABASE DIRECTORY"
             );
             return ExitCode::from(2);
         };
@@ -43,6 +44,30 @@ fn main() -> ExitCode {
                 database.as_ref(),
                 &collection,
                 &device,
+            ) {
+                Ok(status) => {
+                    println!("{status}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("newt-hub control: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        if command == "retire-collection" {
+            let (Some(collection), Some(database), Some(directory), None) =
+                (args.next(), args.next(), args.next(), args.next())
+            else {
+                eprintln!(
+                    "usage: newt-hub control retire-collection COLLECTION DATABASE DIRECTORY"
+                );
+                return ExitCode::from(2);
+            };
+            return match newt_hub_server::retire_collection(
+                directory.as_ref(),
+                database.as_ref(),
+                &collection,
             ) {
                 Ok(status) => {
                     println!("{status}");

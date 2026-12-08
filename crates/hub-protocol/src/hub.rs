@@ -291,6 +291,9 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             if matches!(grant.scope, Scope::Pairing { expires, .. } if expires <= now) {
                 return Err(Error::Refused);
             }
+            if matches!(grant.scope, Scope::Pairing { .. }) {
+                unfenced(tx, &grant.collection)?;
+            }
             if !admit(id) {
                 return Err(Error::Overloaded);
             }
