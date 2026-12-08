@@ -78,6 +78,10 @@ fn request_logs_keep_only_allowlisted_fields_from_verified_ingress() {
     for (peer, path, client_ip, status) in [
         ("127.0.0.1", "record/read", "192.0.2.78", "400"),
         ("127.0.0.2", "record/read", "192.0.2.79", "400"),
+        ("127.0.0.2", "challenge", "192.0.2.81", "400"),
+        ("127.0.0.2", "record/cas", "192.0.2.82", "400"),
+        ("127.0.0.2", "roster/read", "192.0.2.83", "400"),
+        ("127.0.0.2", "pairing/redeem", "192.0.2.84", "400"),
         (
             "127.0.0.2",
             "canary-routing-id",
@@ -135,14 +139,29 @@ fn request_logs_keep_only_allowlisted_fields_from_verified_ingress() {
 
     let logs = fs::read_to_string(dir.0.join("stdout")).unwrap();
     let lines: Vec<_> = logs.lines().collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 7);
     assert!(!logs.contains("canary-"), "{logs}");
-    assert!(!logs.contains("192.0.2.78") && !logs.contains("192.0.2.80"));
-    assert!(lines[0].contains(r#""client_ip":null"#));
-    assert!(lines[1].contains(r#""client_ip":"192.0.2.79""#));
+    for forbidden in [
+        "client_ip",
+        "127.0.0.1",
+        "127.0.0.2",
+        "192.0.2.78",
+        "192.0.2.79",
+        "192.0.2.80",
+        "192.0.2.81",
+        "192.0.2.82",
+        "192.0.2.83",
+        "192.0.2.84",
+    ] {
+        assert!(!logs.contains(forbidden), "unexpected {forbidden} in {logs}");
+    }
     assert!(lines[1].contains(r#""operation":"record/read","status":400"#));
     assert!(lines[1].contains(r#""request_bytes":16,"response_bytes":0,"event":"invalid""#));
-    assert!(lines[2].contains(r#""operation":"other","status":404"#));
+    assert!(lines[2].contains(r#""operation":"challenge","status":400"#));
+    assert!(lines[3].contains(r#""operation":"record/cas","status":400"#));
+    assert!(lines[4].contains(r#""operation":"roster/read","status":400"#));
+    assert!(lines[5].contains(r#""operation":"pairing/redeem","status":400"#));
+    assert!(lines[6].contains(r#""operation":"other","status":404"#));
     for line in lines {
         hex_field(line, "request_id");
         assert_eq!(field(line, "device_pseudonym"), "null", "{line}");
