@@ -30,7 +30,10 @@ A fenced, well-formed POST gets 503 and a `fenced` event. If the command or the
 expected fence cannot be verified, keep the service offline using Railway
 deployment controls. `resume-sync` allows existing sync with setup still
 paused. `open` also allows private setup. After a security incident the
-founder authorizes either reopening command.
+founder authorizes either reopening command. `mark-restored-closed` drains
+active work, writes `closed`, and persists `/data/control/restored-closed` so
+`resume-sync` and `open` fail with permission denied and `Mode::read` stays
+`closed` even if `mode` is overwritten.
 
 ## Enrollment and record capacity
 
@@ -232,13 +235,20 @@ deploy/backup.sh drill backups/synthetic/YYYY-MM-DD.sqlite.age \
 
 Because age encrypts to a public recipient without authenticating the sender,
 pass the exact ciphertext `sha256` from the `backup_ok` log event for the
-expected deployment and backup run. The drill refuses any downloaded object
+expected deployment and backup run. Note that `backup_exists` (HTTP 412 under
+`If-None-Match: *`) confirms that the current UTC day's object was already
+present and preserved, not that a fresh snapshot was uploaded; verify fresh
+backup generation either on a new UTC day (observing a new `backup_ok` event
+with `object` and `sha256`) or against a clean disposable synthetic prefix
+without relaxing `If-None-Match: *`. The drill refuses any downloaded object
 whose SHA-256 differs from `<expected-sha256>` before decrypting, then
 verifies age decryption, SQLite integrity, Hub application ID and origin
-binding before publishing a new output file. A digest mismatch, wrong key,
-wrong origin, corrupt input or existing destination fails. Measure elapsed time
-and check the snapshot date. Keep controlled temporary artifacts only for
-the drill. Keep the decryption identity off Railway.
+binding before publishing a new output file. For `backups/live/*`, the drill
+also writes a sibling `<output>.restored-closed` (`0600`) marker alongside the
+decrypted file. A digest mismatch, wrong key, wrong origin, corrupt input or
+existing destination fails. Measure elapsed time and check the snapshot date.
+Keep controlled temporary artifacts only for the drill. Keep the decryption
+identity off Railway.
 
 Use the following offline procedure to install an already verified synthetic
 copy. For a live incident, the Lead can use step 1 to keep the original
@@ -280,7 +290,13 @@ service offline and the drill above to prepare a copy for the founder.
    and redeploy. Verify closed mode on boot, run `resume-sync`, then run the
    signed probe and verify the expected synthetic position. Suspend if either
    check fails.
-5. Keep restored live data closed. Live reopening requires the independently
+5. Keep restored live data closed. Before placing any restored live snapshot
+   under `/data`, run `newt-hub control mark-restored-closed /data/control`
+   (which persists `/data/control/restored-closed` alongside `closed` mode).
+   While `/data/control/restored-closed` is present, `deploy/start-hub.sh`
+   keeps a `HUB_DATASET=live` container in offline maintenance, `newt-hub`
+   refuses `resume-sync` and `open`, and the control fence stays `closed` even
+   if `mode` is overwritten. Live reopening requires the independently
    retained suppression evidence in [SPEC-REF-1](PROTOCOL.md#spec-ref-1--storage-and-supervised-restore),
    which this deployment profile does not provide. The founder decides the
    next step, such as a fresh live dataset and re-enrollment.

@@ -73,8 +73,25 @@ restore() (
        $(sqlite3 -batch -bail -readonly "$work/hub.sqlite" 'PRAGMA application_id;') == 1313363266 &&
        $(sqlite3 -batch -bail -readonly "$work/hub.sqlite" 'SELECT origin FROM hub;') == "${HUB_ORIGIN:?}" ]] || exit 1
     # Refuse to overwrite any existing file. Publish only after the expected
-    # ciphertext digest, decryption and all SQLite checks pass.
-    ln -T -- "$work/hub.sqlite" "$output"
+    # ciphertext digest, decryption and all SQLite checks pass. Live restores
+    # also publish a sibling closed-mode latch so they cannot be reopened
+    # without independently retained suppression evidence.
+    if [[ -e $output || -L $output ]]; then
+        exit 1
+    fi
+    if [[ $object == backups/live/* ]]; then
+        if [[ -e "${output}.restored-closed" || -L "${output}.restored-closed" ]]; then
+            exit 1
+        fi
+        printf 'restored-closed\n' > "$work/restored-closed"
+        ln -T -- "$work/restored-closed" "${output}.restored-closed"
+    fi
+    if ! ln -T -- "$work/hub.sqlite" "$output"; then
+        if [[ $object == backups/live/* ]]; then
+            rm -f -- "${output}.restored-closed"
+        fi
+        exit 1
+    fi
 )
 
 daily() (
