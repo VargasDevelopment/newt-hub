@@ -12,11 +12,22 @@ use newt_hub_protocol::hub::{Hash, Hub, Id, RetireError};
 
 use crate::{SystemEntropy, sqlite::SqliteStorage};
 
+const RESTORED_CLOSED: &str = "restored-closed";
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Mode {
     Closed,
     SyncOnly,
     Open,
+}
+
+fn is_restored_closed(directory: &Path) -> bool {
+    match fs::symlink_metadata(directory.join(RESTORED_CLOSED)) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        // Fail closed if the latch path cannot be inspected.
+        Err(_) => true,
+    }
 }
 
 impl Mode {
@@ -29,6 +40,9 @@ impl Mode {
     }
 
     fn read(directory: &Path) -> Self {
+        if is_restored_closed(directory) {
+            return Self::Closed;
+        }
         let mut bytes = Vec::new();
         if File::open(directory.join("mode"))
             .and_then(|file| file.take(16).read_to_end(&mut bytes))
@@ -68,30 +82,10 @@ fn open_directory(directory: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
-/// The directory must already exist on durable local storage. Replacing
-/// the mode file leaves the directory's lock inode stable across commands.
-pub fn control(directory: &Path, command: &str) -> io::Result<&'static str> {
-    let lock = open_directory(directory)?;
-    if command == "status" {
-        return Ok(Mode::read(directory).label());
-    }
-    lock.lock()?;
-    let current = Mode::read(directory);
-    let next = match command {
-        "suspend-sync" => Mode::Closed,
-        "pause-enrollment" if current == Mode::Closed => Mode::Closed,
-        "pause-enrollment" | "resume-sync" => Mode::SyncOnly,
-        "open" => Mode::Open,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unknown control command",
-            ));
-        }
-    };
-    let temporary = directory.join("mode.next");
+fn write_atomic(directory: &Path, lock: &File, name: &str, content: &str) -> io::Result<()> {
+    let temporary = directory.join(format!("{name}.next"));
     // A crashed command may leave its temporary file. The lock excludes
-    // another writer and readers use only the published mode.
+    // another writer and readers use only the published file.
     match fs::remove_file(&temporary) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -102,11 +96,57 @@ pub fn control(directory: &Path, command: &str) -> io::Result<&'static str> {
         .create_new(true)
         .mode(0o600)
         .open(&temporary)?;
-    writeln!(file, "{}", next.label())?;
+    writeln!(file, "{content}")?;
     file.sync_all()?;
-    fs::rename(&temporary, directory.join("mode"))?;
+    fs::rename(&temporary, directory.join(name))?;
     lock.sync_all()?;
-    lock.unlock()?;
+    Ok(())
+}
+
+/// The directory must already exist on durable local storage. Replacing
+/// the mode file leaves the directory's lock inode stable across commands.
+pub fn control(directory: &Path, command: &str) -> io::Result<&'static str> {
+    let lock = open_directory(directory)?;
+    if command == "status" {
+        return Ok(Mode::read(directory).label());
+    }
+    lock.lock()?;
+    let result = control_locked(directory, &lock, command);
+    let unlock = lock.unlock();
+    let mode = result?;
+    unlock?;
+    Ok(mode)
+}
+
+fn control_locked(directory: &Path, lock: &File, command: &str) -> io::Result<&'static str> {
+    if command == "mark-restored-closed" {
+        // Persist the latch first so a crash before mode update still fails closed.
+        write_atomic(directory, lock, RESTORED_CLOSED, RESTORED_CLOSED)?;
+        write_atomic(directory, lock, "mode", Mode::Closed.label())?;
+        return Ok(Mode::Closed.label());
+    }
+    let latched = is_restored_closed(directory);
+    let current = Mode::read(directory);
+    let next = match command {
+        "suspend-sync" => Mode::Closed,
+        "pause-enrollment" if current == Mode::Closed => Mode::Closed,
+        "pause-enrollment" => Mode::SyncOnly,
+        "resume-sync" | "open" if latched => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "restored live snapshot is latched closed; refusing to reopen without suppression evidence",
+            ));
+        }
+        "resume-sync" => Mode::SyncOnly,
+        "open" => Mode::Open,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown control command",
+            ));
+        }
+    };
+    write_atomic(directory, lock, "mode", next.label())?;
     Ok(next.label())
 }
 
@@ -266,5 +306,62 @@ mod tests {
         assert!(parse_hex::<2>("+100", "id").is_err());
         assert!(parse_hex::<2>("0aff00", "id").is_err());
         assert!(parse_hex::<2>("0afg", "id").is_err());
+    }
+
+    #[test]
+    fn mark_restored_closed_drains_active_work_and_blocks_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "newt-hub-restored-latch-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        control(&path, "open").unwrap();
+        let (entered, active) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let (completed, latched) = mpsc::channel();
+        thread::scope(|workers| {
+            let directory = &path;
+            let work = workers.spawn(move || {
+                guarded(Some(directory), Mode::SyncOnly, || {
+                    entered.send(()).unwrap();
+                    hold.recv().unwrap();
+                })
+            });
+            active.recv().unwrap();
+            let operator = workers.spawn(move || {
+                completed
+                    .send(control(directory, "mark-restored-closed").unwrap())
+                    .unwrap();
+            });
+            let early = latched.recv_timeout(Duration::from_millis(50));
+            release.send(()).unwrap();
+            assert_eq!(work.join().unwrap(), Some(()));
+            operator.join().unwrap();
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(latched.recv().unwrap(), "closed");
+        });
+        assert!(path.join(RESTORED_CLOSED).is_file());
+        assert_eq!(control(&path, "status").unwrap(), "closed");
+        assert_eq!(control(&path, "mark-restored-closed").unwrap(), "closed");
+        assert_eq!(control(&path, "suspend-sync").unwrap(), "closed");
+        assert_eq!(control(&path, "pause-enrollment").unwrap(), "closed");
+        assert_eq!(
+            control(&path, "resume-sync").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            control(&path, "open").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Even if the mode file is overwritten directly, the latch keeps the fence closed.
+        fs::write(path.join("mode"), b"open\n").unwrap();
+        assert_eq!(control(&path, "status").unwrap(), "closed");
+        assert_eq!(guarded(Some(&path), Mode::SyncOnly, || ()), None);
+        assert_eq!(
+            control(&path, "resume-sync").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::remove_dir_all(path).unwrap();
     }
 }

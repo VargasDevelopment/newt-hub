@@ -64,8 +64,8 @@ printf '%s\n' 'PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
     CREATE TABLE collections (id BLOB);
     CREATE TABLE marker (value TEXT); INSERT INTO marker VALUES ("synthetic-canary");' >&8
 for _ in {1..100}; do
-    if [[ $(sqlite3 -batch -readonly /data/synthetic/hub.sqlite \
-        'SELECT value FROM marker;' 2>/dev/null) == synthetic-canary ]]; then break; fi
+    if [[ $(sqlite3 -batch -readonly -cmd '.timeout 5000' /data/synthetic/hub.sqlite \
+        'SELECT value FROM marker;' 2>/dev/null || true) == synthetic-canary ]]; then break; fi
     sleep 0.01
 done
 [[ -s /data/synthetic/hub.sqlite-wal ]]
@@ -74,8 +74,8 @@ backup.sh once
 [[ ! -e /data/synthetic/backup-day && ! -e "$TEST_R2_OBJECT" ]]
 printf '%s\n' "INSERT INTO collections VALUES (x'01');" >&8
 for _ in {1..100}; do
-    if [[ $(sqlite3 -batch -readonly /data/synthetic/hub.sqlite \
-        'SELECT count(*) FROM collections;') == 1 ]]; then break; fi
+    if [[ $(sqlite3 -batch -readonly -cmd '.timeout 5000' /data/synthetic/hub.sqlite \
+        'SELECT count(*) FROM collections;' 2>/dev/null || true) == 1 ]]; then break; fi
     sleep 0.01
 done
 if TEST_REJECT_UPLOAD=yes backup.sh once; then exit 1; fi
@@ -121,8 +121,40 @@ if HUB_ORIGIN=https://unrelated.example.com backup.sh drill "$object" "$workspac
 [[ ! -e "$work_db" ]]
 backup.sh drill "$object" "$workspace/identity" "$work_db" "$expected_sha256"
 [[ $(sqlite3 -batch -bail -readonly "$work_db" 'SELECT value FROM marker;') == synthetic-canary ]]
+[[ ! -e "${work_db}.restored-closed" ]]
 if backup.sh drill "$object" "$workspace/identity" "$work_db" "$expected_sha256"; then exit 1; fi
+# Restoring a live snapshot must publish a sibling closed-mode latch alongside the DB.
+live_object="backups/live/$(cat /data/synthetic/backup-day).sqlite.age"
+live_db="$workspace/live-restored.sqlite"
+backup.sh drill "$live_object" "$workspace/identity" "$live_db" "$expected_sha256"
+[[ $(sqlite3 -batch -bail -readonly "$live_db" 'SELECT value FROM marker;') == synthetic-canary ]]
+[[ -f "${live_db}.restored-closed" && $(cat "${live_db}.restored-closed") == restored-closed ]]
+[[ $(stat -c %a "${live_db}.restored-closed") == 600 ]]
+if backup.sh drill "$live_object" "$workspace/identity" "$live_db" "$expected_sha256"; then exit 1; fi
+# Refuse to publish a live restore if only the sibling latch path already exists.
+preexisting_latch="$workspace/preexisting-live.sqlite"
+: > "${preexisting_latch}.restored-closed"
+if backup.sh drill "$live_object" "$workspace/identity" "$preexisting_latch" "$expected_sha256"; then exit 1; fi
+[[ ! -e "$preexisting_latch" ]]
 truncate -s -1 "$TEST_R2_OBJECT"
 if backup.sh drill "$object" "$workspace/identity" "$workspace/corrupt.sqlite" "$expected_sha256"; then exit 1; fi
 [[ ! -e "$workspace/corrupt.sqlite" ]]
+
+# Verify start-hub.sh keeps HUB_DATASET=live in offline maintenance when latched closed.
+install -d -m 0700 /data/control
+[[ $(newt-hub control mark-restored-closed /data/control) == closed ]]
+if newt-hub control resume-sync /data/control 2>/dev/null; then exit 1; fi
+if newt-hub control open /data/control 2>/dev/null; then exit 1; fi
+offline_log="$workspace/start-hub.log"
+HUB_DATASET=live /usr/local/bin/start-hub.sh > "$offline_log" 2>&1 &
+start_pid=$!
+for _ in {1..100}; do
+    if [[ -f /run/hub/offline ]]; then break; fi
+    sleep 0.05
+done
+[[ -f /run/hub/offline ]]
+grep -qx '{"event":"offline_maintenance","reason":"restored_closed"}' "$offline_log"
+kill "$start_pid" 2>/dev/null || true
+wait "$start_pid" 2>/dev/null || true
+
 echo 'PASS encrypted SQLite WAL backup and restore'

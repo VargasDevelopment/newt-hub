@@ -18,6 +18,11 @@ if [[ -e /data/control/offline ]]; then
     echo '{"event":"offline_maintenance"}'
     exec sleep infinity
 fi
+if [[ "$HUB_DATASET" == live && ( -e /data/control/restored-closed || -L /data/control/restored-closed ) ]]; then
+    touch /run/hub/offline
+    echo '{"event":"offline_maintenance","reason":"restored_closed"}'
+    exec sleep infinity
+fi
 
 : "${HUB_ORIGIN:?set HUB_ORIGIN}" "${HUB_TUNNEL_HOST:?set HUB_TUNNEL_HOST}"
 : "${HUB_TLS_CERT_PEM:?set HUB_TLS_CERT_PEM}" "${HUB_TLS_KEY_PEM:?set HUB_TLS_KEY_PEM}"
