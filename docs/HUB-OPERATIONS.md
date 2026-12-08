@@ -99,14 +99,41 @@ If a protocol cutover is already fenced, the main Newt can sign
 resumes sync with the current key while keeping the target device retired.
 After the main Newt signs the successor, it must reconcile that exact commit.
 
-**Stolen main (authority) device or full key rotation:** `control retire`
-refuses to retire the collection authority (`refusing to retire the collection
-authority`), and reader Forget alone cannot re-bootstrap a new collection while
-the old collection remains in the private single-collection Hub database.
-Recover by moving the collection to a fresh server dataset:
+**Stolen main (authority) device or full collection retirement (shared infrastructure):**
+`control retire` refuses to retire a single collection authority (`refusing to
+retire the collection authority`), because removing the authority requires
+retiring the whole collection. On shared multi-collection infrastructure, use
+`control retire-collection` so the compromised collection is cut off
+immediately without interrupting unrelated readers on the same Hub:
+
+```sh
+railway ssh --service hub-server -- \
+  newt-hub control retire-collection <collection-hex> \
+  /data/live/hub.sqlite /data/control
+```
+
+The command acquires the exclusive control-directory lock (draining in-flight
+worker operations while leaving the control mode unchanged), requires the
+current schema version (never creating or migrating the database), retires the
+authority and every member device of `<collection-hex>`, fences the collection,
+and clears any active cutover, invite, rendezvous, pending join or relay for
+that collection. Once it prints `retired`, every route for that collection
+(challenges, sync reads/writes, roster operations, cutover, pairing and setup
+replays) returns HTTP 403, while unrelated collections continue syncing
+uninterrupted. The command is idempotent if repeated and leaves unknown
+collections unchanged.
+
+To recover after per-collection retirement, the affected reader Forgets the
+old collection on each remaining honest Newt and enrolls a fresh collection
+(new genesis keypair and collection ID); the retired collection remains
+tombstoned so its old grants and ID cannot be resurrected.
+
+**Emergency instance-wide shutdown / single-collection dataset reset:** Only
+when a single-collection private deployment must be wiped or an incident
+affects the entire instance:
 
 1. Run `newt-hub control suspend-sync /data/control` and verify `status` is
-   `closed` so the stolen main device is cut off immediately.
+   `closed` so all devices are cut off immediately.
 2. Enter offline maintenance (`/data/control/offline`, `sync -f /data/control`,
    redeploy, wait for the previous deployment to show `REMOVED`, confirm
    `/run/hub/offline` and `closed`).

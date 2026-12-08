@@ -66,6 +66,64 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             Err(_) => Err(refusal.unwrap_or(RetireError::Storage)),
         }
     }
+
+    /// Local operator only. Retire an entire collection (its authority and all
+    /// member devices) for per-collection stolen-main containment on shared
+    /// infrastructure, without interrupting unrelated collections. Fences the
+    /// collection, clears any active cutover, invite or pairing state, and
+    /// rolls back on every refusal; idempotent when repeated.
+    pub fn retire_collection(
+        &mut self,
+        collection: Hash,
+    ) -> core::result::Result<bool, RetireError> {
+        let mut refusal = None;
+        let result = self.storage.transaction(|tx| {
+            let Some(mut stored) = tx.collection(&collection)? else {
+                refusal = Some(RetireError::UnknownCollection);
+                return Err(Error::Refused);
+            };
+            let chain = verify_chain(&collection, &stored)?;
+            let head = chain.last().ok_or(Error::Storage)?;
+            let mut changed = !stored.fenced;
+            for &device in head.device_ids() {
+                if !tx.retired(&collection, &device)? {
+                    changed = true;
+                }
+                retire(tx, collection, device)?;
+            }
+            if !stored.fenced {
+                stored.fenced = true;
+                tx.save_collection(collection, stored)?;
+            }
+            if tx.cutover(&collection)?.is_some() {
+                changed = true;
+                tx.save_cutover(collection, None)?;
+            }
+            if tx
+                .invite()?
+                .is_some_and(|invite| invite.collection == Some(collection))
+            {
+                changed = true;
+                tx.set_invite(None)?;
+            }
+            if tx.rendezvous(&collection)?.is_some()
+                || tx
+                    .pending_join()?
+                    .is_some_and(|join| join.collection == collection)
+                || tx
+                    .relay(&collection)?
+                    .is_some_and(|relay| relay.expires != 0 || !relay.messages.is_empty())
+            {
+                changed = true;
+            }
+            super::setup::end_pairing(tx, collection, 0, None)?;
+            Ok(changed)
+        });
+        match result {
+            Ok(changed) => Ok(changed),
+            Err(_) => Err(refusal.unwrap_or(RetireError::Storage)),
+        }
+    }
 }
 
 impl Context<'_> {

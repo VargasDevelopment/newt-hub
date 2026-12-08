@@ -169,6 +169,40 @@ pub fn retire(
     Ok(status)
 }
 
+/// Retire an entire collection (authority and all member devices) inside the
+/// exclusive control fence, leaving the control mode and unrelated collections
+/// untouched.
+pub fn retire_collection(
+    directory: &Path,
+    database: &Path,
+    collection: &str,
+) -> io::Result<&'static str> {
+    let collection = parse_hex::<32>(collection, "collection")?;
+    let lock = open_directory(directory)?;
+    lock.lock()?;
+    let result = retire_collection_locked(database, collection);
+    let unlock = lock.unlock();
+    let status = result?;
+    unlock?;
+    Ok(status)
+}
+
+fn retire_collection_locked(database: &Path, collection: Hash) -> io::Result<&'static str> {
+    let (store, origin) = SqliteStorage::open_existing(database)
+        .map_err(|error| io::Error::other(format!("database: {error}")))?;
+    let mut hub = Hub::new(&origin, store, SystemEntropy)
+        .map_err(|_| io::Error::other("database origin is invalid"))?;
+    match hub.retire_collection(collection) {
+        Ok(_) => Ok("retired"),
+        Err(RetireError::UnknownCollection) => {
+            Err(io::Error::new(io::ErrorKind::NotFound, "unknown collection"))
+        }
+        Err(RetireError::UnknownDevice | RetireError::Authority | RetireError::Storage) => {
+            Err(io::Error::other("storage error"))
+        }
+    }
+}
+
 fn retire_locked(database: &Path, collection: Hash, device: Id) -> io::Result<&'static str> {
     let (store, origin) = SqliteStorage::open_existing(database)
         .map_err(|error| io::Error::other(format!("database: {error}")))?;
@@ -362,6 +396,45 @@ mod tests {
             control(&path, "resume-sync").unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn retire_collection_waits_for_the_active_operation() {
+        let path = std::env::temp_dir().join(format!(
+            "newt-hub-retire-collection-fence-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        let db = path.join("hub.sqlite");
+        drop(SqliteStorage::open(&db, "https://hub.example.com").unwrap());
+        control(&path, "open").unwrap();
+        let (entered, active) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let (completed, finished) = mpsc::channel();
+        thread::scope(|workers| {
+            let directory = &path;
+            let database = &db;
+            let work = workers.spawn(move || {
+                guarded(Some(directory), Mode::SyncOnly, || {
+                    entered.send(()).unwrap();
+                    hold.recv().unwrap();
+                })
+            });
+            active.recv().unwrap();
+            let operator = workers.spawn(move || {
+                let err = retire_collection(directory, database, &"11".repeat(32)).unwrap_err();
+                completed.send(err.kind()).unwrap();
+            });
+            let early = finished.recv_timeout(Duration::from_millis(50));
+            release.send(()).unwrap();
+            assert_eq!(work.join().unwrap(), Some(()));
+            operator.join().unwrap();
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(finished.recv().unwrap(), io::ErrorKind::NotFound);
+        });
+        assert_eq!(control(&path, "status").unwrap(), "open");
         fs::remove_dir_all(path).unwrap();
     }
 }
