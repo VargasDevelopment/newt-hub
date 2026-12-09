@@ -65,7 +65,10 @@ impl VerifiedRoster {
     /// Return the exact core digest and a conservative admission bound for
     /// the device's body buffer. Each row reserves its widest v1 revision.
     pub fn removal_capacity(
-        &self, removed: &Id, max_body: usize, work: &mut [u8],
+        &self,
+        removed: &Id,
+        max_body: usize,
+        work: &mut [u8],
     ) -> Result<([u8; 32], u8)> {
         let core = self.remove_core(removed, work)?;
         let recipients = self.device_count - 1 + usize::from(self.recovery.is_some());

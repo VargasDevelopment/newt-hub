@@ -431,7 +431,12 @@ impl EpochKeys {
         if !Self::replaces(credentials, &keys) {
             return Err(Error::Mismatch);
         }
-        Ok(Self { previous, checkpoint, device: credentials.device, keys })
+        Ok(Self {
+            previous,
+            checkpoint,
+            device: credentials.device,
+            keys,
+        })
     }
 
     pub fn checkpoint(&self) -> crate::roster::Checkpoint {
@@ -449,7 +454,8 @@ impl EpochKeys {
     }
 
     pub(super) fn apply(self, credentials: &mut super::credentials::DeviceCredentials) -> bool {
-        if credentials.checkpoint != self.previous || credentials.device != self.device
+        if credentials.checkpoint != self.previous
+            || credentials.device != self.device
             || !Self::replaces(credentials, &self.keys)
         {
             return false;

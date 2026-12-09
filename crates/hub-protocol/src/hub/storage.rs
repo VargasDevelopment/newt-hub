@@ -188,7 +188,12 @@ pub trait Transaction {
     fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>>;
     fn save_cutover(&mut self, collection: Hash, cutover: Option<Cutover>) -> Result<()>;
     fn manifest(&mut self, collection: &Hash, version: u64) -> Result<Vec<ManifestEntry>>;
-    fn save_manifest(&mut self, collection: Hash, version: u64, rows: Vec<ManifestEntry>) -> Result<()>;
+    fn save_manifest(
+        &mut self,
+        collection: Hash,
+        version: u64,
+        rows: Vec<ManifestEntry>,
+    ) -> Result<()>;
     fn retired(&mut self, collection: &Hash, device: &Id) -> Result<bool>;
     fn retire(&mut self, collection: Hash, device: Id) -> Result<()>;
     fn staged_record(&mut self, collection: &Hash, book: &Id) -> Result<Option<Record>>;
@@ -266,7 +271,11 @@ impl Transaction for MemoryStorage {
     }
 
     fn rendezvous_by_code(&mut self, code: u32) -> Result<Option<Rendezvous>> {
-        Ok(self.rendezvous.values().find(|row| row.code == code).cloned())
+        Ok(self
+            .rendezvous
+            .values()
+            .find(|row| row.code == code)
+            .cloned())
     }
 
     fn save_rendezvous(&mut self, rendezvous: Rendezvous) -> Result<()> {
@@ -299,7 +308,9 @@ impl Transaction for MemoryStorage {
     }
 
     fn has_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<bool> {
-        Ok(self.setup_joins.contains(&(*collection, descriptor.to_vec())))
+        Ok(self
+            .setup_joins
+            .contains(&(*collection, descriptor.to_vec())))
     }
 
     fn clear_setup_join(&mut self, collection: &Hash, descriptor: &[u8]) -> Result<()> {
@@ -426,8 +437,14 @@ impl Transaction for MemoryStorage {
     }
 
     fn inventory(&mut self, collection: &Hash) -> Result<Vec<Source>> {
-        Ok(self.records.range((*collection, [0; 16])..=(*collection, [255; 16]))
-            .map(|((_, book), record)| Source { book: *book, revision: record.revision, digest: record.digest })
+        Ok(self
+            .records
+            .range((*collection, [0; 16])..=(*collection, [255; 16]))
+            .map(|((_, book), record)| Source {
+                book: *book,
+                revision: record.revision,
+                digest: record.digest,
+            })
             .collect())
     }
 
@@ -446,10 +463,19 @@ impl Transaction for MemoryStorage {
     }
 
     fn manifest(&mut self, collection: &Hash, version: u64) -> Result<Vec<ManifestEntry>> {
-        Ok(self.manifests.get(&(*collection, version)).cloned().unwrap_or_default())
+        Ok(self
+            .manifests
+            .get(&(*collection, version))
+            .cloned()
+            .unwrap_or_default())
     }
 
-    fn save_manifest(&mut self, collection: Hash, version: u64, rows: Vec<ManifestEntry>) -> Result<()> {
+    fn save_manifest(
+        &mut self,
+        collection: Hash,
+        version: u64,
+        rows: Vec<ManifestEntry>,
+    ) -> Result<()> {
         self.manifests.insert((collection, version), rows);
         Ok(())
     }

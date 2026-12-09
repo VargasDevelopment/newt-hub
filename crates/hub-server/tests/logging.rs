@@ -17,7 +17,9 @@ use newt_hub_protocol::{
         client::{self, Client, Error, Outcome},
     },
 };
-use support::{Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, provision, seal, state};
+use support::{
+    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, provision, seal, state,
+};
 
 const HOST: &str = "hub.example.com";
 const ORIGIN: &str = "https://hub.example.com";
@@ -153,7 +155,10 @@ fn request_logs_keep_only_allowlisted_fields_from_verified_ingress() {
         "192.0.2.83",
         "192.0.2.84",
     ] {
-        assert!(!logs.contains(forbidden), "unexpected {forbidden} in {logs}");
+        assert!(
+            !logs.contains(forbidden),
+            "unexpected {forbidden} in {logs}"
+        );
     }
     assert!(lines[1].contains(r#""operation":"record/read","status":400"#));
     assert!(lines[1].contains(r#""request_bytes":16,"response_bytes":0,"event":"invalid""#));
@@ -238,7 +243,14 @@ fn signed_record_requests_log_typed_outcomes_with_only_daily_device_attribution(
     );
 
     let logs = fs::read_to_string(dir.0.join("stdout")).unwrap();
-    for canary in [&collection[..], &grant, &device, &book, &written, &sha256(&written)] {
+    for canary in [
+        &collection[..],
+        &grant,
+        &device,
+        &book,
+        &written,
+        &sha256(&written),
+    ] {
         assert!(!logs.contains(&lower_hex(canary)), "{logs}");
     }
     assert!(!logs.contains(TEST_KEY), "{logs}");
@@ -257,10 +269,13 @@ fn signed_record_requests_log_typed_outcomes_with_only_daily_device_attribution(
     }
     assert_eq!(records.len(), 7, "{logs}");
     let mut daily = std::collections::HashMap::new();
-    for (line, outcome) in records[..5]
-        .iter()
-        .zip(["absent", "committed", "receipt_replayed", "conflict", "found"])
-    {
+    for (line, outcome) in records[..5].iter().zip([
+        "absent",
+        "committed",
+        "receipt_replayed",
+        "conflict",
+        "found",
+    ]) {
         assert_eq!(field(line, "status"), "200", "{line}");
         assert_eq!(
             field(line, "record_outcome"),
@@ -274,12 +289,20 @@ fn signed_record_requests_log_typed_outcomes_with_only_daily_device_attribution(
     }
     let rejected = records[5];
     assert_eq!(field(rejected, "status"), "403", "{rejected}");
-    assert_eq!(field(rejected, "event"), r#""proof_rejected""#, "{rejected}");
+    assert_eq!(
+        field(rejected, "event"),
+        r#""proof_rejected""#,
+        "{rejected}"
+    );
     assert_eq!(field(rejected, "device_pseudonym"), "null", "{rejected}");
     assert_eq!(field(rejected, "record_outcome"), "null", "{rejected}");
     let failed = records[6];
     assert_eq!(field(failed, "status"), "503", "{failed}");
-    assert_eq!(field(failed, "event"), r#""storage_unavailable""#, "{failed}");
+    assert_eq!(
+        field(failed, "event"),
+        r#""storage_unavailable""#,
+        "{failed}"
+    );
     assert_eq!(field(failed, "device_pseudonym"), "null", "{failed}");
     assert_eq!(field(failed, "record_outcome"), "null", "{failed}");
 }

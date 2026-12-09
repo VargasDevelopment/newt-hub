@@ -4,7 +4,12 @@ use newt_hub_server::{Config, Instance, LogDeviceKey};
 
 fn panic_notice(info: &std::panic::PanicHookInfo<'_>) -> String {
     match info.location() {
-        Some(at) => format!("newt-hub: panic at {}:{}:{}", at.file(), at.line(), at.column()),
+        Some(at) => format!(
+            "newt-hub: panic at {}:{}:{}",
+            at.file(),
+            at.line(),
+            at.column()
+        ),
         None => "newt-hub: panic".into(),
     }
 }
@@ -33,9 +38,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         };
         if command == "retire" {
-            let (Some(collection), Some(device), Some(database), Some(directory), None) =
-                (args.next(), args.next(), args.next(), args.next(), args.next())
-            else {
+            let (Some(collection), Some(device), Some(database), Some(directory), None) = (
+                args.next(),
+                args.next(),
+                args.next(),
+                args.next(),
+                args.next(),
+            ) else {
                 eprintln!("usage: newt-hub control retire COLLECTION DEVICE DATABASE DIRECTORY");
                 return ExitCode::from(2);
             };
@@ -148,7 +157,8 @@ fn main() -> ExitCode {
     if let Some(value) = std::env::var_os("HUB_ENROLLMENT_CAPACITY") {
         let parsed = value.to_str().and_then(|value| {
             (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| value.parse::<usize>().ok()).flatten()
+                .then(|| value.parse::<usize>().ok())
+                .flatten()
         });
         let Some(capacity) = parsed else {
             eprintln!("newt-hub: HUB_ENROLLMENT_CAPACITY must be an unsigned integer");
@@ -184,7 +194,12 @@ mod tests {
     fn production_panic_hook_aborts_and_omits_payload() {
         let exe = std::env::current_exe().unwrap();
         let output = std::process::Command::new(exe)
-            .args(["--ignored", "--exact", "tests::panic_hook_child", "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::panic_hook_child",
+                "--nocapture",
+            ])
             .output()
             .unwrap();
         assert!(!output.status.success(), "hook must terminate nonzero");

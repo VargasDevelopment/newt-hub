@@ -43,7 +43,10 @@ impl Origin {
             .get_mut(..text.len())
             .ok_or(Error::Bounds)?
             .copy_from_slice(text.as_bytes());
-        Ok(Self { bytes, len: text.len() })
+        Ok(Self {
+            bytes,
+            len: text.len(),
+        })
     }
 
     /// The host part of the origin, for CA hostname checks and SNI.
@@ -147,7 +150,11 @@ impl DeviceCredentials {
         }
         out.bytes(&self.device)?;
         out.bytes(&self.grant)?;
-        for secret in [&self.secrets.signing, &self.secrets.service, &self.secrets.wrap] {
+        for secret in [
+            &self.secrets.signing,
+            &self.secrets.service,
+            &self.secrets.wrap,
+        ] {
             out.bytes(&secret[..])?;
         }
         out.bytes(id)?;
@@ -205,11 +212,13 @@ impl DeviceCredentials {
         let view = match codec().decode(Form::DeviceCredentials, bytes) {
             Ok(view) => view,
             Err(error) => {
-                return Err(if super::newer_tagged_version(bytes, Form::DeviceCredentials) {
-                    Error::Newer
-                } else {
-                    error.into()
-                });
+                return Err(
+                    if super::newer_tagged_version(bytes, Form::DeviceCredentials) {
+                        Error::Newer
+                    } else {
+                        error.into()
+                    },
+                );
             }
         };
         let fixed_ref = |index| -> Result<&'a [u8; 32], Error> {

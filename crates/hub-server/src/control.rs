@@ -194,9 +194,10 @@ fn retire_collection_locked(database: &Path, collection: Hash) -> io::Result<&'s
         .map_err(|_| io::Error::other("database origin is invalid"))?;
     match hub.retire_collection(collection) {
         Ok(_) => Ok("retired"),
-        Err(RetireError::UnknownCollection) => {
-            Err(io::Error::new(io::ErrorKind::NotFound, "unknown collection"))
-        }
+        Err(RetireError::UnknownCollection) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "unknown collection",
+        )),
         Err(RetireError::UnknownDevice | RetireError::Authority | RetireError::Storage) => {
             Err(io::Error::other("storage error"))
         }
@@ -210,9 +211,10 @@ fn retire_locked(database: &Path, collection: Hash, device: Id) -> io::Result<&'
         .map_err(|_| io::Error::other("database origin is invalid"))?;
     match hub.retire_device(collection, device) {
         Ok(_) => Ok("retired"),
-        Err(RetireError::UnknownCollection) => {
-            Err(io::Error::new(io::ErrorKind::NotFound, "unknown collection"))
-        }
+        Err(RetireError::UnknownCollection) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "unknown collection",
+        )),
         Err(RetireError::UnknownDevice) => {
             Err(io::Error::new(io::ErrorKind::NotFound, "unknown device"))
         }
@@ -296,10 +298,8 @@ mod tests {
 
     #[test]
     fn retire_waits_for_the_active_operation() {
-        let path = std::env::temp_dir().join(format!(
-            "newt-hub-retire-fence-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("newt-hub-retire-fence-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).unwrap();
         let db = path.join("hub.sqlite");
@@ -319,8 +319,8 @@ mod tests {
             });
             active.recv().unwrap();
             let operator = workers.spawn(move || {
-                let err = retire(directory, database, &"11".repeat(32), &"22".repeat(16))
-                    .unwrap_err();
+                let err =
+                    retire(directory, database, &"11".repeat(32), &"22".repeat(16)).unwrap_err();
                 completed.send(err.kind()).unwrap();
             });
             let early = finished.recv_timeout(Duration::from_millis(50));
@@ -344,10 +344,8 @@ mod tests {
 
     #[test]
     fn mark_restored_closed_drains_active_work_and_blocks_reopen() {
-        let path = std::env::temp_dir().join(format!(
-            "newt-hub-restored-latch-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("newt-hub-restored-latch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).unwrap();
         control(&path, "open").unwrap();

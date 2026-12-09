@@ -1505,12 +1505,8 @@ fn expired_files_and_cancelled_attempts_leave_no_enrollment() {
             .is_err()
     );
     assert!(
-        b.call(
-            &mut net,
-            Operation::WrapRead,
-            &client::wrap_read(&head, &B)
-        )
-        .is_err()
+        b.call(&mut net, Operation::WrapRead, &client::wrap_read(&head, &B))
+            .is_err()
     );
     assert_eq!(
         a.call(&mut net, Operation::RosterRead, &client::roster_read(None))
@@ -1730,7 +1726,11 @@ fn a_declined_join_revokes_the_old_grant_and_allows_a_new_file() {
     );
     let main = Client::new(ORIGIN, &cast.trust, [8; 16], collection, Key::new(2)).unwrap();
     assert_eq!(
-        main.call(&mut net, Operation::Relay, &client::relay(&ATTEMPT, 1, None).unwrap()),
+        main.call(
+            &mut net,
+            Operation::Relay,
+            &client::relay(&ATTEMPT, 1, None).unwrap()
+        ),
         Err(client::Error::Refused),
     );
     assert_eq!(net.hub.new_invite(&mut token, net.now), Ok(false));

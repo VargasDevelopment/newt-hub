@@ -200,7 +200,13 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
         now: u64,
         failed_proof: impl FnOnce(Id),
     ) -> Result<Vec<u8>> {
-        self.handle_reported(operation, body, now, failed_proof, &mut RequestReport::default())
+        self.handle_reported(
+            operation,
+            body,
+            now,
+            failed_proof,
+            &mut RequestReport::default(),
+        )
     }
 
     /// Report authorization and record outcomes to the server adapter after
@@ -262,7 +268,18 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 request,
             };
             // A refusal after a valid proof still commits the consumed challenge.
-            match serve(tx, rosters, origin, now, key, &grant, signed, &mut observed, entropy, max_records) {
+            match serve(
+                tx,
+                rosters,
+                origin,
+                now,
+                key,
+                &grant,
+                signed,
+                &mut observed,
+                entropy,
+                max_records,
+            ) {
                 Err(Error::Refused) => Ok(Err(Error::Refused)),
                 result => result.map(Ok),
             }
@@ -451,9 +468,12 @@ fn serve(
             }
             relay(tx, grant.collection, false, attempt, step, message, now)
         }
-        (Access::Device { authority: true, .. }, Request::PairingOpen) => {
-            rendezvous::open(tx, entropy, grant.collection, now)
-        }
+        (
+            Access::Device {
+                authority: true, ..
+            },
+            Request::PairingOpen,
+        ) => rendezvous::open(tx, entropy, grant.collection, now),
         (
             Access::Device {
                 authority: true, ..
@@ -524,8 +544,8 @@ fn relay(
     };
     if joiner
         && step == 2
-        && let Some(join) = setup::join_for(tx, &collection, now)?
-            .filter(|join| join.attempt == attempt)
+        && let Some(join) =
+            setup::join_for(tx, &collection, now)?.filter(|join| join.attempt == attempt)
     {
         setup::check_hello(&join.descriptor, message)?;
     }
@@ -733,25 +753,38 @@ impl Context<'_> {
                 }
                 self.remember(tx, current.epoch, Some(next.head))
             }
-            Request::CutoverBegin(intent, signature, max_sources) =>
-                self.cutover_begin(tx, head, intent, &signature, Some(max_sources)),
-            Request::CutoverBeginMerkle(intent, signature) =>
-                self.cutover_begin(tx, head, intent, &signature, None),
-            Request::CutoverReadBatch(fence, start, count) =>
-                self.cutover_read_batch(tx, current, fence, start, count),
-            Request::CutoverStageBatch(fence, envelopes) =>
-                self.cutover_stage_batch(tx, current, fence, &envelopes),
-            Request::ManifestPage(head, start, count) =>
-                self.manifest_page(tx, &head, start, count),
-            Request::ManifestProof(head, book) =>
-                self.manifest_proof(tx, &head, &book),
-            Request::CutoverStage(intent, envelope) => self.cutover_stage(tx, current, &intent, envelope),
-            Request::CutoverCommit(intent, signed, wraps) => self.cutover_commit(tx, head, &intent, signed, wraps),
-            Request::CutoverAbort(intent, fence, signature) =>
-                self.cutover_abort(tx, head, &intent, &fence, &signature),
-            Request::RecordCas(base, envelope) => {
-                self.record_cas(tx, current.epoch, base, envelope, &mut report.record_outcome)
+            Request::CutoverBegin(intent, signature, max_sources) => {
+                self.cutover_begin(tx, head, intent, &signature, Some(max_sources))
             }
+            Request::CutoverBeginMerkle(intent, signature) => {
+                self.cutover_begin(tx, head, intent, &signature, None)
+            }
+            Request::CutoverReadBatch(fence, start, count) => {
+                self.cutover_read_batch(tx, current, fence, start, count)
+            }
+            Request::CutoverStageBatch(fence, envelopes) => {
+                self.cutover_stage_batch(tx, current, fence, &envelopes)
+            }
+            Request::ManifestPage(head, start, count) => {
+                self.manifest_page(tx, &head, start, count)
+            }
+            Request::ManifestProof(head, book) => self.manifest_proof(tx, &head, &book),
+            Request::CutoverStage(intent, envelope) => {
+                self.cutover_stage(tx, current, &intent, envelope)
+            }
+            Request::CutoverCommit(intent, signed, wraps) => {
+                self.cutover_commit(tx, head, &intent, signed, wraps)
+            }
+            Request::CutoverAbort(intent, fence, signature) => {
+                self.cutover_abort(tx, head, &intent, &fence, &signature)
+            }
+            Request::RecordCas(base, envelope) => self.record_cas(
+                tx,
+                current.epoch,
+                base,
+                envelope,
+                &mut report.record_outcome,
+            ),
             // Status is a read, so a fence does not stop reconciliation.
             Request::MutationStatus(operation, request) => {
                 let key = ReceiptKey {
@@ -772,8 +805,13 @@ impl Context<'_> {
     }
 
     fn publish(
-        &self, tx: &mut impl Transaction, parent: &VerifiedRoster, state: &VerifiedRoster,
-        signed: &[u8], wraps: Vec<&[u8]>, fenced: bool,
+        &self,
+        tx: &mut impl Transaction,
+        parent: &VerifiedRoster,
+        state: &VerifiedRoster,
+        signed: &[u8],
+        wraps: Vec<&[u8]>,
+        fenced: bool,
     ) -> Result<()> {
         let next = state.checkpoint();
         for wrap in wraps {
@@ -784,8 +822,12 @@ impl Context<'_> {
         // A carried wrap stays under its issuing head. Retire only those
         // that the new head no longer commits to.
         for (recipient, version) in parent.superseded(state) {
-            let issuing = usize::try_from(version).ok().and_then(|index| self.chain.get(index))
-                .ok_or(Error::Storage)?.checkpoint().head;
+            let issuing = usize::try_from(version)
+                .ok()
+                .and_then(|index| self.chain.get(index))
+                .ok_or(Error::Storage)?
+                .checkpoint()
+                .head;
             tx.delete_wrap(&self.scope, &issuing, &recipient)?;
         }
         let mut collection = self.collection.clone();

@@ -105,8 +105,16 @@ impl VerifiedRoster {
         let joiner = self.joiner(joiner)?;
         let version = next_version(self.checkpoint.version)?;
         let wrap = self.seal_issued_wrap(
-            &joiner, Checkpoint { version: next_version(self.checkpoint.version)?, ..self.checkpoint },
-            &core_hash, entropy, id_key, content_key, wrap,
+            &joiner,
+            Checkpoint {
+                version: next_version(self.checkpoint.version)?,
+                ..self.checkpoint
+            },
+            &core_hash,
+            entropy,
+            id_key,
+            content_key,
+            wrap,
         )?;
         let issued = Commitment {
             id: *joiner.id,

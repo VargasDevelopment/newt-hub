@@ -93,7 +93,11 @@ fn restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollb
     let mut live_net = Https::new(live_instance.address(), HUB_A.1, &dir.0.join("ca.pem"));
     let live_control_str = live_control.to_str().unwrap();
     let live_db_str = live_config.database.to_str().unwrap();
-    assert!(run_control(&["resume-sync", live_control_str]).status.success());
+    assert!(
+        run_control(&["resume-sync", live_control_str])
+            .status
+            .success()
+    );
 
     let a = Client::new(HUB_A.0, &trust, grant_a, collection, Key::new(2)).unwrap();
     assert_eq!(
@@ -119,7 +123,10 @@ fn restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollb
         ),
         Ok(Outcome::Committed(rev1_hash))
     );
-    assert_eq!(b.call(&mut live_net, Operation::RecordRead, &read_book), Ok(rev1.clone()));
+    assert_eq!(
+        b.call(&mut live_net, Operation::RecordRead, &read_book),
+        Ok(rev1.clone())
+    );
 
     // 2. Capture an online SQLite snapshot BEFORE retiring B and BEFORE rev 2.
     let pre_retire_snapshot = dir.0.join("pre-retire-snapshot.sqlite");
@@ -128,8 +135,18 @@ fn restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollb
     // 3. Advance the live Hub: retire B and commit rev 2.
     let collection_hex = hex(&collection);
     let b_hex = hex(&B);
-    let retired = run_control(&["retire", &collection_hex, &b_hex, live_db_str, live_control_str]);
-    assert!(retired.status.success(), "{}", String::from_utf8_lossy(&retired.stderr));
+    let retired = run_control(&[
+        "retire",
+        &collection_hex,
+        &b_hex,
+        live_db_str,
+        live_control_str,
+    ]);
+    assert!(
+        retired.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retired.stderr)
+    );
     assert_eq!(retired.stdout, b"retired\n");
     assert_eq!(
         b.call(&mut live_net, Operation::RecordRead, &read_book),
@@ -156,7 +173,10 @@ fn restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollb
         ),
         Ok(Outcome::Committed(sha256(&rev2)))
     );
-    assert_eq!(a.call(&mut live_net, Operation::RecordRead, &read_book), Ok(rev2.clone()));
+    assert_eq!(
+        a.call(&mut live_net, Operation::RecordRead, &read_book),
+        Ok(rev2.clone())
+    );
     drop(live_instance);
 
     // 4. Safeguard: restored snapshot with mark-restored-closed stays closed even
@@ -168,7 +188,11 @@ fn restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollb
     let latched_control_str = latched_control.to_str().unwrap();
 
     let mark = run_control(&["mark-restored-closed", latched_control_str]);
-    assert!(mark.status.success(), "{}", String::from_utf8_lossy(&mark.stderr));
+    assert!(
+        mark.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mark.stderr)
+    );
     assert_eq!(mark.stdout, b"closed\n");
     assert!(latched_control.join("restored-closed").is_file());
 
@@ -181,7 +205,10 @@ fn restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollb
 
     // Direct tampering with the mode file cannot bypass the latch.
     fs::write(latched_control.join("mode"), b"open\n").unwrap();
-    assert_eq!(run_control(&["status", latched_control_str]).stdout, b"closed\n");
+    assert_eq!(
+        run_control(&["status", latched_control_str]).stdout,
+        b"closed\n"
+    );
 
     let mut latched_config = config(&dir.0, HUB_A);
     latched_config.database = latched_db;
@@ -192,11 +219,17 @@ fn restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollb
     let challenge_a = [0x81, 0x50].into_iter().chain(grant_a).collect::<Vec<_>>();
     let challenge_b = [0x81, 0x50].into_iter().chain(grant_b).collect::<Vec<_>>();
     assert_eq!(
-        latched_net.send("challenge", &[cbor], challenge_b.clone()).unwrap().0,
+        latched_net
+            .send("challenge", &[cbor], challenge_b.clone())
+            .unwrap()
+            .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(
-        latched_net.send("challenge", &[cbor], challenge_a).unwrap().0,
+        latched_net
+            .send("challenge", &[cbor], challenge_a)
+            .unwrap()
+            .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     drop(latched_instance);
@@ -216,9 +249,13 @@ fn restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollb
     unlatched_config.database = unlatched_db;
     unlatched_config.control_directory = Some(unlatched_control);
     let unlatched_instance = Instance::start(&unlatched_config).unwrap();
-    let mut unlatched_net = Https::new(unlatched_instance.address(), HUB_A.1, &dir.0.join("ca.pem"));
+    let mut unlatched_net =
+        Https::new(unlatched_instance.address(), HUB_A.1, &dir.0.join("ca.pem"));
     assert_eq!(
-        unlatched_net.send("challenge", &[cbor], challenge_b).unwrap().0,
+        unlatched_net
+            .send("challenge", &[cbor], challenge_b)
+            .unwrap()
+            .0,
         StatusCode::OK
     );
     assert_eq!(

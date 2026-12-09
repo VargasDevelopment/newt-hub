@@ -437,7 +437,9 @@ impl<'b> Body<'b> {
         secret: &[u8; 32],
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
     ) -> Result<&[u8]> {
-        self.sign(service, challenge, |digest| ecdsa::sign::<P>(secret, digest, entropy))
+        self.sign(service, challenge, |digest| {
+            ecdsa::sign::<P>(secret, digest, entropy)
+        })
     }
 
     // Out of line: the signature runs without the preimage on the stack.
@@ -636,7 +638,9 @@ impl<'a> Envelope<'a> {
 
     /// The parent the manifest-carrying successor must extend.
     pub fn migration_parent(&self) -> Result<Option<Writer>> {
-        let Cites::Migration(binding) = self.cites()? else { return Ok(None) };
+        let Cites::Migration(binding) = self.cites()? else {
+            return Ok(None);
+        };
         Ok(Some(Writer {
             version: binding.field(0)?.uint()?,
             head: fixed(binding.field(1)?)?,
@@ -656,7 +660,11 @@ impl<'a> Envelope<'a> {
             return Err(Error::Refused);
         }
         let book = self.header.field(3)?.bytes()?;
-        for row in manifest.view(Form::RotationManifest).named(Name::Rows)?.items()? {
+        for row in manifest
+            .view(Form::RotationManifest)
+            .named(Name::Rows)?
+            .items()?
+        {
             let row = row?.view(Form::ManifestRow);
             let source = row.named(Name::Source)?.view(Form::InventoryRow);
             if source.named(Name::Id)?.bytes()? == book {
@@ -689,7 +697,9 @@ impl<'a> Envelope<'a> {
         mut adopted: impl FnMut(u64) -> Option<Hash>,
     ) -> Result<(Value<'b>, Checkpoint)> {
         let epoch = self.current(head)?;
-        let Cites::Migration(binding) = self.cites()? else { return Err(Error::Refused) };
+        let Cites::Migration(binding) = self.cites()? else {
+            return Err(Error::Refused);
+        };
         let parent = self.migration_parent()?.ok_or(Error::Refused)?;
         let version = binding.field(2)?.uint()?;
         let body = successor.body()?;
@@ -708,9 +718,15 @@ impl<'a> Envelope<'a> {
         {
             return Err(Error::Refused);
         }
-        Ok((body.field(2)?, Checkpoint {
-            collection: head.collection, version, head: target, epoch,
-        }))
+        Ok((
+            body.field(2)?,
+            Checkpoint {
+                collection: head.collection,
+                version,
+                head: target,
+                epoch,
+            },
+        ))
     }
 
     fn verify_migration_row(&self, row: View<'_>, writer: Checkpoint) -> Result<MigrationProof> {
@@ -733,7 +749,10 @@ impl<'a> Envelope<'a> {
         if self.digest() != proof.digest {
             return Err(Error::Refused);
         }
-        Ok(Admitted { envelope: self, writer: proof.writer })
+        Ok(Admitted {
+            envelope: self,
+            writer: proof.writer,
+        })
     }
 
     /// The epoch, if it is the head's.

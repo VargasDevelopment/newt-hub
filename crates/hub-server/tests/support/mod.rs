@@ -268,15 +268,15 @@ impl Https {
         body: Vec<u8>,
     ) -> io::Result<(StatusCode, Vec<u8>)> {
         let request = headers.iter().fold(
-            Request::post(format!("/v1/{suffix}")).header(header::HOST, self.host.to_str().as_ref()),
+            Request::post(format!("/v1/{suffix}"))
+                .header(header::HOST, self.host.to_str().as_ref()),
             |request, (name, value)| request.header(*name, *value),
         );
         let request = content_types
             .iter()
-            .fold(
-                request,
-                |request, value| request.header(header::CONTENT_TYPE, *value),
-            )
+            .fold(request, |request, value| {
+                request.header(header::CONTENT_TYPE, *value)
+            })
             .body(Full::new(Bytes::from(body)))
             .map_err(io::Error::other)?;
         self.runtime.block_on(async {

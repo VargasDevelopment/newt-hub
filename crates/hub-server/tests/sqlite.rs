@@ -453,20 +453,24 @@ fn pairing_v7_upgrade_preserves_rendezvous() {
          ALTER TABLE cutovers DROP COLUMN source_count;
          ALTER TABLE cutovers DROP COLUMN inventory_root;
          PRAGMA user_version = 7;",
-    ).unwrap();
+    )
+    .unwrap();
     db.execute(
         "INSERT INTO pairing_rendezvous VALUES (?1, ?2, 123456, 600, NULL, NULL)",
         rusqlite::params![COLLECTION, [8u8; 16]],
-    ).unwrap();
+    )
+    .unwrap();
     drop(db);
     let mut upgraded = SqliteStorage::open(&path, ORIGIN).unwrap();
-    upgraded.transaction(|tx| {
-        let rendezvous = tx.rendezvous_by_code(123456)?.unwrap();
-        assert_eq!(rendezvous.collection, COLLECTION);
-        assert_eq!(rendezvous.attempt, [8; 16]);
-        assert_eq!(rendezvous.expires, 600);
-        Ok(())
-    }).unwrap();
+    upgraded
+        .transaction(|tx| {
+            let rendezvous = tx.rendezvous_by_code(123456)?.unwrap();
+            assert_eq!(rendezvous.collection, COLLECTION);
+            assert_eq!(rendezvous.attempt, [8; 16]);
+            assert_eq!(rendezvous.expires, 600);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -480,25 +484,34 @@ fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
     frozen.successors.clear();
     let source = source.unwrap();
     let staged = staged.unwrap();
-    let cutover = Cutover { intent: [11; 32], core: [12; 32], fence: [13; 32], inventory: None };
-    store.transaction(|tx| {
-        tx.save_collection(COLLECTION, collection.unwrap())?;
-        tx.save_record(COLLECTION, BOOK, source.clone())?;
-        tx.save_collection(COLLECTION, frozen)?;
-        tx.save_cutover(COLLECTION, Some(cutover))?;
-        tx.retire(COLLECTION, [7; 16])?;
-        tx.stage_record(COLLECTION, BOOK, staged.clone())
-    }).unwrap();
+    let cutover = Cutover {
+        intent: [11; 32],
+        core: [12; 32],
+        fence: [13; 32],
+        inventory: None,
+    };
+    store
+        .transaction(|tx| {
+            tx.save_collection(COLLECTION, collection.unwrap())?;
+            tx.save_record(COLLECTION, BOOK, source.clone())?;
+            tx.save_collection(COLLECTION, frozen)?;
+            tx.save_cutover(COLLECTION, Some(cutover))?;
+            tx.retire(COLLECTION, [7; 16])?;
+            tx.stage_record(COLLECTION, BOOK, staged.clone())
+        })
+        .unwrap();
     drop(store);
     let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
-    store.transaction(|tx| {
-        assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
-        assert!(tx.retired(&COLLECTION, &[7; 16])?);
-        assert_eq!(tx.cutover(&COLLECTION)?, Some(cutover));
-        assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source.clone()));
-        assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged.clone()));
-        Ok(())
-    }).unwrap();
+    store
+        .transaction(|tx| {
+            assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
+            assert!(tx.retired(&COLLECTION, &[7; 16])?);
+            assert_eq!(tx.cutover(&COLLECTION)?, Some(cutover));
+            assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source.clone()));
+            assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged.clone()));
+            Ok(())
+        })
+        .unwrap();
     drop(store);
 
     let old = rusqlite::Connection::open(&path).unwrap();
@@ -507,14 +520,17 @@ fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
          ALTER TABLE cutovers DROP COLUMN source_count;
          ALTER TABLE cutovers DROP COLUMN inventory_root;
          PRAGMA user_version = 6;",
-    ).unwrap();
+    )
+    .unwrap();
     drop(old);
     let mut upgraded = SqliteStorage::open(&path, ORIGIN).unwrap();
-    upgraded.transaction(|tx| {
-        assert_eq!(tx.cutover(&COLLECTION)?, Some(cutover));
-        assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged.clone()));
-        Ok(())
-    }).unwrap();
+    upgraded
+        .transaction(|tx| {
+            assert_eq!(tx.cutover(&COLLECTION)?, Some(cutover));
+            assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged.clone()));
+            Ok(())
+        })
+        .unwrap();
     drop(upgraded);
 
     let old = rusqlite::Connection::open(&path).unwrap();
@@ -523,16 +539,24 @@ fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
     drop(old);
 
     let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
-    store.transaction(|tx| {
-        assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
-        assert_eq!(tx.cutover(&COLLECTION)?, Some(Cutover { fence: cutover.intent, ..cutover }));
-        assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source));
-        assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged));
-        tx.save_cutover(COLLECTION, None)?;
-        assert!(tx.retired(&COLLECTION, &[7; 16])?);
-        assert!(tx.staged_record(&COLLECTION, &BOOK)?.is_none());
-        Ok(())
-    }).unwrap();
+    store
+        .transaction(|tx| {
+            assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
+            assert_eq!(
+                tx.cutover(&COLLECTION)?,
+                Some(Cutover {
+                    fence: cutover.intent,
+                    ..cutover
+                })
+            );
+            assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source));
+            assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged));
+            tx.save_cutover(COLLECTION, None)?;
+            assert!(tx.retired(&COLLECTION, &[7; 16])?);
+            assert!(tx.staged_record(&COLLECTION, &BOOK)?.is_none());
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -600,7 +624,12 @@ fn a_v4_database_backfills_pending_join_into_setup_joins() {
         .unwrap();
 }
 
-type LogicalSnapshot = (i64, i64, Vec<(String, String, Option<String>)>, Vec<(String, Vec<String>)>);
+type LogicalSnapshot = (
+    i64,
+    i64,
+    Vec<(String, String, Option<String>)>,
+    Vec<(String, Vec<String>)>,
+);
 
 fn logical_snapshot(path: &Path) -> LogicalSnapshot {
     use rusqlite::types::ValueRef;
@@ -696,21 +725,33 @@ fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
     assert_eq!(current_before.1, 8);
     let collection_hex = hex(&collection);
 
-    let err_col =
-        newt_hub_server::retire(&control_dir, &current_path, &"aa".repeat(32), &"01".repeat(16))
-            .unwrap_err();
+    let err_col = newt_hub_server::retire(
+        &control_dir,
+        &current_path,
+        &"aa".repeat(32),
+        &"01".repeat(16),
+    )
+    .unwrap_err();
     assert_eq!(err_col.kind(), io::ErrorKind::NotFound);
     assert_eq!(logical_snapshot(&current_path), current_before);
 
-    let err_dev =
-        newt_hub_server::retire(&control_dir, &current_path, &collection_hex, &"bb".repeat(16))
-            .unwrap_err();
+    let err_dev = newt_hub_server::retire(
+        &control_dir,
+        &current_path,
+        &collection_hex,
+        &"bb".repeat(16),
+    )
+    .unwrap_err();
     assert_eq!(err_dev.kind(), io::ErrorKind::NotFound);
     assert_eq!(logical_snapshot(&current_path), current_before);
 
-    let err_auth =
-        newt_hub_server::retire(&control_dir, &current_path, &collection_hex, &"01".repeat(16))
-            .unwrap_err();
+    let err_auth = newt_hub_server::retire(
+        &control_dir,
+        &current_path,
+        &collection_hex,
+        &"01".repeat(16),
+    )
+    .unwrap_err();
     assert_eq!(err_auth.kind(), io::ErrorKind::InvalidInput);
     assert!(
         err_auth

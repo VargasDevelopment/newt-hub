@@ -49,7 +49,14 @@ pub fn seal_cutover_key(
     out.bytes(intent)?;
     out.bytes(core)?;
     out.bytes(key)?;
-    let sealed = seal(entropy, nvs_key, collection, Purpose::CutoverKey, &mut plain[..], output)?;
+    let sealed = seal(
+        entropy,
+        nvs_key,
+        collection,
+        Purpose::CutoverKey,
+        &mut plain[..],
+        output,
+    )?;
     if sealed.len() != CUTOVER_RECORD {
         return Err(Error::Bounds);
     }
@@ -77,7 +84,6 @@ pub fn open_cutover_key(
     plain.zeroize();
     result
 }
-
 
 /// Canonical [34, 1, 1, collection, purpose].
 fn header(collection: &Hash, purpose: Purpose) -> [u8; 40] {
@@ -126,7 +132,9 @@ pub fn seal<'a>(
 /// image does not know.
 fn is_newer_sealed(record: &[u8]) -> bool {
     let mut input = Decoder::new(record);
-    let Ok(outer) = input.array(record.len()) else { return false };
+    let Ok(outer) = input.array(record.len()) else {
+        return false;
+    };
     if outer < 2 || input.uint() != Ok(Form::LocalSealedRecord as u64) {
         return false;
     }
@@ -135,7 +143,9 @@ fn is_newer_sealed(record: &[u8]) -> bool {
         return true;
     }
     let mut header = Decoder::new(header);
-    let Ok(count) = header.array(record.len()) else { return false };
+    let Ok(count) = header.array(record.len()) else {
+        return false;
+    };
     count >= 3
         && header.uint() == Ok(Form::LocalSealingHeader as u64)
         && header.uint() == Ok(1)
@@ -151,7 +161,11 @@ pub(crate) fn describe(record: &[u8]) -> Result<(Hash, Purpose), Error> {
     let view = match codec().decode(Form::LocalSealedRecord, record) {
         Ok(view) => view,
         Err(error) => {
-            return Err(if is_newer_sealed(record) { Error::Newer } else { error.into() });
+            return Err(if is_newer_sealed(record) {
+                Error::Newer
+            } else {
+                error.into()
+            });
         }
     };
     let header = view.field(0)?.view(Form::LocalSealingHeader);
@@ -188,13 +202,22 @@ pub fn open<'a>(
         let ciphertext = view.named(Name::Sealed)?.bytes()?;
         let tag = view.field(3)?.encoded();
         // Canonical order: the ciphertext's bytes end where the tag starts.
-        let (len, at) = (ciphertext.len(), record.len() - tag.len() - ciphertext.len());
+        let (len, at) = (
+            ciphertext.len(),
+            record.len() - tag.len() - ciphertext.len(),
+        );
         if record.get(at..at + len) != Some(ciphertext) {
             return Err(Error::Mismatch);
         }
         (nonce, *Decoder::new(tag).fixed::<16>()?, at, len)
     };
     let plaintext = &mut record[at..at + len];
-    open_record(&*subkey(nvs_key, purpose)?, &nonce, &expected, &tag, plaintext)?;
+    open_record(
+        &*subkey(nvs_key, purpose)?,
+        &nonce,
+        &expected,
+        &tag,
+        plaintext,
+    )?;
     Ok(plaintext)
 }

@@ -185,9 +185,9 @@ impl Instance {
             .map_err(StartError::Io)?;
         let storage =
             SqliteStorage::open(&config.database, &config.origin).map_err(StartError::Database)?;
-        let mut hub =
-            Hub::new(&config.origin, storage, SystemEntropy).map_err(|_| StartError::Origin)?
-                .with_max_records(config.max_records);
+        let mut hub = Hub::new(&config.origin, storage, SystemEntropy)
+            .map_err(|_| StartError::Origin)?
+            .with_max_records(config.max_records);
         hub.set_enrollment_capacity(config.enrollment_capacity);
         let device_log = config.log_device_key.clone().map(|key| DeviceLog {
             key,
@@ -223,7 +223,13 @@ impl Instance {
             queue,
             body: deadlines.body,
         };
-        let accept = runtime.spawn(accept(listener, acceptor, app(routes), deadlines, trusted_proxy));
+        let accept = runtime.spawn(accept(
+            listener,
+            acceptor,
+            app(routes),
+            deadlines,
+            trusted_proxy,
+        ));
         Ok(Self {
             address,
             runtime: Some(runtime),
@@ -240,9 +246,11 @@ impl Instance {
     /// Serve until the process stops. Returns if the accept loop or SQLite
     /// worker stops so the supervisor can restart the service.
     pub fn wait(mut self) {
-        if let (Some(runtime), Some(mut accept), Some(mut worker_stopped)) =
-            (&self.runtime, self.accept.take(), self.worker_stopped.take())
-        {
+        if let (Some(runtime), Some(mut accept), Some(mut worker_stopped)) = (
+            &self.runtime,
+            self.accept.take(),
+            self.worker_stopped.take(),
+        ) {
             let _ = runtime.block_on(std::future::poll_fn(|cx| {
                 if Pin::new(&mut accept).poll(cx).is_ready()
                     || Pin::new(&mut worker_stopped).poll(cx).is_ready()
@@ -305,13 +313,17 @@ fn worker(
     start_worker(device_log, move |job, report| {
         let operation = job.operation;
         let required = match operation {
-            Operation::SetupFirst | Operation::SetupJoin | Operation::SetupPublicFirst
-            | Operation::PairingOpen | Operation::PairingRedeem => control::Mode::Open,
+            Operation::SetupFirst
+            | Operation::SetupJoin
+            | Operation::SetupPublicFirst
+            | Operation::PairingOpen
+            | Operation::PairingRedeem => control::Mode::Open,
             _ => control::Mode::SyncOnly,
         };
         let result = control::guarded(control_directory.as_deref(), required, || {
             let monotonic = Instant::now();
-            if operation == Operation::PairingRedeem && !rendezvous.admit(job.client_ip, monotonic) {
+            if operation == Operation::PairingRedeem && !rendezvous.admit(job.client_ip, monotonic)
+            {
                 return JobResult::RendezvousRateLimited;
             }
             JobResult::Hub(match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -354,7 +366,10 @@ where
                 let mut report = RequestReport::default();
                 let result = handle(&job, &mut report);
                 let observation = observe(report, job.log_day, device_log.as_ref());
-                let _ = job.reply.send(JobReply { result, observation });
+                let _ = job.reply.send(JobReply {
+                    result,
+                    observation,
+                });
             }
         })?;
     Ok((queue, worker, stopped))
@@ -422,7 +437,10 @@ async fn accept(
             } else {
                 None
             };
-            let app = app.layer(Extension(Peer { ip: peer.ip(), proxy_header }));
+            let app = app.layer(Extension(Peer {
+                ip: peer.ip(),
+                proxy_header,
+            }));
             connection(stream, acceptor, app, deadlines).await;
         });
     }
@@ -594,7 +612,10 @@ async fn dispatch(
         .get::<LogDay>()
         .copied()
         .unwrap_or_default();
-    let client_ip = request.extensions().get::<Peer>().map(|peer| peer.client_ip(request.headers()));
+    let client_ip = request
+        .extensions()
+        .get::<Peer>()
+        .map(|peer| peer.client_ip(request.headers()));
     // Rejected or partial bodies have no complete byte count.
     let body = match timeout(deadline, Bytes::from_request(request, &())).await {
         Ok(Ok(body)) => body,
@@ -623,10 +644,18 @@ async fn dispatch(
     metrics.observation = reply.observation;
     match reply.result {
         JobResult::Hub(Ok(body)) => ([(header::CONTENT_TYPE, CBOR)], body).into_response(),
-        JobResult::Hub(Err(hub::Error::EnrollmentCapacity)) =>
-            (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, CBOR)], vec![0x81, 1]).into_response(),
-        JobResult::Hub(Err(hub::Error::EnrollmentPaused)) =>
-            (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, CBOR)], vec![0x81, 2]).into_response(),
+        JobResult::Hub(Err(hub::Error::EnrollmentCapacity)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, CBOR)],
+            vec![0x81, 1],
+        )
+            .into_response(),
+        JobResult::Hub(Err(hub::Error::EnrollmentPaused)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, CBOR)],
+            vec![0x81, 2],
+        )
+            .into_response(),
         JobResult::Hub(Err(hub::Error::Invalid)) => StatusCode::BAD_REQUEST.into_response(),
         JobResult::Hub(Err(hub::Error::Refused)) => StatusCode::FORBIDDEN.into_response(),
         JobResult::RendezvousRateLimited => {

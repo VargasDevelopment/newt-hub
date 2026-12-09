@@ -356,7 +356,10 @@ fn joining_is_a_valid_purpose_in_both_sealing_forms() {
         *info.last_mut().unwrap() = purpose;
         *header.last_mut().unwrap() = purpose;
         assert_eq!(codec.validate(LocalSealingInfo, &info).is_ok(), accepted);
-        assert_eq!(codec.validate(LocalSealingHeader, &header).is_ok(), accepted);
+        assert_eq!(
+            codec.validate(LocalSealingHeader, &header).is_ok(),
+            accepted
+        );
     }
 }
 

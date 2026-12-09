@@ -177,9 +177,7 @@ pub(super) fn added_device<'a>(
 pub(super) fn pending(tx: &mut impl Transaction, collection: Hash, now: u64) -> Result<Vec<u8>> {
     unfenced(tx, &collection)?;
     match live_file_join(tx, &collection, now)? {
-        Some(join) => {
-            encode(17, |out| out.bytes(&join.grant))
-        }
+        Some(join) => encode(17, |out| out.bytes(&join.grant)),
         _ => Ok(vec![0xf6]),
     }
 }
@@ -220,9 +218,9 @@ fn live_file_join(
     collection: &Hash,
     now: u64,
 ) -> Result<Option<PendingJoin>> {
-    Ok(tx.pending_join()?.filter(|join| {
-        &join.collection == collection && join.expires > now
-    }))
+    Ok(tx
+        .pending_join()?
+        .filter(|join| &join.collection == collection && join.expires > now))
 }
 
 pub(super) enum ActivePairing {
@@ -266,7 +264,11 @@ pub(super) fn active_pairing(
     }
 }
 
-pub(super) fn join_for(tx: &mut impl Transaction, collection: &Hash, now: u64) -> Result<Option<Join>> {
+pub(super) fn join_for(
+    tx: &mut impl Transaction,
+    collection: &Hash,
+    now: u64,
+) -> Result<Option<Join>> {
     Ok(active_pairing(tx, collection, now)?.and_then(ActivePairing::into_join))
 }
 
@@ -274,7 +276,10 @@ pub(super) fn ordinary_device(device: crate::wire::View<'_>) -> Result<(Id, [u8;
     if device.named(Name::Role)?.uint()? != 2 {
         return Err(Error::Invalid);
     }
-    Ok((fixed(device.named(Name::Id)?)?, fixed(device.named(Name::Service)?)?))
+    Ok((
+        fixed(device.named(Name::Id)?)?,
+        fixed(device.named(Name::Service)?)?,
+    ))
 }
 
 pub(super) struct Promotion {
@@ -297,8 +302,13 @@ pub(super) fn end_pairing(
         None
     };
     let rendezvous = tx.rendezvous(&collection)?;
-    let pending = tx.pending_join()?.filter(|join| join.collection == collection);
-    let code_grant = rendezvous.as_ref().and_then(|row| row.joiner.as_ref()).map(|join| join.grant);
+    let pending = tx
+        .pending_join()?
+        .filter(|join| join.collection == collection);
+    let code_grant = rendezvous
+        .as_ref()
+        .and_then(|row| row.joiner.as_ref())
+        .map(|join| join.grant);
     let file_grant = pending.as_ref().map(|join| join.grant);
     for grant in [code_grant, file_grant].into_iter().flatten() {
         if Some(grant) != promoted {
