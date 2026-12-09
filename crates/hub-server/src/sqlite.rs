@@ -7,8 +7,9 @@ use std::{fmt, fs, io, path::Path, time::Duration};
 use newt_hub_protocol::hub::{
     Error, Hash, Id, Result,
     storage::{
-        Challenge, Collection, Cutover, Grant, Invite, ManifestEntry, PendingJoin, Receipt, ReceiptKey, Record, Relay, Rendezvous, RendezvousJoiner,
-        Scope, Source, Storage, Transaction,
+        Challenge, Collection, Cutover, Grant, Invite, ManifestEntry, PendingJoin, Receipt,
+        ReceiptKey, Record, Relay, Rendezvous, RendezvousJoiner, Scope, Source, Storage,
+        Transaction,
     },
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -223,18 +224,15 @@ fn uint(value: i64) -> Result<u64> {
 }
 
 impl SqliteTx<'_> {
-    fn find_rendezvous(
-        &self,
-        sql: &str,
-        key: &dyn rusqlite::ToSql,
-    ) -> Result<Option<Rendezvous>> {
+    fn find_rendezvous(&self, sql: &str, key: &dyn rusqlite::ToSql) -> Result<Option<Rendezvous>> {
         self.0
             .query_row(sql, [key], |row| {
                 Ok(Rendezvous {
                     collection: row.get(0)?,
                     attempt: row.get(1)?,
                     code: row.get(2)?,
-                    expires: u64::try_from(row.get::<_, i64>(3)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    expires: u64::try_from(row.get::<_, i64>(3)?)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
                     joiner: match row.get(4)? {
                         Some(grant) => Some(RendezvousJoiner {
                             grant,
@@ -251,7 +249,10 @@ impl SqliteTx<'_> {
 
 impl Transaction for SqliteTx<'_> {
     fn collection_count(&mut self) -> Result<usize> {
-        let count: i64 = self.0.query_row("SELECT count(*) FROM collections", [], |row| row.get(0)).map_err(storage)?;
+        let count: i64 = self
+            .0
+            .query_row("SELECT count(*) FROM collections", [], |row| row.get(0))
+            .map_err(storage)?;
         usize::try_from(count).map_err(|_| Error::Storage)
     }
 
@@ -393,21 +394,30 @@ impl Transaction for SqliteTx<'_> {
 
     fn delete_rendezvous(&mut self, collection: &Hash) -> Result<()> {
         self.0
-            .execute("DELETE FROM pairing_rendezvous WHERE collection = ?1", [collection])
+            .execute(
+                "DELETE FROM pairing_rendezvous WHERE collection = ?1",
+                [collection],
+            )
             .map_err(storage)?;
         Ok(())
     }
 
     fn prune_rendezvous(&mut self, now: u64) -> Result<()> {
         self.0
-            .execute("DELETE FROM pairing_rendezvous WHERE expires <= ?1", [int(now)?])
+            .execute(
+                "DELETE FROM pairing_rendezvous WHERE expires <= ?1",
+                [int(now)?],
+            )
             .map_err(storage)?;
         Ok(())
     }
 
     fn expire_pairing_grant(&mut self, id: &Id) -> Result<()> {
         self.0
-            .execute("UPDATE grants SET expires = 0 WHERE id = ?1 AND expires IS NOT NULL", [id])
+            .execute(
+                "UPDATE grants SET expires = 0 WHERE id = ?1 AND expires IS NOT NULL",
+                [id],
+            )
             .map_err(storage)?;
         Ok(())
     }
@@ -758,12 +768,22 @@ impl Transaction for SqliteTx<'_> {
     }
 
     fn inventory(&mut self, collection: &Hash) -> Result<Vec<Source>> {
-        let mut statement = self.0.prepare_cached(
-            "SELECT book, revision, digest FROM records WHERE collection = ?1 ORDER BY book",
-        ).map_err(storage)?;
-        statement.query_map([collection], |row| Ok(Source {
-            book: row.get(0)?, revision: row.get(1)?, digest: row.get(2)?,
-        })).and_then(Iterator::collect).map_err(storage)
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT book, revision, digest FROM records WHERE collection = ?1 ORDER BY book",
+            )
+            .map_err(storage)?;
+        statement
+            .query_map([collection], |row| {
+                Ok(Source {
+                    book: row.get(0)?,
+                    revision: row.get(1)?,
+                    digest: row.get(2)?,
+                })
+            })
+            .and_then(Iterator::collect)
+            .map_err(storage)
     }
 
     fn cutover(&mut self, collection: &Hash) -> Result<Option<Cutover>> {
@@ -789,33 +809,75 @@ impl Transaction for SqliteTx<'_> {
                         row.inventory.map(|root| root.count), row.inventory.map(|root| root.hash)],
             ).map_err(storage)?;
         } else {
-            self.0.execute("DELETE FROM staged_records WHERE collection = ?1", [collection]).map_err(storage)?;
-            self.0.execute("DELETE FROM cutovers WHERE collection = ?1", [collection]).map_err(storage)?;
+            self.0
+                .execute(
+                    "DELETE FROM staged_records WHERE collection = ?1",
+                    [collection],
+                )
+                .map_err(storage)?;
+            self.0
+                .execute("DELETE FROM cutovers WHERE collection = ?1", [collection])
+                .map_err(storage)?;
         }
         Ok(())
     }
 
     fn manifest(&mut self, collection: &Hash, version: u64) -> Result<Vec<ManifestEntry>> {
-        let mut statement = self.0.prepare_cached(
-            "SELECT book, source_rev, source_digest, replacement_digest
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT book, source_rev, source_digest, replacement_digest
              FROM manifest_rows WHERE collection = ?1 AND version = ?2 ORDER BY idx",
-        ).map_err(storage)?;
-        statement.query_map(params![collection, i64::try_from(version).map_err(|_| Error::Storage)?], |row| Ok(ManifestEntry {
-            source: Source { book: row.get(0)?, revision: row.get(1)?, digest: row.get(2)? },
-            replacement: row.get(3)?,
-        })).and_then(Iterator::collect).map_err(storage)
+            )
+            .map_err(storage)?;
+        statement
+            .query_map(
+                params![
+                    collection,
+                    i64::try_from(version).map_err(|_| Error::Storage)?
+                ],
+                |row| {
+                    Ok(ManifestEntry {
+                        source: Source {
+                            book: row.get(0)?,
+                            revision: row.get(1)?,
+                            digest: row.get(2)?,
+                        },
+                        replacement: row.get(3)?,
+                    })
+                },
+            )
+            .and_then(Iterator::collect)
+            .map_err(storage)
     }
 
-    fn save_manifest(&mut self, collection: Hash, version: u64, rows: Vec<ManifestEntry>) -> Result<()> {
+    fn save_manifest(
+        &mut self,
+        collection: Hash,
+        version: u64,
+        rows: Vec<ManifestEntry>,
+    ) -> Result<()> {
         let version = i64::try_from(version).map_err(|_| Error::Storage)?;
-        let mut insert = self.0.prepare_cached(
-            "INSERT INTO manifest_rows
+        let mut insert = self
+            .0
+            .prepare_cached(
+                "INSERT INTO manifest_rows
              (collection, version, idx, book, source_rev, source_digest, replacement_digest)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        ).map_err(storage)?;
+            )
+            .map_err(storage)?;
         for (index, entry) in rows.into_iter().enumerate() {
-            insert.execute(params![collection, version, index as u32, entry.source.book,
-                entry.source.revision, entry.source.digest, entry.replacement]).map_err(storage)?;
+            insert
+                .execute(params![
+                    collection,
+                    version,
+                    index as u32,
+                    entry.source.book,
+                    entry.source.revision,
+                    entry.source.digest,
+                    entry.replacement
+                ])
+                .map_err(storage)?;
         }
         Ok(())
     }
@@ -828,7 +890,11 @@ impl Transaction for SqliteTx<'_> {
     }
 
     fn retire(&mut self, collection: Hash, device: Id) -> Result<()> {
-        self.0.execute("INSERT OR IGNORE INTO retired_devices VALUES (?1, ?2)", params![collection, device])
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO retired_devices VALUES (?1, ?2)",
+                params![collection, device],
+            )
             .map_err(storage)?;
         Ok(())
     }
@@ -842,9 +908,18 @@ impl Transaction for SqliteTx<'_> {
     }
 
     fn stage_record(&mut self, collection: Hash, book: Id, record: Record) -> Result<()> {
-        self.0.execute("INSERT OR REPLACE INTO staged_records VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![collection, book, record.revision, record.digest, record.envelope],
-        ).map_err(storage)?;
+        self.0
+            .execute(
+                "INSERT OR REPLACE INTO staged_records VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    collection,
+                    book,
+                    record.revision,
+                    record.digest,
+                    record.envelope
+                ],
+            )
+            .map_err(storage)?;
         Ok(())
     }
 

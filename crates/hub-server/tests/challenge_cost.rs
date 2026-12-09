@@ -5,14 +5,14 @@ mod support;
 use std::time::Instant;
 
 use newt_hub_protocol::{
-    crypto::sha256,
     client::{Body, Challenge, Request, Service},
-    roster::{P256, SignedSuccessor},
+    crypto::sha256,
     hub::{
         Hub, Operation,
         client::Signer,
         storage::{Collection, Storage, Transaction},
     },
+    roster::{P256, SignedSuccessor},
 };
 use newt_hub_server::{SystemEntropy, sqlite::SqliteStorage};
 use support::{Key, Scratch, fixture, hex};
@@ -70,17 +70,26 @@ fn sqlite_challenge_cost_at_zero_and_sixty_four_successors() {
         );
 
         let key = Key::new(scalar);
-        let service = Service { origin: ORIGIN, grant: &grant, collection: &id };
+        let service = Service {
+            origin: ORIGIN,
+            grant: &grant,
+            collection: &id,
+        };
         let mut buffer = [0; 192];
         let head = successors.last().map_or(id, |signed| {
-            SignedSuccessor::decode(P256::HOST, signed).unwrap().head().unwrap()
+            SignedSuccessor::decode(P256::HOST, signed)
+                .unwrap()
+                .head()
+                .unwrap()
         });
         let mut read = Body::new(&Request::RosterRead { after: Some(&head) }, &mut buffer).unwrap();
         let mut signed_read = || {
             let reply = hub.handle(Operation::Challenge, &body, 1).unwrap();
-            let signed = read.sign(&service, Challenge::decode(&reply).unwrap(), |digest| {
-                Ok(key.sign_prehash(digest))
-            }).unwrap();
+            let signed = read
+                .sign(&service, Challenge::decode(&reply).unwrap(), |digest| {
+                    Ok(key.sign_prehash(digest))
+                })
+                .unwrap();
             hub.handle(Operation::RosterRead, signed, 1).unwrap();
         };
         signed_read(); // Warm the roster cache.

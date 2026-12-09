@@ -541,7 +541,10 @@ fn a_worker_panic_stops_instance_wait() {
         .build()
         .unwrap();
     let listener = runtime
-        .block_on(TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
+        .block_on(TcpListener::bind(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            0,
+        ))))
         .unwrap();
     let (queue, worker, worker_stopped) =
         start_worker(None, |_, _| panic!("synthetic worker failure")).unwrap();
@@ -642,16 +645,25 @@ fn challenge_limit_preserves_the_live_nonce_and_other_grants() {
         limits.issue(&mut hub, &first_body, 2, now),
         Err(hub::Error::Overloaded),
     );
-    observer.execute_batch("DROP TRIGGER reject_challenge_write").unwrap();
+    observer
+        .execute_batch("DROP TRIGGER reject_challenge_write")
+        .unwrap();
     let saved: (Vec<u8>, i64) = observer
-        .query_row("SELECT nonce, expires FROM challenges WHERE grant_id = ?1", [first], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+        .query_row(
+            "SELECT nonce, expires FROM challenges WHERE grant_id = ?1",
+            [first],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .unwrap();
     assert_eq!(saved, (nonce[3..].to_vec(), 1 + hub::CHALLENGE_TTL as i64));
     assert!(limits.issue(&mut hub, &second_body, 2, now).is_ok());
     assert_eq!(
-        limits.issue(&mut hub, &first_body, 2, now + refill - Duration::from_nanos(1)),
+        limits.issue(
+            &mut hub,
+            &first_body,
+            2,
+            now + refill - Duration::from_nanos(1)
+        ),
         Err(hub::Error::Overloaded),
     );
     assert!(limits.issue(&mut hub, &first_body, 2, now + refill).is_ok());
@@ -672,13 +684,18 @@ fn a_failed_proof_spends_a_grant_token_without_writing() {
     let mut storage = SqliteStorage::open(&database, origin).unwrap();
     let collection = [5; 32];
     let grant = [6; 16];
-    storage.transaction(|tx| {
-        tx.save_grant(grant, Grant {
-            collection,
-            service_key: [0; 65],
-            scope: Scope::Device([7; 16]),
+    storage
+        .transaction(|tx| {
+            tx.save_grant(
+                grant,
+                Grant {
+                    collection,
+                    service_key: [0; 65],
+                    scope: Scope::Device([7; 16]),
+                },
+            )
         })
-    }).unwrap();
+        .unwrap();
     let mut hub = Hub::new(origin, storage, SystemEntropy).unwrap();
     let mut limits = ChallengeLimits::default();
     let now = std::time::Instant::now();
@@ -689,18 +706,37 @@ fn a_failed_proof_spends_a_grant_token_without_writing() {
     }
 
     let observer = rusqlite::Connection::open(&database).unwrap();
-    observer.execute_batch(
-        "CREATE TRIGGER reject_challenge_delete BEFORE DELETE ON challenges
+    observer
+        .execute_batch(
+            "CREATE TRIGGER reject_challenge_delete BEFORE DELETE ON challenges
          BEGIN SELECT RAISE(ABORT, 'challenge delete attempted'); END;",
-    ).unwrap();
+        )
+        .unwrap();
 
     let mut buffer = [0; 192];
     let mut read = Body::new(&Request::RosterRead { after: None }, &mut buffer).unwrap();
-    let service = Service { origin, grant: &grant, collection: &collection };
-    let invalid = read.sign(&service, Challenge::decode(&reply).unwrap(), |_| Ok([1; 64])).unwrap();
+    let service = Service {
+        origin,
+        grant: &grant,
+        collection: &collection,
+    };
+    let invalid = read
+        .sign(
+            &service,
+            Challenge::decode(&reply).unwrap(),
+            |_| Ok([1; 64]),
+        )
+        .unwrap();
     let mut report = RequestReport::default();
     assert_eq!(
-        limits.handle(&mut hub, Operation::RosterRead, invalid, 1, now, &mut report),
+        limits.handle(
+            &mut hub,
+            Operation::RosterRead,
+            invalid,
+            1,
+            now,
+            &mut report
+        ),
         Err(hub::Error::Refused),
     );
     assert!(report.proof_rejected);
@@ -709,10 +745,13 @@ fn a_failed_proof_spends_a_grant_token_without_writing() {
         limits.issue(&mut hub, &body, 1, now),
         Err(hub::Error::Overloaded),
     );
-    let saved: Vec<u8> = observer.query_row(
-        "SELECT nonce FROM challenges WHERE grant_id = ?1",
-        [grant], |row| row.get(0),
-    ).unwrap();
+    let saved: Vec<u8> = observer
+        .query_row(
+            "SELECT nonce FROM challenges WHERE grant_id = ?1",
+            [grant],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(saved, reply[3..]);
 }
 

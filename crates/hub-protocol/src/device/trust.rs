@@ -54,7 +54,12 @@ pub fn spki_digest(spki_der: &[u8]) -> Hash {
 
 /// Decide one handshake against the enrolled origin and trust.
 pub fn check(origin: &Origin, trust: &Trust, seen: &Handshake<'_>) -> Result<(), Refusal> {
-    decide(origin, trust, seen, cfg!(feature = "reviewed-ca-date-exception"))
+    decide(
+        origin,
+        trust,
+        seen,
+        cfg!(feature = "reviewed-ca-date-exception"),
+    )
 }
 
 fn decide(
@@ -99,42 +104,97 @@ mod tests {
             service: Default::default(),
             wrap: Default::default(),
         };
-        let at = crate::roster::Checkpoint { collection: [1; 32], head: [2; 32], version: 0, epoch: 0 };
-        super::super::credentials::DeviceCredentials::new(ORIGIN, Trust::Ca, [3; 16], [4; 16], secrets, at)
-            .unwrap()
-            .origin
+        let at = crate::roster::Checkpoint {
+            collection: [1; 32],
+            head: [2; 32],
+            version: 0,
+            epoch: 0,
+        };
+        super::super::credentials::DeviceCredentials::new(
+            ORIGIN,
+            Trust::Ca,
+            [3; 16],
+            [4; 16],
+            secrets,
+            at,
+        )
+        .unwrap()
+        .origin
     }
 
     fn good(dates: Dates) -> Handshake<'static> {
-        Handshake { origin: ORIGIN, chain: true, hostname: true, dates, leaf_spki: [7; 32] }
+        Handshake {
+            origin: ORIGIN,
+            chain: true,
+            hostname: true,
+            dates,
+            leaf_spki: [7; 32],
+        }
     }
 
     #[test]
     fn a_pin_accepts_only_the_pinned_leaf_at_the_enrolled_origin() {
         let pin = Trust::Pin([7; 32]);
         // A pin needs no chain, hostname or dates.
-        let seen = Handshake { chain: false, hostname: false, ..good(Dates::Unchecked) };
+        let seen = Handshake {
+            chain: false,
+            hostname: false,
+            ..good(Dates::Unchecked)
+        };
         assert_eq!(decide(&origin(), &pin, &seen, false), Ok(()));
-        let wrong = Handshake { leaf_spki: [8; 32], ..good(Dates::Trusted) };
+        let wrong = Handshake {
+            leaf_spki: [8; 32],
+            ..good(Dates::Trusted)
+        };
         assert_eq!(decide(&origin(), &pin, &wrong, true), Err(Refusal::Pin));
-        let elsewhere = Handshake { origin: "https://hub.example.com", ..good(Dates::Trusted) };
-        assert_eq!(decide(&origin(), &pin, &elsewhere, true), Err(Refusal::Origin));
+        let elsewhere = Handshake {
+            origin: "https://hub.example.com",
+            ..good(Dates::Trusted)
+        };
+        assert_eq!(
+            decide(&origin(), &pin, &elsewhere, true),
+            Err(Refusal::Origin)
+        );
     }
 
     #[test]
     fn ca_mode_needs_chain_hostname_and_trusted_dates() {
         let ca = Trust::Ca;
         assert_eq!(decide(&origin(), &ca, &good(Dates::Trusted), false), Ok(()));
-        let unchained = Handshake { chain: false, ..good(Dates::Trusted) };
+        let unchained = Handshake {
+            chain: false,
+            ..good(Dates::Trusted)
+        };
         assert_eq!(decide(&origin(), &ca, &unchained, true), Err(Refusal::Ca));
-        let misnamed = Handshake { hostname: false, ..good(Dates::Trusted) };
-        assert_eq!(decide(&origin(), &ca, &misnamed, true), Err(Refusal::Hostname));
-        let elsewhere = Handshake { origin: "https://other.example.com:8443", ..good(Dates::Trusted) };
-        assert_eq!(decide(&origin(), &ca, &elsewhere, true), Err(Refusal::Origin));
+        let misnamed = Handshake {
+            hostname: false,
+            ..good(Dates::Trusted)
+        };
+        assert_eq!(
+            decide(&origin(), &ca, &misnamed, true),
+            Err(Refusal::Hostname)
+        );
+        let elsewhere = Handshake {
+            origin: "https://other.example.com:8443",
+            ..good(Dates::Trusted)
+        };
+        assert_eq!(
+            decide(&origin(), &ca, &elsewhere, true),
+            Err(Refusal::Origin)
+        );
         // Untrusted time refuses unless the reviewed exception is built in.
-        assert_eq!(decide(&origin(), &ca, &good(Dates::Unchecked), false), Err(Refusal::UntrustedTime));
-        assert_eq!(decide(&origin(), &ca, &good(Dates::Unchecked), true), Ok(()));
+        assert_eq!(
+            decide(&origin(), &ca, &good(Dates::Unchecked), false),
+            Err(Refusal::UntrustedTime)
+        );
+        assert_eq!(
+            decide(&origin(), &ca, &good(Dates::Unchecked), true),
+            Ok(())
+        );
         let shipped = check(&origin(), &ca, &good(Dates::Unchecked));
-        assert_eq!(shipped.is_ok(), cfg!(feature = "reviewed-ca-date-exception"));
+        assert_eq!(
+            shipped.is_ok(),
+            cfg!(feature = "reviewed-ca-date-exception")
+        );
     }
 }

@@ -149,10 +149,18 @@ impl Context<'_> {
         let core = fixed(intent.field(4)?)?;
         let existing = tx.cutover(&self.scope)?;
         let (active, target) = match existing {
-            Some(saved) if self.collection.fenced && saved.intent == digest && saved.core == core
-                && saved.inventory.is_none() == max_sources.is_some() => (saved, None),
+            Some(saved)
+                if self.collection.fenced
+                    && saved.intent == digest
+                    && saved.core == core
+                    && saved.inventory.is_none() == max_sources.is_some() =>
+            {
+                (saved, None)
+            }
             None if !self.collection.fenced => {
-                let target = head.removal_target(&core, &mut [0; 2048]).ok_or(Error::Refused)?;
+                let target = head
+                    .removal_target(&core, &mut [0; 2048])
+                    .ok_or(Error::Refused)?;
                 let inventory = if max_sources.is_none() {
                     let sources = tx.inventory(&self.scope)?;
                     if sources.iter().any(|source| source.revision == u32::MAX) {
@@ -162,7 +170,15 @@ impl Context<'_> {
                 } else {
                     None
                 };
-                (Cutover { intent: digest, core, fence: self.challenge, inventory }, Some(target))
+                (
+                    Cutover {
+                        intent: digest,
+                        core,
+                        fence: self.challenge,
+                        inventory,
+                    },
+                    Some(target),
+                )
             }
             _ => return Err(Error::Refused),
         };
@@ -229,7 +245,11 @@ impl Context<'_> {
         }
         let active = self.active_cutover(tx, intent)?;
         let digest = abort_digest(intent, fence).map_err(|_| Error::Invalid)?;
-        if active.fence != *fence || !head.permits_cutover(&digest, signature).map_err(|_| Error::Refused)? {
+        if active.fence != *fence
+            || !head
+                .permits_cutover(&digest, signature)
+                .map_err(|_| Error::Refused)?
+        {
             return Err(Error::Refused);
         }
         let mut collection = self.collection.clone();
@@ -239,7 +259,11 @@ impl Context<'_> {
         self.remember(tx, epoch, Some(*fence))
     }
 
-    pub(super) fn active_cutover(&self, tx: &mut impl Transaction, intent: &Hash) -> Result<Cutover> {
+    pub(super) fn active_cutover(
+        &self,
+        tx: &mut impl Transaction,
+        intent: &Hash,
+    ) -> Result<Cutover> {
         if !self.authority || !self.collection.fenced {
             return Err(Error::Refused);
         }
@@ -266,10 +290,15 @@ impl Context<'_> {
     }
 
     pub(super) fn active_merkle(
-        &self, tx: &mut impl Transaction, fence: Fence,
+        &self,
+        tx: &mut impl Transaction,
+        fence: Fence,
     ) -> Result<(Cutover, Root)> {
         let active = self.active_cutover(tx, &fence.intent)?;
-        let root = active.inventory.filter(|_| active.fence == fence.fence).ok_or(Error::Refused)?;
+        let root = active
+            .inventory
+            .filter(|_| active.fence == fence.fence)
+            .ok_or(Error::Refused)?;
         Ok((active, root))
     }
 
@@ -283,13 +312,20 @@ impl Context<'_> {
         let header = envelope.field(0)?.view(Form::RecordHeader);
         let book = fixed(header.field(3)?)?;
         let source = tx.record(&self.scope, &book)?.ok_or(Error::Refused)?;
-        let source = Source { book, revision: source.revision, digest: source.digest };
+        let source = Source {
+            book,
+            revision: source.revision,
+            digest: source.digest,
+        };
         let revision = migration(header, cutover, at, &source)?;
-        Ok((book, Record {
-            revision,
-            digest: sha256(envelope.encoded()),
-            envelope: envelope.encoded().into(),
-        }))
+        Ok((
+            book,
+            Record {
+                revision,
+                digest: sha256(envelope.encoded()),
+                envelope: envelope.encoded().into(),
+            },
+        ))
     }
 
     pub(super) fn cutover_commit(
@@ -360,20 +396,39 @@ impl Context<'_> {
     }
 
     fn replacements(
-        &self, tx: &mut impl Transaction, cutover: &Cutover, at: &Checkpoint, sources: Vec<Source>,
+        &self,
+        tx: &mut impl Transaction,
+        cutover: &Cutover,
+        at: &Checkpoint,
+        sources: Vec<Source>,
     ) -> Result<Vec<(ManifestEntry, Record)>> {
-        sources.into_iter().map(|source| {
-            let staged = tx.staged_record(&self.scope, &source.book)?.ok_or(Error::Refused)?;
-            let envelope = codec().decode(Form::Envelope, &staged.envelope)?;
-            if staged.digest != sha256(&staged.envelope)
-                || staged.revision != migration(
-                    envelope.field(0)?.view(Form::RecordHeader), cutover, at, &source,
-                )?
-            {
-                return Err(Error::Refused);
-            }
-            Ok((ManifestEntry { source, replacement: staged.digest }, staged))
-        }).collect()
+        sources
+            .into_iter()
+            .map(|source| {
+                let staged = tx
+                    .staged_record(&self.scope, &source.book)?
+                    .ok_or(Error::Refused)?;
+                let envelope = codec().decode(Form::Envelope, &staged.envelope)?;
+                if staged.digest != sha256(&staged.envelope)
+                    || staged.revision
+                        != migration(
+                            envelope.field(0)?.view(Form::RecordHeader),
+                            cutover,
+                            at,
+                            &source,
+                        )?
+                {
+                    return Err(Error::Refused);
+                }
+                Ok((
+                    ManifestEntry {
+                        source,
+                        replacement: staged.digest,
+                    },
+                    staged,
+                ))
+            })
+            .collect()
     }
 }
 

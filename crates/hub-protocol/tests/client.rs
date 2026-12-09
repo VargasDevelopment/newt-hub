@@ -35,7 +35,8 @@ fn the_abort_signature_pins_its_tag_and_version() {
         &[0x11; 32],
         &[0x58, 0x20],
         &[0x22; 32],
-    ].concat();
+    ]
+    .concat();
     let form = newt_hub_protocol::wire::Form::CutoverAbort;
     codec().validate(form, &preimage).unwrap();
     assert_eq!(
@@ -326,8 +327,10 @@ fn a_body_is_served_once_and_its_receipt_answers_only_it() {
             .unwrap();
         let challenge = Challenge::decode(&ask).unwrap();
         let operation = body.operation();
-        let body = body.sign_p256::<HostPort>(service, challenge, &SERVICE, &mut fresh(1))
-            .unwrap().to_vec();
+        let body = body
+            .sign_p256::<HostPort>(service, challenge, &SERVICE, &mut fresh(1))
+            .unwrap()
+            .to_vec();
         (net.hub.handle(operation, &body, net.now), body)
     };
     let mut buffer = [0; RECORD_BODY];
@@ -580,15 +583,31 @@ fn the_largest_forms_fit_their_constants_exactly() {
     assert_eq!(body.len(), RECORD_BODY);
 
     let authority = net.hub.issue_grant(collection, A).unwrap();
-    let main = Service { grant: &authority, ..service };
-    let challenge = net.hub.handle(Operation::Challenge, &main.ask(), net.now).unwrap();
+    let main = Service {
+        grant: &authority,
+        ..service
+    };
+    let challenge = net
+        .hub
+        .handle(Operation::Challenge, &main.ask(), net.now)
+        .unwrap();
     let mut request = [0; Body::OVERHEAD + 1];
-    let mut open = client::pairing::PairingRequest::Open.body(&mut request).unwrap();
-    let signed = open.sign(&main, Challenge::decode(&challenge).unwrap(), |digest| {
-        Ok(Key::new(2).sign_prehash(digest))
-    }).unwrap();
-    let reply = net.hub.handle(Operation::PairingOpen, signed, net.now).unwrap();
-    assert_eq!(client::pairing::Opened::decode(&reply).unwrap().expires_at, net.now + hub::RELAY_TTL);
+    let mut open = client::pairing::PairingRequest::Open
+        .body(&mut request)
+        .unwrap();
+    let signed = open
+        .sign(&main, Challenge::decode(&challenge).unwrap(), |digest| {
+            Ok(Key::new(2).sign_prehash(digest))
+        })
+        .unwrap();
+    let reply = net
+        .hub
+        .handle(Operation::PairingOpen, signed, net.now)
+        .unwrap();
+    assert_eq!(
+        client::pairing::Opened::decode(&reply).unwrap().expires_at,
+        net.now + hub::RELAY_TTL
+    );
     // RecordCas uses a one-byte operation. CutoverAbort needs two.
     assert_eq!(receipt.len() + 1, MAX_RECEIPT);
 }
@@ -609,25 +628,40 @@ fn widest_migration_batches_fit_the_device_and_server_body_bounds() {
             &Position {
                 revision: u32::MAX,
                 predecessor: Some([9; 32]),
-                binding: Binding::Migration { parent, target, core: [7; 32] },
+                binding: Binding::Migration {
+                    parent,
+                    target,
+                    core: [7; 32],
+                },
                 ..ordinary()
             },
             &mut envelope_bytes,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(envelope.len(), envelope_size);
         let batch = stage_batch(
-            Fence { intent: [1; 32], fence: [2; 32] },
+            Fence {
+                intent: [1; 32],
+                fence: [2; 32],
+            },
             [envelope; BATCH].into_iter(),
             &mut buffer,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(batch.request().len() + Body::OVERHEAD, post_size);
     }
     assert_eq!(MAX_MIGRATION_ENVELOPE, 771);
     for count in [4_096, 65_536] {
-        let root = Root { count, hash: [3; 32] };
+        let root = Root {
+            count,
+            hash: [3; 32],
+        };
         assert_eq!(read_capacity(root, Some(root)), BATCH);
     }
-    let biggest = Root { count: u32::MAX, hash: [3; 32] };
+    let biggest = Root {
+        count: u32::MAX,
+        hash: [3; 32],
+    };
     assert!((1..BATCH).contains(&read_capacity(biggest, Some(biggest))));
 }
 
@@ -850,23 +884,37 @@ fn an_authentic_record_without_a_locator_does_not_open() {
 fn a_replacement_must_open_to_the_original_locator_under_the_issued_key() {
     let at = checkpoint(3, 1);
     let position = Position {
-        binding: Binding::Migration { parent: checkpoint(2, 0), target: at, core: [0xab; 32] },
+        binding: Binding::Migration {
+            parent: checkpoint(2, 0),
+            target: at,
+            core: [0xab; 32],
+        },
         ..ordinary()
     };
     let mut bytes = [0; MAX_ORDINARY_ENVELOPE + 128];
     let envelope = client::seal_position(&mut fresh(1), &CONTENT, &position, &mut bytes).unwrap();
     let mut bucket = [0; RECORD_BUCKET];
     let expected = sha256(position.locator);
-    let verify = |bytes: &[u8], key: &[u8; 32], digest: &[u8; 32], bucket: &mut [u8; RECORD_BUCKET]| {
-        client::cutover::verify_replacement(P256::HOST, bytes, &at, &BOOK, key, digest, bucket)
-    };
+    let verify =
+        |bytes: &[u8], key: &[u8; 32], digest: &[u8; 32], bucket: &mut [u8; RECORD_BUCKET]| {
+            client::cutover::verify_replacement(P256::HOST, bytes, &at, &BOOK, key, digest, bucket)
+        };
     assert_eq!(verify(envelope, &CONTENT, &expected, &mut bucket), Ok(()));
     assert_eq!(bucket, [0; RECORD_BUCKET]);
-    assert_eq!(verify(envelope, &CONTENT, &[0; 32], &mut bucket), Err(Error::Invalid));
-    assert_eq!(verify(envelope, &[1; 32], &expected, &mut bucket), Err(Error::Crypto));
+    assert_eq!(
+        verify(envelope, &CONTENT, &[0; 32], &mut bucket),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        verify(envelope, &[1; 32], &expected, &mut bucket),
+        Err(Error::Crypto)
+    );
     let mut changed = envelope.to_vec();
     *changed.last_mut().unwrap() ^= 1;
-    assert_eq!(verify(&changed, &CONTENT, &expected, &mut bucket), Err(Error::Crypto));
+    assert_eq!(
+        verify(&changed, &CONTENT, &expected, &mut bucket),
+        Err(Error::Crypto)
+    );
     assert_eq!(bucket, [0; RECORD_BUCKET]);
 }
 

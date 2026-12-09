@@ -141,13 +141,25 @@ impl<S: Signer> Client<S> {
 
     /// Begin or resume the exact frozen write set for a signed removal.
     pub fn begin_cutover(
-        &self, transport: &mut impl Transport, intent: &[u8], signature: &[u8; 64],
+        &self,
+        transport: &mut impl Transport,
+        intent: &[u8],
+        signature: &[u8; 64],
     ) -> Result<Vec<client::cutover::Source>> {
-        let request = encode(intent.len() + 70, |out| client::cutover::write_begin(out, intent, signature))?;
+        let request = encode(intent.len() + 70, |out| {
+            client::cutover::write_begin(out, intent, signature)
+        })?;
         let reply = self.call(transport, Operation::CutoverBegin, &request)?;
-        let service = Service { origin: &self.origin, grant: &self.grant, collection: &self.collection };
-        Ok(client::cutover::began(&service, &sha256(&request), intent, &reply)?
-            .sources()?.collect::<client::Result<_>>()?)
+        let service = Service {
+            origin: &self.origin,
+            grant: &self.grant,
+            collection: &self.collection,
+        };
+        Ok(
+            client::cutover::began(&service, &sha256(&request), intent, &reply)?
+                .sources()?
+                .collect::<client::Result<_>>()?,
+        )
     }
 
     /// Send a mutation and check that the receipt answers exactly it.
@@ -259,7 +271,9 @@ pub fn roster_commit(signed: &[u8], wraps: &[impl AsRef<[u8]>]) -> Result<Vec<u8
 
 /// A cutover/stage request for one sealed replacement.
 pub fn cutover_stage(intent: &Hash, envelope: &[u8]) -> Result<Vec<u8>> {
-    Ok(encode(envelope.len() + 35, |out| client::cutover::write_stage(out, intent, envelope))?)
+    Ok(encode(envelope.len() + 35, |out| {
+        client::cutover::write_stage(out, intent, envelope)
+    })?)
 }
 
 /// A cutover/commit request for the staged intent with this digest.

@@ -1,6 +1,9 @@
 use std::{fs, io, path::Path, time::Duration};
 
-use newt_hub_protocol::{verify::p256_point, wire::{Codec, Form, V1Bounds}};
+use newt_hub_protocol::{
+    verify::p256_point,
+    wire::{Codec, Form, V1Bounds},
+};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, config::DbConfig};
 

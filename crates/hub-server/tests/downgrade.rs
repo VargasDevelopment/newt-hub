@@ -84,7 +84,11 @@ fn preserves_every_v6_table_and_row() {
         INSERT INTO records VALUES (x'aa', x'33', 1, x'44', x'55');
         INSERT INTO pairing_rendezvous VALUES (x'aa', x'22', 123456, 600, x'02', x'ff');
     ").unwrap();
-    db.execute("UPDATE successors SET bytes = ?1", [support::fixture("first-add")]).unwrap();
+    db.execute(
+        "UPDATE successors SET bytes = ?1",
+        [support::fixture("first-add")],
+    )
+    .unwrap();
     let mut expected = rows(&db);
     assert_eq!(expected.remove("pairing_rendezvous").unwrap().len(), 1);
     assert!(expected.remove("manifest_rows").unwrap().is_empty());
@@ -151,11 +155,13 @@ fn refuses_collection_above_the_v6_record_limit() {
              VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 201
          )
          INSERT INTO records SELECT x'aa', CAST(n AS BLOB), 1, x'cc', x'dd' FROM seq;",
-    ).unwrap();
+    )
+    .unwrap();
     drop(db);
     refused(&path, "v6 inline cutover limit");
     let db = Connection::open(&path).unwrap();
-    db.execute("DELETE FROM records WHERE book = CAST(201 AS BLOB)", []).unwrap();
+    db.execute("DELETE FROM records WHERE book = CAST(201 AS BLOB)", [])
+        .unwrap();
     drop(db);
     assert!(downgrade(&path).status.success());
 }

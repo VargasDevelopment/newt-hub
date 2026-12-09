@@ -52,9 +52,9 @@ fn codec() -> Codec<'static> {
 /// any unsigned-integer version this image does not know (anything other than 1).
 pub(crate) fn newer_tagged_version(bytes: &[u8], form: Form) -> bool {
     let mut input = Decoder::new(bytes);
-    let Ok(count) = input.array(bytes.len()) else { return false };
+    let Ok(count) = input.array(bytes.len()) else {
+        return false;
+    };
     let Some(tag) = form.tag() else { return false };
-    count >= 2
-        && input.uint() == Ok(tag)
-        && matches!(input.uint(), Ok(version) if version != 1)
+    count >= 2 && input.uint() == Ok(tag) && matches!(input.uint(), Ok(version) if version != 1)
 }

@@ -88,13 +88,21 @@ fn an_expired_pairing_grant_gets_403_at_challenge() {
     let config = config(&dir.0, HUB_A);
     let mut store = SqliteStorage::open(&config.database, origin).unwrap();
     let grant = [0x35; 16];
-    store.transaction(|tx| {
-        tx.save_grant(grant, Grant {
-            collection: [0x36; 32],
-            service_key: [0; 65],
-            scope: Scope::Pairing { attempt: grant, expires: 1 },
+    store
+        .transaction(|tx| {
+            tx.save_grant(
+                grant,
+                Grant {
+                    collection: [0x36; 32],
+                    service_key: [0; 65],
+                    scope: Scope::Pairing {
+                        attempt: grant,
+                        expires: 1,
+                    },
+                },
+            )
         })
-    }).unwrap();
+        .unwrap();
     drop(store);
 
     let instance = Instance::start(&config).unwrap();
@@ -480,7 +488,10 @@ fn official_setup_file_names_the_ca_profile_instead_of_the_private_listener_pin(
     newt_hub_server::add_a_newt(&config, &setup).unwrap();
     let text = std::fs::read_to_string(setup).unwrap();
     let lines = text.lines().collect::<Vec<_>>();
-    assert_eq!(&lines[..4], &["newt-sync 1", "first", "https://hub.readnewt.com", "ca"]);
+    assert_eq!(
+        &lines[..4],
+        &["newt-sync 1", "first", "https://hub.readnewt.com", "ca"]
+    );
     assert_eq!(lines[4].len(), 64);
 }
 
@@ -669,7 +680,10 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     });
     let b = Client::new(HUB_A.0, &trust, grant_b, collection, Key::new(4)).unwrap();
     let read = client::record_read(&[5; 16]);
-    assert_eq!(b.call(&mut net, Operation::RecordRead, &read), Ok(vec![0xf6]));
+    assert_eq!(
+        b.call(&mut net, Operation::RecordRead, &read),
+        Ok(vec![0xf6])
+    );
 
     // Obtain a live challenge and signed request for B before retiring it.
     let pre_signed = {
@@ -681,8 +695,15 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     let collection_hex = hex(&collection);
     let b_hex = hex(&B);
     let missing_db = dir.0.join("missing.sqlite");
-    assert_eq!(run_control(&["retire", &collection_hex]).status.code(), Some(2));
-    assert!(!run_control(&["retire", "not-hex", &b_hex, db_path, control_path]).status.success());
+    assert_eq!(
+        run_control(&["retire", &collection_hex]).status.code(),
+        Some(2)
+    );
+    assert!(
+        !run_control(&["retire", "not-hex", &b_hex, db_path, control_path])
+            .status
+            .success()
+    );
     let missing = run_control(&[
         "retire",
         &collection_hex,
@@ -695,7 +716,13 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     let bad_collection = run_control(&["retire", &"aa".repeat(32), &b_hex, db_path, control_path]);
     assert!(!bad_collection.status.success());
     assert!(String::from_utf8_lossy(&bad_collection.stderr).contains("unknown collection"));
-    let bad_device = run_control(&["retire", &collection_hex, &"bb".repeat(16), db_path, control_path]);
+    let bad_device = run_control(&[
+        "retire",
+        &collection_hex,
+        &"bb".repeat(16),
+        db_path,
+        control_path,
+    ]);
     assert!(!bad_device.status.success());
     assert!(String::from_utf8_lossy(&bad_device.stderr).contains("unknown device"));
     let a_hex = hex(&A);
@@ -708,7 +735,11 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
 
     // Retire B inside the control fence; second run (uppercase hex) is idempotent.
     let first = run_control(&["retire", &collection_hex, &b_hex, db_path, control_path]);
-    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
     assert_eq!(first.stdout, b"retired\n");
     let second = run_control(&[
         "retire",
@@ -717,16 +748,29 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
         db_path,
         control_path,
     ]);
-    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
     assert_eq!(second.stdout, b"retired\n");
-    assert_eq!(run_control(&["status", control_path]).stdout, b"sync-only\n");
+    assert_eq!(
+        run_control(&["status", control_path]).stdout,
+        b"sync-only\n"
+    );
 
     // B is denied on its pre-issued signed call and on new challenges.
     let refused = (StatusCode::FORBIDDEN, Vec::new());
     let cbor = "application/cbor";
-    assert_eq!(net.send("record/read", &[cbor], pre_signed).unwrap(), refused);
+    assert_eq!(
+        net.send("record/read", &[cbor], pre_signed).unwrap(),
+        refused
+    );
     let b_challenge = [0x81, 0x50].into_iter().chain(grant_b).collect::<Vec<_>>();
-    assert_eq!(net.send("challenge", &[cbor], b_challenge).unwrap(), refused);
+    assert_eq!(
+        net.send("challenge", &[cbor], b_challenge).unwrap(),
+        refused
+    );
     assert_eq!(
         b.call(&mut net, Operation::RecordRead, &read),
         Err(client::Error::Refused)
@@ -744,7 +788,8 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     );
     assert_eq!(a.call(&mut net, Operation::RecordRead, &read), Ok(sealed));
 
-    let (mut store, _) = newt_hub_server::sqlite::SqliteStorage::open_existing(&config.database).unwrap();
+    let (mut store, _) =
+        newt_hub_server::sqlite::SqliteStorage::open_existing(&config.database).unwrap();
     store
         .transaction(|tx| {
             assert!(tx.retired(&collection, &B)?);

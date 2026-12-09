@@ -1,7 +1,7 @@
 mod add;
-mod remove;
 #[cfg(all(feature = "host-verify", not(target_os = "none")))]
 pub mod durable;
+mod remove;
 
 pub use add::{Add, signed_successor};
 pub use remove::{MAX_ROTATION_WRAP, Removal};
@@ -472,7 +472,11 @@ impl VerifiedRoster {
             .map(|member| (member.service, member.role == 1))
     }
 
-    #[cfg(all(feature = "client-crypto", feature = "host-verify", not(target_os = "none")))]
+    #[cfg(all(
+        feature = "client-crypto",
+        feature = "host-verify",
+        not(target_os = "none")
+    ))]
     pub(crate) fn device_ids(&self) -> impl Iterator<Item = &Id> {
         self.devices().iter().map(|member| &member.id)
     }

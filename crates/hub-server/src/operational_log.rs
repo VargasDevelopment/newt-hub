@@ -1,8 +1,4 @@
-use std::{
-    fmt, io,
-    net::IpAddr,
-    time::Instant,
-};
+use std::{fmt, io, net::IpAddr, time::Instant};
 
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use newt_hub_protocol::hub::{Operation, RecordOutcome};

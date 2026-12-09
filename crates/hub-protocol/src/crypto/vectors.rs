@@ -215,7 +215,10 @@ pub fn p256<P: crate::ecdsa::P256Port>() -> [u8; 2] {
         let valid = actual == expected && verify::<P>(&public, &digest, &actual) == Ok(true);
         let mut corrupt = actual;
         corrupt[0] ^= 1;
-        Some([u8::from(!valid), u8::from(verify::<P>(&public, &digest, &corrupt) != Ok(false))])
+        Some([
+            u8::from(!valid),
+            u8::from(verify::<P>(&public, &digest, &corrupt) != Ok(false)),
+        ])
     })();
     matches.unwrap_or([1, 1])
 }

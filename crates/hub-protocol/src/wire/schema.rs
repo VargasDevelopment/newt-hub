@@ -153,7 +153,8 @@ const REASON: Field = Uint(1, 2);
 impl Form {
     pub fn tag(self) -> Option<u64> {
         let value = self as u8;
-        (value <= SuppressionEntry as u8 || matches!(self, CutoverAbort | ManifestRoot)).then_some(u64::from(value))
+        (value <= SuppressionEntry as u8 || matches!(self, CutoverAbort | ManifestRoot))
+            .then_some(u64::from(value))
     }
 
     pub fn position(self, name: Name) -> Option<usize> {

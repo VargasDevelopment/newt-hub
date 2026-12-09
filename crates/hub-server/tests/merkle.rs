@@ -5,7 +5,10 @@ use std::{net::Ipv4Addr, path::Path};
 
 use newt_hub_protocol::{
     Encoder,
-    client::{Body, Read, Service, cutover, merkle as wire, pairing::{Opened, redeem_code}},
+    client::{
+        Body, Read, Service, cutover, merkle as wire,
+        pairing::{Opened, redeem_code},
+    },
     crypto::{NetworkEntropy, TryCryptoRng, TryRng, sha256},
     hub::{
         MAX_BODY, MAX_RECORDS, Operation,
@@ -256,7 +259,11 @@ impl Attempt {
         self.package_manifest(parent, out.finish())
     }
 
-    fn package_manifest(&self, parent: &VerifiedRoster, manifest: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    fn package_manifest(
+        &self,
+        parent: &VerifiedRoster,
+        manifest: &[u8],
+    ) -> (Vec<u8>, Vec<Vec<u8>>) {
         let mut body = [0; 2400];
         let mut wraps = [[0; MAX_ROTATION_WRAP]; 3];
         let removal = parent
@@ -482,7 +489,9 @@ fn invalid_batch_and_root_leave_live_places_intact_and_abort_releases_staging() 
     let mut net = local.transport();
     let attempt = Attempt::new(&local.parent, B);
     let collection = attempt.at.collection;
-    let opened = main.call(&mut net, Operation::PairingOpen, &[0x80]).unwrap();
+    let opened = main
+        .call(&mut net, Operation::PairingOpen, &[0x80])
+        .unwrap();
     let code = Opened::decode(&opened).unwrap().code;
     let (fence, root) = attempt.begin(&main, &mut net, &local.grants[0]);
     assert_eq!(
@@ -492,8 +501,13 @@ fn invalid_batch_and_root_leave_live_places_intact_and_abort_releases_staging() 
     let mut redeem = [0; 512];
     let redeem = redeem_code(code, &third_device(), &mut redeem).unwrap();
     assert_eq!(
-        net.send(Operation::PairingRedeem.suffix(), &["application/cbor"], redeem.to_vec())
-            .unwrap().0,
+        net.send(
+            Operation::PairingRedeem.suffix(),
+            &["application/cbor"],
+            redeem.to_vec()
+        )
+        .unwrap()
+        .0,
         403,
     );
     assert_eq!(
@@ -672,17 +686,27 @@ fn second_rotation_rejects_lost_replacement(merkle: bool) {
             collection: &next.at.collection,
         };
         let inventory = cutover::began(&service, &digest, &next.intent, &reply).unwrap();
-        let sources: Vec<_> = inventory.sources().unwrap().collect::<Result<_, _>>().unwrap();
-        let [source] = sources.as_slice() else { panic!("expected one surviving record") };
+        let sources: Vec<_> = inventory
+            .sources()
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let [source] = sources.as_slice() else {
+            panic!("expected one surviving record")
+        };
         let replacement = next.replacement(*source);
         let intent = sha256(&next.intent);
         let mut request = [0; 2048];
         let stage = cutover::stage(&intent, &replacement, &mut request).unwrap();
-        assert!(main.mutate(&mut net, stage.operation(), stage.request()).is_ok());
+        assert!(
+            main.mutate(&mut net, stage.operation(), stage.request())
+                .is_ok()
+        );
         let mut buf = [0; 128];
         let mut out = Encoder::new(&mut buf);
         out.array(2).unwrap();
-        out.uint(newt_hub_protocol::wire::Form::RotationManifest as u64).unwrap();
+        out.uint(newt_hub_protocol::wire::Form::RotationManifest as u64)
+            .unwrap();
         out.array(1).unwrap();
         cutover::replacement(&mut out, source, &sha256(&replacement)).unwrap();
         let (signed, wraps) = next.package_manifest(&parent, out.finish());
@@ -700,21 +724,30 @@ fn merkle_begin_rejects_exhausted_revision_before_retirement() {
     let local = Local::start(&dir.0, 1, 2);
     let mut net = local.transport();
     let main = local.device(0);
-    let opened = main.call(&mut net, Operation::PairingOpen, &[0x80]).unwrap();
+    let opened = main
+        .call(&mut net, Operation::PairingOpen, &[0x80])
+        .unwrap();
     let code = Opened::decode(&opened).unwrap().code;
     let db = rusqlite::Connection::open(&local.config.database).unwrap();
-    db.execute("UPDATE records SET revision = ?1", [u32::MAX]).unwrap();
+    db.execute("UPDATE records SET revision = ?1", [u32::MAX])
+        .unwrap();
 
     let attempt = Attempt::new(&local.parent, B);
     let signature = Key::new(1).sign_prehash(&sha256(&attempt.intent));
     let mut request = [0; 512];
     let begin = wire::begin(&attempt.intent, &signature, &mut request).unwrap();
-    assert_eq!(main.call(&mut net, begin.operation(), begin.request()), Err(Error::Refused));
-    local.store().transaction(|tx| {
-        let scope = &attempt.at.collection;
-        assert!(!tx.collection(scope)?.unwrap().fenced);
-        assert!(!tx.retired(scope, &B)?);
-        assert!(tx.rendezvous_by_code(code)?.is_some());
-        Ok(())
-    }).unwrap();
+    assert_eq!(
+        main.call(&mut net, begin.operation(), begin.request()),
+        Err(Error::Refused)
+    );
+    local
+        .store()
+        .transaction(|tx| {
+            let scope = &attempt.at.collection;
+            assert!(!tx.collection(scope)?.unwrap().fenced);
+            assert!(!tx.retired(scope, &B)?);
+            assert!(tx.rendezvous_by_code(code)?.is_some());
+            Ok(())
+        })
+        .unwrap();
 }

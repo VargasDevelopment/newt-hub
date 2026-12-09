@@ -161,7 +161,9 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
         ),
         Ok(Outcome::Committed(added_1.head))
     );
-    let grant_b = provision(&cfg.database, HUB_A.0, |hub| hub.issue_grant(c1, B).unwrap());
+    let grant_b = provision(&cfg.database, HUB_A.0, |hub| {
+        hub.issue_grant(c1, B).unwrap()
+    });
     let b = Client::new(HUB_A.0, &trust, grant_b, c1, Key::new(4)).unwrap();
 
     let book_1 = [0x15; 16];
@@ -180,13 +182,15 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
     let redeem_1_req = redeem_code(opened_1.code, &member_b(), &mut [0; 512])
         .unwrap()
         .to_vec();
-    let redeemed_1 = Redeemed::decode(
-        &net.post(Operation::PairingRedeem, &redeem_1_req).unwrap(),
-    )
-    .unwrap();
+    let redeemed_1 =
+        Redeemed::decode(&net.post(Operation::PairingRedeem, &redeem_1_req).unwrap()).unwrap();
     let joiner_1 = Client::new(HUB_A.0, &trust, redeemed_1.grant, c1, Key::new(4)).unwrap();
     let relay_read_1 = client::relay(&redeemed_1.attempt, 1, None).unwrap();
-    assert!(joiner_1.call(&mut net, Operation::Relay, &relay_read_1).is_ok());
+    assert!(
+        joiner_1
+            .call(&mut net, Operation::Relay, &relay_read_1)
+            .is_ok()
+    );
 
     // Pre-sign requests for A, B, and active pairing joiner BEFORE containment.
     let pre_signed_a = {
@@ -227,8 +231,15 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
     // Input validation & no-op refusal checks.
     let c1_hex = hex(&c1);
     let missing_db = dir.0.join("missing.sqlite");
-    assert_eq!(run_control(&["retire-collection", &c1_hex]).status.code(), Some(2));
-    assert!(!run_control(&["retire-collection", "not-hex", db_path, control_path]).status.success());
+    assert_eq!(
+        run_control(&["retire-collection", &c1_hex]).status.code(),
+        Some(2)
+    );
+    assert!(
+        !run_control(&["retire-collection", "not-hex", db_path, control_path])
+            .status
+            .success()
+    );
     assert!(
         !run_control(&[
             "retire-collection",
@@ -239,14 +250,21 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
         .status
         .success()
     );
-    assert!(!missing_db.exists(), "retire-collection must never create a DB");
+    assert!(
+        !missing_db.exists(),
+        "retire-collection must never create a DB"
+    );
     let unknown = run_control(&["retire-collection", &"aa".repeat(32), db_path, control_path]);
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown collection"));
 
     // Retire Collection 1 (and verify idempotent uppercase repeat).
     let first = run_control(&["retire-collection", &c1_hex, db_path, control_path]);
-    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
     assert_eq!(first.stdout, b"retired\n");
     let second = run_control(&[
         "retire-collection",
@@ -254,7 +272,11 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
         db_path,
         control_path,
     ]);
-    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
     assert_eq!(second.stdout, b"retired\n");
 
     // Control mode stays open so unrelated collections experience zero downtime.
@@ -263,10 +285,17 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
     // Every route for Collection 1 now returns uniform 403.
     let cbor = "application/cbor";
     let refused = (StatusCode::FORBIDDEN, Vec::new());
-    assert_eq!(net.send("record/read", &[cbor], pre_signed_a).unwrap(), refused);
-    assert_eq!(net.send("record/read", &[cbor], pre_signed_b).unwrap(), refused);
     assert_eq!(
-        net.send(Operation::Relay.suffix(), &[cbor], pre_signed_joiner).unwrap(),
+        net.send("record/read", &[cbor], pre_signed_a).unwrap(),
+        refused
+    );
+    assert_eq!(
+        net.send("record/read", &[cbor], pre_signed_b).unwrap(),
+        refused
+    );
+    assert_eq!(
+        net.send(Operation::Relay.suffix(), &[cbor], pre_signed_joiner)
+            .unwrap(),
         refused
     );
 
@@ -274,8 +303,14 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
         let ch = [0x81, 0x50].into_iter().chain(grant).collect::<Vec<_>>();
         assert_eq!(net.send("challenge", &[cbor], ch).unwrap(), refused);
     }
-    assert_eq!(a.call(&mut net, Operation::RecordRead, &read_1), Err(client::Error::Refused));
-    assert_eq!(b.call(&mut net, Operation::RecordRead, &read_1), Err(client::Error::Refused));
+    assert_eq!(
+        a.call(&mut net, Operation::RecordRead, &read_1),
+        Err(client::Error::Refused)
+    );
+    assert_eq!(
+        b.call(&mut net, Operation::RecordRead, &read_1),
+        Err(client::Error::Refused)
+    );
     assert_eq!(
         a.call(&mut net, Operation::RosterRead, &client::roster_read(None)),
         Err(client::Error::Refused)
@@ -294,7 +329,10 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
     let replay_c1 = public_first_request(HUB_A.0, grant_a, &genesis_1, 2);
     assert_eq!(net.send(public_first, &[cbor], replay_c1).unwrap(), refused);
     let fresh_grant_c1 = public_first_request(HUB_A.0, [0x99; 16], &genesis_1, 2);
-    assert_eq!(net.send(public_first, &[cbor], fresh_grant_c1).unwrap(), refused);
+    assert_eq!(
+        net.send(public_first, &[cbor], fresh_grant_c1).unwrap(),
+        refused
+    );
 
     // Collection 2 continues syncing and pairing completely uninterrupted!
     assert_eq!(o.call(&mut net, Operation::RecordRead, &read_2), Ok(pos_2));
@@ -318,7 +356,10 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
     assert_eq!(&genesis_3[6..22], &[1; 16]);
     genesis_3[6..22].fill(0x33);
     let enroll_c3 = public_first_request(HUB_A.0, [0x33; 16], &genesis_3, 2);
-    assert_eq!(net.send(public_first, &[cbor], enroll_c3).unwrap().0, StatusCode::OK);
+    assert_eq!(
+        net.send(public_first, &[cbor], enroll_c3).unwrap().0,
+        StatusCode::OK
+    );
 
     // Durable DB state: C1 fenced + A & B retired + rendezvous/cutover cleared; C2 unfenced.
     let (mut store, _) = SqliteStorage::open_existing(&cfg.database).unwrap();

@@ -1,4 +1,4 @@
-use crate::client::merkle::{BATCH, PAGE, Fence};
+use crate::client::merkle::{BATCH, Fence, PAGE};
 use crate::wire::MAX_ROTATION_ROWS;
 use std::vec::Vec;
 
@@ -93,7 +93,8 @@ impl<'a> Request<'a> {
             | CutoverBeginMerkle | ManifestProof => 2,
             Relay | CutoverCommit | CutoverAbort | CutoverStageBatch | ManifestPage => 3,
             CutoverReadBatch => 4,
-            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem | CutoverBegin => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem
+            | CutoverBegin => return Err(Error::Invalid),
             _ => 1,
         };
         array(input, fields)?;
@@ -116,10 +117,12 @@ impl<'a> Request<'a> {
                 let (successor, wraps) = package(input)?;
                 Self::RosterCommit(successor, wraps)
             }
-            CutoverBeginMerkle =>
-                Self::CutoverBeginMerkle(codec().take(Form::CutoverIntent, input)?, *input.fixed()?),
-            CutoverReadBatch =>
-                Self::CutoverReadBatch(fence(input)?, read_index(input)?, count(input, BATCH)?),
+            CutoverBeginMerkle => {
+                Self::CutoverBeginMerkle(codec().take(Form::CutoverIntent, input)?, *input.fixed()?)
+            }
+            CutoverReadBatch => {
+                Self::CutoverReadBatch(fence(input)?, read_index(input)?, count(input, BATCH)?)
+            }
             CutoverStageBatch => {
                 let fence = fence(input)?;
                 let size = input.array(BATCH)?;
@@ -131,9 +134,13 @@ impl<'a> Request<'a> {
                     .collect::<Result<_>>()?;
                 Self::CutoverStageBatch(fence, envelopes)
             }
-            ManifestPage => Self::ManifestPage(*input.fixed()?, read_index(input)?, count(input, PAGE)?),
+            ManifestPage => {
+                Self::ManifestPage(*input.fixed()?, read_index(input)?, count(input, PAGE)?)
+            }
             ManifestProof => Self::ManifestProof(*input.fixed()?, *input.fixed()?),
-            CutoverStage => Self::CutoverStage(*input.fixed()?, codec().take(Form::Envelope, input)?),
+            CutoverStage => {
+                Self::CutoverStage(*input.fixed()?, codec().take(Form::Envelope, input)?)
+            }
             CutoverAbort => Self::CutoverAbort(*input.fixed()?, *input.fixed()?, *input.fixed()?),
             CutoverCommit => {
                 let intent = *input.fixed()?;
@@ -151,20 +158,34 @@ impl<'a> Request<'a> {
             ),
             MutationStatus => {
                 let original = input.uint()?;
-                if ![RosterCommit, RecordCas, CutoverBegin, CutoverStage, CutoverCommit, CutoverAbort, CutoverBeginMerkle, CutoverStageBatch]
-                    .iter().any(|op| *op as u64 == original)
+                if ![
+                    RosterCommit,
+                    RecordCas,
+                    CutoverBegin,
+                    CutoverStage,
+                    CutoverCommit,
+                    CutoverAbort,
+                    CutoverBeginMerkle,
+                    CutoverStageBatch,
+                ]
+                .iter()
+                .any(|op| *op as u64 == original)
                 {
                     return Err(Error::Invalid);
                 }
                 Self::MutationStatus(original, *input.fixed()?)
             }
-            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem | CutoverBegin => return Err(Error::Invalid),
+            Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem
+            | CutoverBegin => return Err(Error::Invalid),
         })
     }
 }
 
 fn fence(input: &mut Decoder<'_>) -> Result<Fence> {
-    Ok(Fence { intent: *input.fixed()?, fence: *input.fixed()? })
+    Ok(Fence {
+        intent: *input.fixed()?,
+        fence: *input.fixed()?,
+    })
 }
 
 fn read_index(input: &mut Decoder<'_>) -> Result<u32> {
@@ -173,7 +194,10 @@ fn read_index(input: &mut Decoder<'_>) -> Result<u32> {
 
 fn count(input: &mut Decoder<'_>, max: usize) -> Result<usize> {
     let value = read_index(input)? as usize;
-    (1..=max).contains(&value).then_some(value).ok_or(Error::Invalid)
+    (1..=max)
+        .contains(&value)
+        .then_some(value)
+        .ok_or(Error::Invalid)
 }
 
 fn package<'a>(input: &mut Decoder<'a>) -> Result<(&'a [u8], Vec<&'a [u8]>)> {

@@ -103,7 +103,9 @@ impl Config {
                 "--key" => private_key = Some(value.into()),
                 "--db" => database = Some(value.into()),
                 "--max-records" => {
-                    max_records = value.parse().map_err(|_| "--max-records needs a positive u32")?;
+                    max_records = value
+                        .parse()
+                        .map_err(|_| "--max-records needs a positive u32")?;
                 }
                 "--control-dir" => control_directory = Some(value.into()),
                 "--proxy-host" => proxy_host = Some(value),
