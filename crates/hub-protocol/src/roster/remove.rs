@@ -1,7 +1,7 @@
 //! SPEC-ROSTER-2 removal of one ordinary device by the main Newt.
 use super::{
     Checkpoint, Error, Id, Result, VerifiedRoster,
-    add::{BODY_HEAD, SPACE, next_version},
+    add::{BODY_HEAD, SPACE, WrapKeys, next_version},
 };
 use crate::{
     Encoder,
@@ -85,6 +85,10 @@ impl VerifiedRoster {
 
     /// Build the body and wraps for the successor. The caller must verify
     /// the sealed staged records against the manifest before signing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public no_std protocol API takes explicit caller-owned output buffers and key slices"
+    )]
     pub fn remove_device<'a>(
         &self,
         removed: &Id,
@@ -129,8 +133,17 @@ impl VerifiedRoster {
                 _ => recovery.next(),
             }
             .ok_or(Error::Transition)?;
-            let bytes =
-                self.seal_issued_wrap(&next.row(), at, &core, entropy, id_key, content_key, wrap)?;
+            let bytes = self.seal_issued_wrap(
+                &next.row(),
+                at,
+                &core,
+                entropy,
+                WrapKeys {
+                    id: id_key,
+                    content: content_key,
+                },
+                wrap,
+            )?;
             *length = bytes.len();
             out.array(3)?;
             out.bytes(&next.id)?;

@@ -97,7 +97,7 @@ fn hashes(corrupt: u8) -> u8 {
             ),
             corrupt == HKDF,
         );
-    u8::from(!sha) * SHA | u8::from(!hmac) * HMAC | u8::from(!hkdf) * HKDF
+    (u8::from(!sha) * SHA) | (u8::from(!hmac) * HMAC) | (u8::from(!hkdf) * HKDF)
 }
 
 fn agreement(corrupt: bool) -> bool {
@@ -176,9 +176,9 @@ fn hpke(corrupt: bool) -> bool {
 
 fn failures(corrupt: u8) -> u8 {
     hashes(corrupt)
-        | u8::from(!agreement(corrupt == X25519)) * X25519
-        | u8::from(!aes_gcm(corrupt == GCM)) * GCM
-        | u8::from(!hpke(corrupt == HPKE)) * HPKE
+        | (u8::from(!agreement(corrupt == X25519)) * X25519)
+        | (u8::from(!aes_gcm(corrupt == GCM)) * GCM)
+        | (u8::from(!hpke(corrupt == HPKE)) * HPKE)
 }
 
 /// The first byte reports known-answer failures. The second reports any

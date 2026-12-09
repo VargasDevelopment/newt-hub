@@ -4,6 +4,11 @@ use core::ffi::c_int;
 #[repr(C, align(4))]
 pub(crate) struct Sha256([u8; 116], core::marker::PhantomData<*mut ()>);
 
+// SAFETY: These C symbols are provided by the pinned X3 SDK native shim
+// (`hub_crypto.h`), which statically asserts `sizeof(mbedtls_sha256_context)
+// == 116` and `alignof(mbedtls_sha256_context) == 4` to match
+// `#[repr(C, align(4))] Sha256`. Each function uses the C ABI, does not retain
+// caller pointers past return, and only accesses the caller-supplied buffers.
 unsafe extern "C" {
     fn nb_hub_sha_init(state: *mut Sha256) -> c_int;
     fn nb_hub_sha_update(state: *mut Sha256, input: *const u8, len: usize) -> c_int;
@@ -14,8 +19,11 @@ unsafe extern "C" {
 impl Default for Sha256 {
     fn default() -> Self {
         let mut state = Self([0; 116], core::marker::PhantomData);
-        // SAFETY: exclusive, correctly sized storage. The C context has no
-        // pointers back into it and can be moved between calls.
+        // SAFETY: `&mut state` is a unique, 4-byte-aligned pointer to 116 bytes
+        // of writable storage matching `mbedtls_sha256_context`.
+        // `nb_hub_sha_init` placement-constructs and starts the C context
+        // synchronously without self-referential pointers, so `state` may be
+        // moved on return.
         assert!(unsafe { nb_hub_sha_init(&mut state) } == 0);
         state
     }
@@ -23,7 +31,10 @@ impl Default for Sha256 {
 
 impl Sha256 {
     pub(crate) fn update(&mut self, input: &[u8]) {
-        // SAFETY: SDK borrows the initialized context and exact input extent.
+        // SAFETY: `self` is a unique, 4-byte-aligned pointer to a `Sha256`
+        // context initialized by `Default::default`. `input` is a valid shared
+        // slice of `input.len()` bytes disjoint from `self` (or empty, which
+        // the C shim accepts), and both remain live for this synchronous call.
         assert!(unsafe { nb_hub_sha_update(self, input.as_ptr(), input.len()) } == 0);
     }
 
@@ -31,7 +42,9 @@ impl Sha256 {
         let mut output = [0; 32];
         // Finish in the original owner. Moving a partially filled SDK context
         // can leave an unwiped copy of a short input, including entropy.
-        // SAFETY: exclusive context and disjoint fixed 32-byte output.
+        // SAFETY: `self` is a unique, 4-byte-aligned initialized `Sha256`
+        // context, and `output` is a disjoint, uniquely borrowed 32-byte
+        // writable buffer. Both remain live for this synchronous call.
         assert!(unsafe { nb_hub_sha_finish(self, output.as_mut_ptr()) } == 0);
         output
     }
@@ -39,7 +52,8 @@ impl Sha256 {
 
 impl Drop for Sha256 {
     fn drop(&mut self) {
-        // SAFETY: the initialized context has one cleanup owner.
+        // SAFETY: `self` is a unique, 4-byte-aligned initialized `Sha256`
+        // context with one owner; `Drop` frees and zeroizes it once.
         unsafe { nb_hub_sha_free(self) }
     }
 }
@@ -50,6 +64,11 @@ struct Span {
     length: usize,
 }
 
+// SAFETY: `nb_hub_hmac` is provided by the pinned X3 SDK native shim
+// (`hub_crypto.h`) with the C ABI. `#[repr(C)] Span` matches `NbHubBytes`
+// (`const unsigned char* data; std::size_t length;`). It synchronously reads
+// `key[..key_len]` and `parts[..count]`, writes 32 bytes to `output`, retains
+// no caller pointers, and zeroizes/frees its local context before returning.
 unsafe extern "C" {
     fn nb_hub_hmac(
         key: *const u8,
@@ -58,7 +77,6 @@ unsafe extern "C" {
         count: usize,
         output: *mut u8,
     ) -> c_int;
-
 }
 
 pub(super) fn hmac<const N: usize>(key: &[u8], parts: [&[u8]; N], output: &mut [u8; 32]) {
@@ -66,21 +84,27 @@ pub(super) fn hmac<const N: usize>(key: &[u8], parts: [&[u8]; N], output: &mut [
         data: part.as_ptr(),
         length: part.len(),
     });
-    // SAFETY: all borrowed slices and the disjoint 32-byte output live
-    // throughout the synchronous call. The SDK zeroes and frees its context.
-    assert!(
-        unsafe {
-            nb_hub_hmac(
-                key.as_ptr(),
-                key.len(),
-                spans.as_ptr(),
-                spans.len(),
-                output.as_mut_ptr(),
-            )
-        } == 0
-    );
+    // SAFETY: `key` and every `Span` in `spans` reference valid borrowed byte
+    // slices for their exact lengths (empty inputs are skipped or accepted as
+    // zero-length by the C shim), `spans` is a valid, aligned `[Span; N]`
+    // matching `NbHubBytes`, and `output` is a disjoint, uniquely borrowed
+    // 32-byte writable buffer. All pointers stay live for this synchronous call.
+    let rc = unsafe {
+        nb_hub_hmac(
+            key.as_ptr(),
+            key.len(),
+            spans.as_ptr(),
+            spans.len(),
+            output.as_mut_ptr(),
+        )
+    };
+    assert!(rc == 0);
 }
 
+// SAFETY: `nb_hub_aes128_block` is provided by the pinned X3 SDK native shim
+// (`hub_crypto.h`) with the C ABI. It synchronously reads one 16-byte key and
+// one 16-byte input block, writes one 16-byte output block, retains no caller
+// pointers past return, and frees its local context before returning.
 unsafe extern "C" {
     fn nb_hub_aes128_block(key: *const u8, input: *const u8, output: *mut u8) -> c_int;
 }
@@ -116,13 +140,18 @@ impl BlockCipherEncBackend for Aes128<'_> {
     fn encrypt_block(&self, mut block: InOut<'_, '_, Block<Self>>) {
         let input = block.clone_in();
         let output = block.get_out();
-        // SAFETY: key and each block are exactly 16 bytes. The separate
-        // output is exclusively borrowed and all pointers are synchronous.
-        if self.failed.get()
-            || unsafe {
-                nb_hub_aes128_block(self.key.as_ptr(), input.as_ptr(), output.as_mut_ptr())
-            } != 0
-        {
+        if self.failed.get() {
+            output.fill(0);
+            return;
+        }
+        // SAFETY: `self.key` (`&[u8; 16]`) and `input` (owned 16-byte
+        // `Block<Self>`) are valid readable 16-byte buffers, and `output`
+        // (`&mut Block<Self>`) is a disjoint, uniquely borrowed writable
+        // 16-byte buffer. All three pointers stay live for this synchronous call.
+        let failed = unsafe {
+            nb_hub_aes128_block(self.key.as_ptr(), input.as_ptr(), output.as_mut_ptr()) != 0
+        };
+        if failed {
             output.fill(0);
             self.failed.set(true);
         }

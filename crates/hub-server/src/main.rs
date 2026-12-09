@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 use newt_hub_server::{Config, Instance, LogDeviceKey};

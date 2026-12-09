@@ -451,7 +451,7 @@ fn readers_pair_through_the_hub_and_the_joiner_activates_at_the_compared_checkpo
                 .call(&mut net, Operation::Relay, &evidence_request)
                 .is_err()
         );
-        let active = b.activate(&reply, only(&wrap)).unwrap();
+        let active = b.activate(&reply, only(wrap)).unwrap();
         assert_eq!((*active.id_key, *active.content_key), (ID_KEY, CONTENT_KEY));
         assert_eq!(active.roster.verified().unwrap().checkpoint(), head);
 

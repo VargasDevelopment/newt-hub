@@ -251,7 +251,7 @@ impl Instance {
             self.accept.take(),
             self.worker_stopped.take(),
         ) {
-            let _ = runtime.block_on(std::future::poll_fn(|cx| {
+            runtime.block_on(std::future::poll_fn(|cx| {
                 if Pin::new(&mut accept).poll(cx).is_ready()
                     || Pin::new(&mut worker_stopped).poll(cx).is_ready()
                 {
@@ -338,7 +338,7 @@ fn worker(
                 Err(_) => Err(hub::Error::Storage),
             })
         });
-        result.unwrap_or_else(|| match operation {
+        result.unwrap_or(match operation {
             Operation::SetupPublicFirst => JobResult::Hub(Err(hub::Error::EnrollmentPaused)),
             _ => JobResult::Fenced,
         })

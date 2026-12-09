@@ -1,6 +1,7 @@
 //! Thin HTTPS and SQLite adapter around the transport-independent Hub core.
 //! Authentication, scope and transaction rules stay in the core; this crate
 //! only routes bodies, bounds work and maps outcomes to status codes.
+#![forbid(unsafe_code)]
 
 mod config;
 mod control;
