@@ -4,10 +4,18 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 RUN cargo build --locked --release --bin newt-hub
 
+# The verify stage runs the same tools/check.py gate as local development.
+# Its tools never reach the runtime image below.
 FROM build AS verify
-COPY tools/dev-tls.sh tools/dev-tls.sh
-RUN cargo test --locked --workspace --all-features
-RUN cargo build --locked --release -p newt-hub-server --examples
+RUN rustup component add rustfmt clippy \
+    && rustup target add riscv32imc-unknown-none-elf
+# Fetch every locked dependency, including the embedded target's, so each
+# check below builds offline.
+RUN cargo fetch --locked
+COPY tools/dev-tls.sh tools/check.py tools/test_check.py tools/
+RUN python3 tools/check.py --suite quick
+RUN python3 tools/check.py --suite tests
+RUN cargo build --locked --offline --release -p newt-hub-server --examples
 
 FROM debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
 RUN apt-get update \

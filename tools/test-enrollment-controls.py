@@ -80,7 +80,9 @@ CONTROLS = {
 
 def check(work):
     environment = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / '.tools/enrollment-controls-target'))
-    environment.setdefault('CARGO_HOME', str(ROOT / '.cargo-home'))
+    local_home = ROOT / '.cargo-home'
+    if 'CARGO_HOME' not in environment and (local_home / 'registry').is_dir():
+        environment['CARGO_HOME'] = str(local_home)
     for suite in BASELINES:
         subprocess.run(CARGO + suite, cwd=work, env=environment, check=True)
     for name, (path, before, after, suite, test) in CONTROLS.items():
