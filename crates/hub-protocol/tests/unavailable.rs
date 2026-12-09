@@ -105,7 +105,7 @@ const LINKS: [(&str, usize); 4] = [
 
 #[test]
 fn every_codec_check_is_unavailable() {
-    let codec = Codec::new(&V1Bounds, |key| Failing::point(key));
+    let codec = Codec::new(&V1Bounds, Failing::point);
     for (form, points) in [
         (Form::Device, 2),
         (Form::Recovery, 2),

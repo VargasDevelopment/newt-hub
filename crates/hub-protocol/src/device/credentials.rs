@@ -194,21 +194,7 @@ impl DeviceCredentials {
         bytes: &'a [u8],
         active: bool,
         expected_collection: Option<&Hash>,
-    ) -> Result<
-        (
-            Origin,
-            Trust,
-            Id,
-            Id,
-            &'a [u8; 32],
-            &'a [u8; 32],
-            &'a [u8; 32],
-            &'a [u8; 32],
-            &'a [u8; 32],
-            Checkpoint,
-        ),
-        Error,
-    > {
+    ) -> Result<ParsedFields<'a>, Error> {
         let view = match codec().decode(Form::DeviceCredentials, bytes) {
             Ok(view) => view,
             Err(error) => {
@@ -248,23 +234,23 @@ impl DeviceCredentials {
         if expected_collection.is_some_and(|want| *want != collection) {
             return Err(Error::Mismatch);
         }
-        Ok((
-            Origin::copy(view.named(Name::Origin)?.text()?)?,
+        Ok(ParsedFields {
+            origin: Origin::copy(view.named(Name::Origin)?.text()?)?,
             trust,
-            id(3)?,
-            id(4)?,
-            fixed_ref(5)?,
-            fixed_ref(6)?,
-            fixed_ref(7)?,
+            device: id(3)?,
+            grant: id(4)?,
+            signing: fixed_ref(5)?,
+            service: fixed_ref(6)?,
+            wrap: fixed_ref(7)?,
             id_key,
             content_key,
-            Checkpoint {
+            checkpoint: Checkpoint {
                 collection,
                 head: hash(1)?,
                 version: at.field(2)?.uint()?,
                 epoch: at.field(3)?.uint()?,
             },
-        ))
+        })
     }
 
     /// Decode directly into the caller's `Result<Self, E>` return slot so no
@@ -276,30 +262,42 @@ impl DeviceCredentials {
         expected_collection: Option<&Hash>,
         map_err: impl FnOnce(Error) -> E,
     ) -> Result<Self, E> {
-        let (origin, trust, device, grant, signing, service, wrap, id_key, content_key, checkpoint) =
-            match Self::parse_fields(bytes, active, expected_collection) {
-                Ok(fields) => fields,
-                Err(error) => return Err(map_err(error)),
-            };
+        let fields = match Self::parse_fields(bytes, active, expected_collection) {
+            Ok(fields) => fields,
+            Err(error) => return Err(map_err(error)),
+        };
         Ok(Self {
-            origin,
-            trust,
-            device,
-            grant,
+            origin: fields.origin,
+            trust: fields.trust,
+            device: fields.device,
+            grant: fields.grant,
             secrets: DeviceSecrets {
-                signing: Zeroizing::new(*signing),
-                service: Zeroizing::new(*service),
-                wrap: Zeroizing::new(*wrap),
+                signing: Zeroizing::new(*fields.signing),
+                service: Zeroizing::new(*fields.service),
+                wrap: Zeroizing::new(*fields.wrap),
             },
             keys: if active {
                 Some(CollectionKeys {
-                    id: Zeroizing::new(*id_key),
-                    content: Zeroizing::new(*content_key),
+                    id: Zeroizing::new(*fields.id_key),
+                    content: Zeroizing::new(*fields.content_key),
                 })
             } else {
                 None
             },
-            checkpoint,
+            checkpoint: fields.checkpoint,
         })
     }
+}
+
+struct ParsedFields<'a> {
+    origin: Origin,
+    trust: Trust,
+    device: Id,
+    grant: Id,
+    signing: &'a [u8; 32],
+    service: &'a [u8; 32],
+    wrap: &'a [u8; 32],
+    id_key: &'a [u8; 32],
+    content_key: &'a [u8; 32],
+    checkpoint: Checkpoint,
 }

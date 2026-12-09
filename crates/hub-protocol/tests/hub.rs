@@ -2464,7 +2464,7 @@ fn retiring_a_device_allows_honest_add_and_authority_transfer_while_keeping_it_d
         .to_vec();
     let wrap_c = added.wrap.to_vec();
     let after_add = parent.advance(&signed_add).unwrap();
-    let add_commit = client::roster_commit(&signed_add, &[wrap_c.clone()]).unwrap();
+    let add_commit = client::roster_commit(&signed_add, std::slice::from_ref(&wrap_c)).unwrap();
     assert_eq!(
         a.mutate(&mut net, Operation::RosterCommit, &add_commit),
         Ok(Outcome::Committed(after_add.checkpoint().head))
@@ -2727,7 +2727,7 @@ fn authority_transfer_to_a_retired_device_is_refused() {
         a.mutate(
             &mut net,
             Operation::RosterCommit,
-            &client::roster_commit(&signed_add, &[wrap_c.clone()]).unwrap()
+            &client::roster_commit(&signed_add, std::slice::from_ref(&wrap_c)).unwrap()
         ),
         Ok(Outcome::Committed(after_add.checkpoint().head))
     );

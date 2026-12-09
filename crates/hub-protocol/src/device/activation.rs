@@ -969,10 +969,10 @@ impl<J: Journal, K: SealingKey, S: BorrowMut<[u8; ACTIVATION_BYTES]>> Activation
         if let Some(refusal) = self.gate(radio) {
             return Outcome::Refused(refusal);
         }
-        if let Err(refusal) = self.verify_inner() {
-            if enabled || refusal == Refusal::Newer {
-                return Outcome::Refused(refusal);
-            }
+        if let Err(refusal) = self.verify_inner()
+            && (enabled || refusal == Refusal::Newer)
+        {
+            return Outcome::Refused(refusal);
         }
         match current {
             Status::Active { enabled: true } if enabled => Outcome::Saved,

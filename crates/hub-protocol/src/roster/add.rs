@@ -112,8 +112,10 @@ impl VerifiedRoster {
             },
             &core_hash,
             entropy,
-            id_key,
-            content_key,
+            WrapKeys {
+                id: id_key,
+                content: content_key,
+            },
             wrap,
         )?;
         let issued = Commitment {
@@ -157,8 +159,7 @@ impl VerifiedRoster {
         at: Checkpoint,
         core_hash: &[u8; 32],
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
-        id_key: &[u8; 32],
-        content_key: &[u8; 32],
+        keys: WrapKeys<'_>,
         wrap: &'a mut [u8],
     ) -> Result<&'a [u8]> {
         let (head, rest) = wrap.split_at_mut_checked(2).ok_or(SPACE)?;
@@ -186,8 +187,8 @@ impl VerifiedRoster {
         let mut out = Encoder::new(&mut payload[..PAYLOAD_LEN]);
         out.array(3)?;
         out.uint(Form::WrapPayload as u64)?;
-        out.bytes(id_key)?;
-        out.bytes(content_key)?;
+        out.bytes(keys.id)?;
+        out.bytes(keys.content)?;
         let sealed = seal_wrap(
             entropy,
             joiner.wrap,
@@ -207,6 +208,11 @@ impl VerifiedRoster {
         let len = 2 + header_len + out.finish().len();
         Ok(self.p256.codec().validate(Form::Wrap, &wrap[..len])?)
     }
+}
+
+pub(super) struct WrapKeys<'a> {
+    pub(super) id: &'a [u8; 32],
+    pub(super) content: &'a [u8; 32],
 }
 
 pub(super) fn next_version(version: u64) -> Result<u64> {

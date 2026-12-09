@@ -271,14 +271,16 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             match serve(
                 tx,
                 rosters,
-                origin,
-                now,
-                key,
-                &grant,
-                signed,
+                ServeRequest {
+                    origin,
+                    now,
+                    key,
+                    grant: &grant,
+                    signed,
+                    max_records,
+                },
                 &mut observed,
                 entropy,
-                max_records,
             ) {
                 Err(Error::Refused) => Ok(Err(Error::Refused)),
                 result => result.map(Ok),
@@ -361,10 +363,10 @@ enum Access<'a> {
 }
 
 fn check_not_retired(tx: &mut impl Transaction, grant: &Grant) -> Result<()> {
-    if let Scope::Device(device) = grant.scope {
-        if tx.retired(&grant.collection, &device)? {
-            return Err(Error::Refused);
-        }
+    if let Scope::Device(device) = grant.scope
+        && tx.retired(&grant.collection, &device)?
+    {
+        return Err(Error::Refused);
     }
     Ok(())
 }
@@ -414,18 +416,30 @@ fn unfenced(tx: &mut impl Transaction, collection: &Hash) -> Result<()> {
     }
 }
 
+struct ServeRequest<'a> {
+    origin: &'a str,
+    now: u64,
+    key: ReceiptKey,
+    grant: &'a Grant,
+    signed: Signed<'a>,
+    max_records: u32,
+}
+
 fn serve(
     tx: &mut impl Transaction,
     rosters: &mut RosterCache,
-    origin: &str,
-    now: u64,
-    key: ReceiptKey,
-    grant: &Grant,
-    signed: Signed<'_>,
+    request: ServeRequest<'_>,
     report: &mut RequestReport,
     entropy: &mut impl Entropy,
-    max_records: u32,
 ) -> Result<Vec<u8>> {
+    let ServeRequest {
+        origin,
+        now,
+        key,
+        grant,
+        signed,
+        max_records,
+    } = request;
     let access = access(tx, rosters, grant, now)?;
     if let Access::Device { device, .. } = &access {
         report.authenticated_device = Some((grant.collection, *device));

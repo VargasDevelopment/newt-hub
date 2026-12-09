@@ -356,10 +356,10 @@ impl Context<'_> {
         let body = signed.field(0)?.view(Form::SignedBody);
         let manifest = body.field(2)?;
         let sources = tx.inventory(&self.scope)?;
-        if let Some(root) = cutover.inventory {
-            if super::merkle::inventory_root(&sources)? != root {
-                return Err(Error::Storage);
-            }
+        if let Some(root) = cutover.inventory
+            && super::merkle::inventory_root(&sources)? != root
+        {
+            return Err(Error::Storage);
         }
         self.verify_carried_sources(tx, &at, &sources)?;
         let replacements = self.replacements(tx, &cutover, &at, sources)?;

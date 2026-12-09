@@ -3220,6 +3220,5 @@ fn an_epoch_wrap_reseals_only_the_surviving_identity_and_survives_cuts() {
 }
 
 #[cfg(feature = "host-verify")]
-#[allow(dead_code)]
 #[path = "support/hub.rs"]
 mod epoch_fixture;
