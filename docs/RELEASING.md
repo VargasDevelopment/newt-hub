@@ -60,7 +60,7 @@ new enrollments.
      image once, checks the binary version and OCI version, revision and
      source labels, runs `tools/test-backup.sh` in the image, and exports the
      tested image as an artifact.
-   - `controls` runs the full mutation suite (89 controls, all must pass).
+   - `controls` runs the full mutation suite (96 controls, all must pass).
    - `publish` is the sole job with `packages: write`. It verifies the
      artifact SHA-256 and loaded image identity, then checks that the GHCR tag
      is absent. It pushes one tag to `ghcr.io/vargasdevelopment/newt-hub`

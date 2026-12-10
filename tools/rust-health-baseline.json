@@ -66,12 +66,16 @@
     "inout 0.2.6 registry+https://github.com/rust-lang/crates.io-index",
     "itoa 1.0.19 registry+https://github.com/rust-lang/crates.io-index",
     "jobserver 0.1.35 registry+https://github.com/rust-lang/crates.io-index",
+    "keccak 0.2.2 registry+https://github.com/rust-lang/crates.io-index",
+    "kem 0.3.0 registry+https://github.com/rust-lang/crates.io-index",
     "libc 0.2.191 registry+https://github.com/rust-lang/crates.io-index",
     "libsqlite3-sys 0.39.1 registry+https://github.com/rust-lang/crates.io-index",
     "matchit 0.8.4 registry+https://github.com/rust-lang/crates.io-index",
     "memchr 2.8.3 registry+https://github.com/rust-lang/crates.io-index",
     "mime 0.3.18 registry+https://github.com/rust-lang/crates.io-index",
     "mio 1.2.5 registry+https://github.com/rust-lang/crates.io-index",
+    "ml-kem 0.3.7 registry+https://github.com/rust-lang/crates.io-index",
+    "module-lattice 0.2.6 registry+https://github.com/rust-lang/crates.io-index",
     "num-traits 0.2.19 registry+https://github.com/rust-lang/crates.io-index",
     "once_cell 1.21.4 registry+https://github.com/rust-lang/crates.io-index",
     "p256 0.14.0 registry+https://github.com/rust-lang/crates.io-index",
@@ -98,11 +102,14 @@
     "serde_core 1.0.229 registry+https://github.com/rust-lang/crates.io-index",
     "serde_derive 1.0.229 registry+https://github.com/rust-lang/crates.io-index",
     "sha2 0.11.1 registry+https://github.com/rust-lang/crates.io-index",
+    "sha3 0.12.0 registry+https://github.com/rust-lang/crates.io-index",
+    "shake 0.1.0 registry+https://github.com/rust-lang/crates.io-index",
     "shlex 2.0.1 registry+https://github.com/rust-lang/crates.io-index",
     "signature 3.0.0 registry+https://github.com/rust-lang/crates.io-index",
     "slab 0.4.12 registry+https://github.com/rust-lang/crates.io-index",
     "smallvec 1.16.6 registry+https://github.com/rust-lang/crates.io-index",
     "socket2 0.6.5 registry+https://github.com/rust-lang/crates.io-index",
+    "sponge-cursor 0.1.0 registry+https://github.com/rust-lang/crates.io-index",
     "sqlite-wasm-rs 0.6.3 registry+https://github.com/rust-lang/crates.io-index",
     "subtle 2.6.1 registry+https://github.com/rust-lang/crates.io-index",
     "syn 2.0.119 registry+https://github.com/rust-lang/crates.io-index",
@@ -161,9 +168,12 @@
     "crates/hub-protocol/src/crypto/hpke_base.rs": {},
     "crates/hub-protocol/src/crypto/radio.rs": {},
     "crates/hub-protocol/src/crypto/sdk.rs": {
-      "unsafe_block": 6,
-      "unsafe_extern": 3
+      "unsafe_block": 15,
+      "unsafe_extern": 4,
+      "unsafe_impl": 1
     },
+    "crates/hub-protocol/src/crypto/sdk_tests.rs": {},
+    "crates/hub-protocol/src/crypto/xwing.rs": {},
     "crates/hub-protocol/src/device.rs": {},
     "crates/hub-protocol/src/device/activation.rs": {
       "expect": 1,
@@ -174,6 +184,7 @@
     "crates/hub-protocol/src/device/pairing.rs": {
       "lines": 625
     },
+    "crates/hub-protocol/src/device/pairing_suite2.rs": {},
     "crates/hub-protocol/src/device/seal.rs": {},
     "crates/hub-protocol/src/device/trust.rs": {},
     "crates/hub-protocol/src/ecdsa.rs": {},
@@ -218,10 +229,14 @@
     "crates/hub-protocol/src/roster/remove.rs": {
       "expect_lint": 1
     },
+    "crates/hub-protocol/src/roster/transition.rs": {},
+    "crates/hub-protocol/src/roster/upgrade.rs": {},
     "crates/hub-protocol/src/verify.rs": {},
     "crates/hub-protocol/src/wire.rs": {},
     "crates/hub-protocol/src/wire/origin.rs": {},
+    "crates/hub-protocol/src/wire/relations.rs": {},
     "crates/hub-protocol/src/wire/schema.rs": {},
+    "crates/hub-protocol/src/wire/suite.rs": {},
     "crates/hub-protocol/src/wire/view.rs": {},
     "crates/hub-server/src/config.rs": {
       "unwrap": 1

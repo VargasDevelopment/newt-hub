@@ -55,7 +55,7 @@ class ProductionViolations(unittest.TestCase):
         self.assertEqual(check.production_violations(tree(PROTOCOL_LINE.format("client-crypto,default,host-verify"))), [])
 
     def test_each_test_only_feature_is_reported(self) -> None:
-        for feature in ("test-faults", "reviewed-ca-date-exception", "crypto-vectors"):
+        for feature in ("sdk-crypto", "test-faults", "reviewed-ca-date-exception", "crypto-vectors"):
             with self.subTest(feature):
                 violations = check.production_violations(tree(PROTOCOL_LINE.format(f"client-crypto,{feature}")))
                 self.assertEqual(violations, [f"newt-hub-protocol feature {feature} is enabled in production"])

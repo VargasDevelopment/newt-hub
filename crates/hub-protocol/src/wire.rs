@@ -7,13 +7,19 @@ mod origin;
 pub(crate) fn origin_host(value: &str) -> Option<&str> {
     origin::host(value)
 }
+mod relations;
 mod schema;
+mod suite;
 mod view;
 
-use crate::{Decoder, Encoder, Error, canonical_x25519};
+use crate::{Decoder, Encoder, Error, canonical_x25519, canonical_xwing_pk, is_low_order_x25519};
 
 use schema::{Field, ListOrder};
 pub use schema::{Form, Name};
+pub use suite::{
+    MAX_SUPPORTED_SUITES, MAX_WRAP_V1, MAX_WRAP_V2, Suite, SupportedSuites, XWING_CT_LEN,
+    XWING_PK_LEN, core_suites, genesis_suites, pair_start_suites,
+};
 pub use view::{Value, View};
 
 /// Field indexes are zero-based positions after the purpose tag, if present.
@@ -91,11 +97,28 @@ pub type P256PointCheck = fn(&[u8; 65]) -> Result<bool, Unavailable>;
 pub struct Codec<'a> {
     bounds: &'a dyn Bounds,
     p256_point: P256PointCheck,
+    max_suite: Suite,
 }
 
 impl<'a> Codec<'a> {
     pub fn new(bounds: &'a dyn Bounds, p256_point: P256PointCheck) -> Self {
-        Self { bounds, p256_point }
+        Self::with_max_suite(bounds, p256_point, Suite::V2)
+    }
+
+    pub fn with_max_suite(
+        bounds: &'a dyn Bounds,
+        p256_point: P256PointCheck,
+        max_suite: Suite,
+    ) -> Self {
+        Self {
+            bounds,
+            p256_point,
+            max_suite,
+        }
+    }
+
+    pub fn max_suite(&self) -> Suite {
+        self.max_suite
     }
 
     /// For the forms that hold no P-256 point. One that does is unavailable.
@@ -203,8 +226,10 @@ impl<'a> Codec<'a> {
         let original = input.remaining();
         let fields = form.fields();
         let tag = form.tag();
-        let count = fields.len() + usize::from(tag.is_some());
-        if input.array(count)? != count {
+        let base_count = fields.len() + usize::from(tag.is_some());
+        let (min_count, max_count) = suite::allowed_counts(form, base_count);
+        let actual_count = input.array(max_count)?;
+        if actual_count != min_count && actual_count != max_count {
             return Err(Error::Schema.into());
         }
         if let Some(tag) = tag
@@ -216,8 +241,23 @@ impl<'a> Codec<'a> {
         for (index, &field) in fields.iter().enumerate() {
             self.field(form, index, field, input)?;
         }
+        if actual_count != min_count {
+            match form {
+                Form::Genesis | Form::Core => {
+                    let min_suite = Suite::from_u64(input.uint()?)?;
+                    if min_suite > self.max_suite {
+                        return Err(Error::Schema.into());
+                    }
+                }
+                Form::PairStart => {
+                    SupportedSuites::decode(input, Suite::V2)?;
+                    SupportedSuites::decode(input, Suite::V2)?;
+                }
+                _ => return Err(Error::Schema.into()),
+            }
+        }
         let view = View::new(form, &original[..original.len() - input.remaining().len()]);
-        Ok(relations(form, view)?)
+        Ok(relations::check(form, view, actual_count, self.max_suite)?)
     }
 
     fn field(
@@ -231,6 +271,12 @@ impl<'a> Codec<'a> {
             Field::Named(_, inner) => self.field(form, index, *inner, input)?,
             Field::Uint(min, max) => {
                 if !(min..=max).contains(&input.uint()?) {
+                    return Err(Error::Schema.into());
+                }
+            }
+            Field::Suite => {
+                let value = Suite::from_u64(input.uint()?)?;
+                if value > self.max_suite {
                     return Err(Error::Schema.into());
                 }
             }
@@ -263,6 +309,42 @@ impl<'a> Codec<'a> {
             Field::X25519 => {
                 if !canonical_x25519(input.fixed()?) {
                     return Err(Error::Key.into());
+                }
+            }
+            Field::WrapKey => {
+                let raw = input.bytes(self.max_suite.wrap_key_len())?;
+                match raw.len() {
+                    32 => {
+                        let key: &[u8; 32] = raw.try_into().map_err(|_| Error::Schema)?;
+                        if !canonical_x25519(key) {
+                            return Err(Error::Key.into());
+                        }
+                    }
+                    XWING_PK_LEN if self.max_suite >= Suite::V2 => {
+                        let key: &[u8; XWING_PK_LEN] = raw.try_into().map_err(|_| Error::Schema)?;
+                        if !canonical_xwing_pk(key) {
+                            return Err(Error::Key.into());
+                        }
+                    }
+                    _ => return Err(Error::Schema.into()),
+                }
+            }
+            Field::WrapEnc => {
+                let raw = input.bytes(self.max_suite.encapsulation_len())?;
+                match raw.len() {
+                    32 => {
+                        let key: &[u8; 32] = raw.try_into().map_err(|_| Error::Schema)?;
+                        if !canonical_x25519(key) {
+                            return Err(Error::Key.into());
+                        }
+                    }
+                    XWING_CT_LEN if self.max_suite >= Suite::V2 => {
+                        let ct_x: &[u8; 32] = raw.last_chunk().ok_or(Error::Schema)?;
+                        if !canonical_x25519(ct_x) || is_low_order_x25519(ct_x) {
+                            return Err(Error::Key.into());
+                        }
+                    }
+                    _ => return Err(Error::Schema.into()),
                 }
             }
             Field::Nested(child) => self.form(child, input)?,
@@ -317,56 +399,6 @@ impl<'a> Codec<'a> {
     }
 }
 
-/// What a form's fields require of each other. Out of line: `form` recurses,
-/// and every level would carry this frame.
-#[inline(never)]
-fn relations(form: Form, view: View<'_>) -> Result<(), Error> {
-    match form {
-        Form::Device | Form::Recovery => same_member(&member(view)?),
-        Form::Genesis => {
-            if view
-                .named(Name::Initial)?
-                .view(Form::Device)
-                .named(Name::Role)?
-                .uint()?
-                != 1
-            {
-                return Err(Error::Schema);
-            }
-            Ok(())
-        }
-        Form::Core => roster(view.named(Name::Devices)?, view.named(Name::Recovery)?),
-        Form::PairStart => {
-            distinguish(
-                &member(view.named(Name::PeerA)?.view(Form::Device))?,
-                &member(view.named(Name::PeerB)?.view(Form::Device))?,
-            )?;
-            match_trust(view)
-        }
-        Form::BackupAnchor | Form::DeviceCredentials => match_trust(view),
-        Form::LocalSealedRecord => {
-            let purpose = view
-                .field(0)?
-                .view(Form::LocalSealingHeader)
-                .field(3)?
-                .uint()?;
-            if purpose == 2 && view.named(Name::Sealed)?.bytes()?.len() != 106 {
-                return Err(Error::Schema);
-            }
-            Ok(())
-        }
-        Form::ManifestRow => check_manifest_row(view),
-        Form::ManifestRoot if view.field(1)?.uint()? == 0 => {
-            if view.field(2)?.bytes()? != [0; 32] {
-                return Err(Error::Schema);
-            }
-            Ok(())
-        }
-        Form::RecordHeader => match_migration_source(view),
-        _ => Ok(()),
-    }
-}
-
 pub fn next_revision(revision: u32) -> Result<u32, Error> {
     revision.checked_add(1).ok_or(Error::Bound)
 }
@@ -381,100 +413,4 @@ pub fn encode<'a>(
     let mut encoder = Encoder::new(output);
     write(&mut encoder)?;
     codec.validate(form, encoder.finish())
-}
-
-struct Member<'a> {
-    id: &'a [u8],
-    keys: [&'a [u8]; 3],
-}
-
-fn member(view: View<'_>) -> Result<Member<'_>, Error> {
-    Ok(Member {
-        id: view.named(Name::Id)?.bytes()?,
-        keys: [
-            view.named(Name::Signing)?.bytes()?,
-            view.named(Name::Service)?.bytes()?,
-            view.named(Name::WrapKey)?.bytes()?,
-        ],
-    })
-}
-
-fn same_member(member: &Member<'_>) -> Result<(), Error> {
-    if member.keys[0] == member.keys[1] {
-        return Err(Error::Duplicate);
-    }
-    Ok(())
-}
-
-fn distinguish(a: &Member<'_>, b: &Member<'_>) -> Result<(), Error> {
-    if a.id == b.id || a.keys.iter().any(|key| b.keys.contains(key)) {
-        return Err(Error::Duplicate);
-    }
-    Ok(())
-}
-
-fn roster(devices: Value<'_>, recovery: Value<'_>) -> Result<(), Error> {
-    let recovery = if recovery.is_null() {
-        None
-    } else {
-        Some(member(recovery.view(Form::Recovery))?)
-    };
-    // Revisit validated rows to check cross-slot collisions without a key table.
-    let mut authority_count = 0;
-    for (index, row) in devices.items()?.enumerate() {
-        let row = row?.view(Form::Device);
-        let current = member(row)?;
-        authority_count += usize::from(row.named(Name::Role)?.uint()? == 1);
-        if let Some(recovery) = &recovery {
-            distinguish(&current, recovery)?;
-        }
-        for earlier in devices.items()?.take(index) {
-            distinguish(&current, &member(earlier?.view(Form::Device))?)?;
-        }
-    }
-    if authority_count != 1 {
-        return Err(Error::Schema);
-    }
-    Ok(())
-}
-
-fn match_trust(view: View<'_>) -> Result<(), Error> {
-    let origin = view.named(Name::Origin)?.text()?;
-    let trust = view.named(Name::Trust)?;
-    let matched = if Some(trust.tag()?) == Form::CaTrust.tag() {
-        let value = trust.view(Form::CaTrust).named(Name::Host)?.text()?;
-        origin::host(origin) == Some(value)
-    } else {
-        origin == trust.view(Form::PinTrust).named(Name::Origin)?.text()?
-    };
-    if !matched {
-        return Err(Error::Schema);
-    }
-    Ok(())
-}
-
-// Both outcomes are the source's next revision, so the source needs one.
-fn check_manifest_row(view: View<'_>) -> Result<(), Error> {
-    let replacement = view.named(Name::Replacement)?;
-    let reason = view.named(Name::Reason)?;
-    let revision = view
-        .named(Name::Source)?
-        .view(Form::InventoryRow)
-        .named(Name::Revision)?
-        .uint()?;
-    if replacement.is_null() == reason.is_null() || revision >= u64::from(u32::MAX) {
-        return Err(Error::Schema);
-    }
-    Ok(())
-}
-
-fn match_migration_source(view: View<'_>) -> Result<(), Error> {
-    let binding = view.named(Name::Binding)?;
-    if Some(binding.tag()?) == Form::MigrationBinding.tag() {
-        let source = binding.view(Form::MigrationBinding).named(Name::Digest)?;
-        if source.encoded() != view.named(Name::Predecessor)?.encoded() {
-            return Err(Error::Schema);
-        }
-    }
-    Ok(())
 }

@@ -6,6 +6,7 @@
 pub mod activation;
 pub mod credentials;
 pub mod pairing;
+mod pairing_suite2;
 pub mod seal;
 pub mod trust;
 

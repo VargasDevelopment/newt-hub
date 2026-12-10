@@ -40,6 +40,10 @@ impl<'a> View<'a> {
         let index = self.form.position(name).ok_or(Error::Schema)?;
         self.field(index)
     }
+
+    pub(super) fn encoded_item_count(self) -> Result<usize, Error> {
+        Decoder::new(self.encoded).array(self.encoded.len())
+    }
 }
 
 #[derive(Clone, Copy)]

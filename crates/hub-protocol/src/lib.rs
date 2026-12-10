@@ -4,7 +4,10 @@
 mod cbor;
 pub mod wire;
 
-pub use cbor::{Decoder, Encoder, Error, canonical_x25519};
+pub use cbor::{
+    Decoder, Encoder, Error, canonical_mlkem768_ek, canonical_x25519, canonical_xwing_pk,
+    is_low_order_x25519,
+};
 
 #[cfg(feature = "client-crypto")]
 pub mod backup;
@@ -32,8 +35,7 @@ pub mod record;
 #[cfg(feature = "client-crypto")]
 pub mod roster;
 #[cfg(all(
-    feature = "client-crypto",
-    feature = "host-verify",
-    not(target_os = "none")
+    not(target_os = "none"),
+    any(test, all(feature = "client-crypto", feature = "host-verify"))
 ))]
 extern crate std;

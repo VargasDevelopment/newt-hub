@@ -12,6 +12,10 @@ use crate::{
 
 use super::Error;
 
+pub use super::pairing_suite2::{
+    JoinStart, enrollment_matches_agile, join_start_agile, write_start_agile,
+};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Role {
@@ -308,8 +312,11 @@ pub fn join_start(
     b: Peer<'_>,
     endpoint: &Endpoint<'_>,
 ) -> Result<crate::roster::Checkpoint, Error> {
-    use crate::wire::{MAX_SUCCESSORS, Name};
+    use crate::wire::{MAX_SUCCESSORS, Name, Suite, pair_start_suites};
     let start = codec.decode(Form::PairStart, start)?;
+    if pair_start_suites(start)? != (Suite::V1, None) {
+        return Err(Error::Mismatch);
+    }
     if start.field(2)?.bytes()? != a.challenge
         || start.field(3)?.bytes()? != b.challenge
         || start.named(Name::Origin)?.text()? != endpoint.origin
@@ -354,7 +361,7 @@ pub fn enrollment_matches(
 }
 
 /// A wrap checked against the recipient's commitment at an anchored head.
-pub struct EnrollmentWrap<'a>(crate::wire::View<'a>);
+pub struct EnrollmentWrap<'a>(pub(super) crate::wire::View<'a>);
 
 impl<'a> EnrollmentWrap<'a> {
     pub fn verify(
@@ -369,47 +376,16 @@ impl<'a> EnrollmentWrap<'a> {
     }
 
     pub fn open(self, secret: &[u8; 32]) -> Result<super::credentials::CollectionKeys, Error> {
-        use crate::wire::Name;
-        let header = self.0.field(0)?.encoded();
-        let mut info = [0; 160];
-        let info = info.get_mut(..header.len()).ok_or(Error::Bounds)?;
-        info.copy_from_slice(header);
-        // Wrap info is the verified header under its own canonical tag.
-        info[1] = Form::WrapInfo as u8;
-        let sealed = self.0.named(Name::Sealed)?.bytes()?;
-        let (ciphertext, tag) = sealed.split_at(70);
-        let mut payload = Zeroizing::new([0; 70]);
-        payload.copy_from_slice(ciphertext);
-        let peer = self
-            .0
-            .field(1)?
-            .bytes()?
-            .try_into()
-            .map_err(|_| Error::Bounds)?;
-        let tag = tag.try_into().map_err(|_| Error::Bounds)?;
-        crate::crypto::open_wrap(secret, peer, info, header, tag, &mut payload[..])?;
-        let plain = super::codec().decode(Form::WrapPayload, &payload[..])?;
-        let key = |field| {
-            let bytes = plain
-                .field(field)?
-                .bytes()?
-                .try_into()
-                .map_err(|_| Error::Bounds)?;
-            Ok::<_, Error>(Zeroizing::new(bytes))
-        };
-        Ok(super::credentials::CollectionKeys {
-            id: key(0)?,
-            content: key(1)?,
-        })
+        self.open_v1(secret)
     }
 }
 
 /// Replacement keys opened from a surviving device's committed wrap.
 pub struct EpochKeys {
-    previous: crate::roster::Checkpoint,
-    checkpoint: crate::roster::Checkpoint,
-    device: crate::record::Id,
-    keys: super::credentials::CollectionKeys,
+    pub(super) previous: crate::roster::Checkpoint,
+    pub(super) checkpoint: crate::roster::Checkpoint,
+    pub(super) device: crate::record::Id,
+    pub(super) keys: super::credentials::CollectionKeys,
 }
 
 impl EpochKeys {
@@ -443,7 +419,7 @@ impl EpochKeys {
         self.checkpoint
     }
 
-    fn replaces(
+    pub(super) fn replaces(
         credentials: &super::credentials::DeviceCredentials,
         new: &super::credentials::CollectionKeys,
     ) -> bool {

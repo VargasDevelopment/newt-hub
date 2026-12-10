@@ -453,7 +453,7 @@ pub struct Entry {
 /// The row a rotation's signed manifest lists for `book`, or None if it
 /// lists none or the successor is no rotation.
 pub fn manifest_entry(signed: &[u8], book: &Id) -> Result<Option<Entry>> {
-    let codec = codec();
+    let codec = P256::HOST.codec();
     let successor = codec.decode(Form::SignedSuccessor, signed)?;
     let manifest = successor.field(0)?.view(Form::SignedBody).field(2)?;
     if manifest.is_null() {

@@ -1,10 +1,11 @@
 mod hpke_base;
 mod radio;
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", test))]
 #[allow(unsafe_code)]
 mod sdk;
 #[cfg(any(test, feature = "crypto-vectors"))]
 pub mod vectors;
+pub mod xwing;
 
 #[cfg(target_os = "none")]
 pub(crate) use sdk::Sha256 as FileHash;
@@ -23,7 +24,7 @@ impl FileHash {
 }
 
 use aes_gcm_siv::{
-    Aes256GcmSiv, Nonce, Tag,
+    AesGcmSiv, Nonce, Tag,
     aead::{AeadInOut, KeyInit},
 };
 #[cfg(not(target_os = "none"))]
@@ -38,9 +39,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::canonical_x25519;
 
-pub use hpke_base::{WrapSeal, open_wrap, seal_wrap};
+pub use hpke_base::{WrapSeal, WrapSealV2, open_wrap, open_wrap_v2, seal_wrap, seal_wrap_v2};
 pub use radio::{RadioEntropy, RadioPort};
 pub use rand_core::{TryCryptoRng, TryRng};
+pub use xwing::wrap_pk_hash_v2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -277,11 +279,27 @@ pub fn seal_record(
     }
     let mut nonce = [0; 12];
     entropy.fill(&mut nonce)?;
-    let result = Aes256GcmSiv::new(key.into()).encrypt_inout_detached(
-        &Nonce::from(nonce),
-        aad,
-        buffer.into(),
+    #[cfg(all(target_os = "none", feature = "sdk-crypto"))]
+    let (result, hw_failed) = sdk::with_aes256_latch(|| {
+        AesGcmSiv::<sdk::Aes256>::new(key.into()).encrypt_inout_detached(
+            &Nonce::from(nonce),
+            aad,
+            buffer.into(),
+        )
+    });
+    #[cfg(not(all(target_os = "none", feature = "sdk-crypto")))]
+    let (result, hw_failed) = (
+        AesGcmSiv::<aes::Aes256>::new(key.into()).encrypt_inout_detached(
+            &Nonce::from(nonce),
+            aad,
+            buffer.into(),
+        ),
+        false,
     );
+    if hw_failed {
+        buffer.zeroize();
+        return Err(Error::Seal);
+    }
     match result {
         Ok(tag) => Ok(RecordSeal {
             nonce,
@@ -304,10 +322,26 @@ pub fn open_record(
     if aad.len() > MAX_RECORD_AAD {
         return Err(Error::Bounds);
     }
-    if Aes256GcmSiv::new(key.into())
-        .decrypt_inout_detached(&Nonce::from(*nonce), aad, buffer.into(), &Tag::from(*tag))
-        .is_err()
-    {
+    #[cfg(all(target_os = "none", feature = "sdk-crypto"))]
+    let (result, hw_failed) = sdk::with_aes256_latch(|| {
+        AesGcmSiv::<sdk::Aes256>::new(key.into()).decrypt_inout_detached(
+            &Nonce::from(*nonce),
+            aad,
+            buffer.into(),
+            &Tag::from(*tag),
+        )
+    });
+    #[cfg(not(all(target_os = "none", feature = "sdk-crypto")))]
+    let (result, hw_failed) = (
+        AesGcmSiv::<aes::Aes256>::new(key.into()).decrypt_inout_detached(
+            &Nonce::from(*nonce),
+            aad,
+            buffer.into(),
+            &Tag::from(*tag),
+        ),
+        false,
+    );
+    if hw_failed || result.is_err() {
         buffer.zeroize();
         return Err(Error::Authentication);
     }
