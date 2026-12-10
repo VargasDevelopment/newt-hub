@@ -23,6 +23,13 @@ ignore = [
     # lands as its own reviewed lockfile change; the ignore lapses before the
     # weekly scan on 2027-01-11 if that slips.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; the Hub builds the default backend and uses X25519 only", allow = ["x25519-dalek", "hpke"], expiry = "2027-01-10" },
+    # Yanked upstream with no stated reason and no advisory. Each has a
+    # semver-compatible successor that the same lockfile refresh picks up.
+    # cargo-deny ignores `expiry` on yanked entries, so these have none; the
+    # refresh removes them, or the unused-ignore check fails.
+    { crate = "ecdsa@0.17.0", reason = "yanked without an advisory; 0.17.1 is semver-compatible" },
+    { crate = "pin-project-lite@0.2.18", reason = "yanked without an advisory; 0.2.19 is semver-compatible" },
+    { crate = "serde_core@1.0.229", reason = "yanked without an advisory; 1.0.230 is semver-compatible" },
 ]
 
 [licenses]
