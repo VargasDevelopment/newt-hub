@@ -249,6 +249,14 @@ SERVER_CONTROLS = (
      "if version != SCHEMA_VERSION {",
      "if false && version != SCHEMA_VERSION {",
      "refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases"),
+    ("--test=https", "crates/hub-server/src/serve.rs",
+     "ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))",
+     "ServerConfig::builder_with_provider(Arc::new({\n"
+     "        let mut provider = aws_lc_rs::default_provider();\n"
+     "        provider.kx_groups.retain(|group| group.name() != tokio_rustls::rustls::NamedGroup::X25519MLKEM768);\n"
+     "        provider\n"
+     "    }))",
+     "https_negotiates_x25519mlkem768_and_interoperates_with_classical_tls"),
 )
 
 

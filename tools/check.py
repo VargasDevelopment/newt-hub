@@ -30,6 +30,8 @@ import tempfile
 import time
 import tomllib
 
+sys.dont_write_bytecode = True  # read-only: no __pycache__ beside the tool
+
 ROOT = Path(__file__).resolve().parents[1]
 CARGO = ("cargo",)
 LOCKED = ("--locked", "--offline")
@@ -143,7 +145,90 @@ def check_version_consistency(workspace: Path) -> str:
     return versions[".cz.toml"]
 
 
-def check_runtime_version(image: str) -> None:
+RUNTIME_IMAGE_CHECK = """\
+set -eu
+test "$(/usr/local/bin/newt-hub --version)" = "newt-hub $1"
+test "$(command -v age)" = /usr/local/bin/age
+test "$(command -v age-keygen)" = /usr/local/bin/age-keygen
+test ! -e /usr/bin/age
+test ! -e /usr/bin/age-keygen
+test "$(age --version)" = v1.4.0
+test "$(age-keygen --version)" = v1.4.0
+test -f /usr/local/share/doc/age/LICENSE
+for tool in cmake gcc g++ cc clang cargo rustc; do
+    if command -v "$tool" >/dev/null 2>&1; then
+        echo "unexpected build tool: $tool" >&2
+        exit 1
+    fi
+done
+for path in /src /tools /.github /usr/local/tools; do
+    if [ -e "$path" ]; then
+        echo "unexpected path: $path" >&2
+        exit 1
+    fi
+done
+"""
+
+TUNNEL_IMAGE_CHECK = """\
+set -eu
+cloudflared --version >/dev/null
+help_out=$(cloudflared tunnel --no-autoupdate --loglevel fatal --post-quantum run --help 2>&1)
+if printf '%s\\n' "$help_out" | grep -q 'Incorrect Usage'; then
+    echo "cloudflared rejected --post-quantum flag:" >&2
+    printf '%s\\n' "$help_out" >&2
+    exit 1
+fi
+printf '%s\\n' "$help_out" | grep -q 'cloudflared tunnel run'
+printf '%s\\n' "$help_out" | grep -q -- '--post-quantum'
+
+# Exercise real start-tunnel -> real cloudflared with an invalid token so flag
+# parsing reaches tunnel run (urfave/cli exits 0 on unknown flags, 255 on bad token).
+rm -f /tmp/hub-origin-ca.pem
+if real_out=$(TUNNEL_TOKEN=invalid TUNNEL_ORIGIN_CA_PEM=c TUNNEL_POST_QUANTUM=true \
+    /usr/local/bin/start-tunnel 2>&1); then
+    echo "real cloudflared unexpectedly exited 0 for invalid token" >&2
+    printf '%s\\n' "$real_out" >&2
+    exit 1
+fi
+printf '%s\\n' "$real_out" | grep -q 'Provided Tunnel token is not valid.'
+
+stub=$(mktemp -d)
+trap 'rm -rf "$stub" /tmp/hub-origin-ca.pem' EXIT
+cat > "$stub/cloudflared" <<'EOF'
+#!/bin/sh
+printf 'argv=%s\npq=%s\nca=%s\nmode=%s\n' \
+    "$*" "${TUNNEL_POST_QUANTUM-UNSET}" "${TUNNEL_ORIGIN_CA_PEM-UNSET}" \
+    "$(stat -c %a /tmp/hub-origin-ca.pem)"
+EOF
+chmod +x "$stub/cloudflared"
+
+check_ok() {
+    expected=$1
+    shift
+    rm -f /tmp/hub-origin-ca.pem
+    out=$(PATH="$stub:$PATH" env "$@" TUNNEL_TOKEN=t TUNNEL_ORIGIN_CA_PEM=c /usr/local/bin/start-tunnel)
+    test "$out" = "$(printf 'argv=%s\npq=UNSET\nca=UNSET\nmode=600' "$expected")"
+}
+
+check_bad() {
+    rm -f /tmp/hub-origin-ca.pem
+    err=$(PATH="$stub:$PATH" env "$1" TUNNEL_TOKEN=t TUNNEL_ORIGIN_CA_PEM=c /usr/local/bin/start-tunnel 2>&1) && {
+        echo "start-tunnel unexpectedly accepted $1" >&2
+        exit 1
+    }
+    test "$err" = "Set TUNNEL_POST_QUANTUM to true or false."
+    test ! -e /tmp/hub-origin-ca.pem
+}
+
+check_ok "tunnel --no-autoupdate --loglevel fatal run" -u TUNNEL_POST_QUANTUM
+check_ok "tunnel --no-autoupdate --loglevel fatal run" TUNNEL_POST_QUANTUM=false
+check_ok "tunnel --no-autoupdate --loglevel fatal --post-quantum run" TUNNEL_POST_QUANTUM=true
+check_bad "TUNNEL_POST_QUANTUM=invalid"
+check_bad "TUNNEL_POST_QUANTUM="
+"""
+
+
+def check_runtime_image(image: str) -> None:
     version = check_version_consistency(ROOT)
     label = capture(
         "docker", "image", "inspect", "--format",
@@ -151,13 +236,23 @@ def check_runtime_version(image: str) -> None:
     )
     if label.returncode != 0 or label.stdout != f"{version}\n":
         raise GateFailure(f"expected OCI version {version} on {image}, got {label.stdout!r}")
-    binary = capture(
-        "docker", "run", "--rm", "--network", "none", "--entrypoint",
-        "/usr/local/bin/newt-hub", image, "--version",
+    probe = capture(
+        "docker", "run", "--rm", "--network", "none",
+        "--entrypoint", "/bin/sh", image, "-c", RUNTIME_IMAGE_CHECK, "sh", version,
     )
-    if binary.returncode != 0 or binary.stdout != f"newt-hub {version}\n":
-        raise GateFailure(f"expected newt-hub {version} in {image}, got {binary.stdout!r}")
-    print(f"PASS: {image} version label and binary both report {version}", flush=True)
+    if probe.returncode != 0:
+        raise GateFailure(f"runtime image check failed on {image}:\n{probe.stdout}")
+    print(f"PASS: {image} version label, binary ({version}), age v1.4.0 and runtime hygiene verified", flush=True)
+
+
+def check_tunnel_image(image: str) -> None:
+    probe = capture(
+        "docker", "run", "--rm", "--network", "none",
+        "--entrypoint", "/bin/sh", image, "-c", TUNNEL_IMAGE_CHECK,
+    )
+    if probe.returncode != 0:
+        raise GateFailure(f"tunnel image check failed on {image}:\n{probe.stdout}")
+    print(f"PASS: {image} start-tunnel verified for default, --post-quantum and invalid TUNNEL_POST_QUANTUM", flush=True)
 
 
 # Production feature isolation
@@ -335,13 +430,14 @@ def container() -> None:
     # test-compose.sh seeds and probes through the newt-hub:verify image.
     run("tools/test-compose.sh")
     run("docker", "build", "--tag", "newt-hub:runtime", ".")
-    check_runtime_version("newt-hub:runtime")
+    check_runtime_image("newt-hub:runtime")
     run(
         "docker", "run", "--rm", "--network", "none", "--tmpfs", "/data",
         "-v", f"{ROOT / 'tools/test-backup.sh'}:/test-backup.sh:ro",
         "--entrypoint", "/bin/bash", "newt-hub:runtime", "/test-backup.sh",
     )
     run("docker", "build", "--tag", "newt-hub-tunnel:ci", "deploy/tunnel")
+    check_tunnel_image("newt-hub-tunnel:ci")
 
 
 SUITES = {"quick": quick, "tests": tests, "controls": controls, "container": container}

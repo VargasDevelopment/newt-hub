@@ -30,8 +30,9 @@ use tokio::{net::TcpStream, runtime::Runtime};
 use tokio_rustls::{
     TlsConnector,
     rustls::{
-        ClientConfig, RootCertStore,
-        crypto::ring,
+        ClientConfig, DEFAULT_VERSIONS, NamedGroup, ProtocolVersion, RootCertStore,
+        SupportedProtocolVersion,
+        crypto::{CryptoProvider, aws_lc_rs},
         pki_types::{CertificateDer, ServerName, pem::PemObject},
     },
 };
@@ -251,6 +252,7 @@ pub struct Https {
     /// One connection for every request, until one fails.
     pub keep: bool,
     pub opened: u32,
+    pub negotiated: Option<(ProtocolVersion, NamedGroup)>,
     kept: Option<http1::SendRequest<Full<Bytes>>>,
     /// Holds each proof-bound request until every racer is ready.
     pub gate: Option<Arc<Barrier>>,
@@ -258,12 +260,28 @@ pub struct Https {
 
 impl Https {
     pub fn new(address: SocketAddr, host: &str, ca: &Path) -> Self {
+        Self::with_tls(
+            address,
+            host,
+            ca,
+            aws_lc_rs::default_provider(),
+            DEFAULT_VERSIONS,
+        )
+    }
+
+    pub fn with_tls(
+        address: SocketAddr,
+        host: &str,
+        ca: &Path,
+        provider: CryptoProvider,
+        versions: &[&'static SupportedProtocolVersion],
+    ) -> Self {
         let mut roots = RootCertStore::empty();
         for certificate in CertificateDer::pem_file_iter(ca).unwrap() {
             roots.add(certificate.unwrap()).unwrap();
         }
-        let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-            .with_safe_default_protocol_versions()
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -280,6 +298,7 @@ impl Https {
             sent: Vec::new(),
             keep: false,
             opened: 0,
+            negotiated: None,
             kept: None,
             gate: None,
         }
@@ -320,6 +339,12 @@ impl Https {
                 None => {
                     let tcp = TcpStream::connect(self.address).await?;
                     let tls = self.connector.connect(self.host.clone(), tcp).await?;
+                    let (_, connection_info) = tls.get_ref();
+                    self.negotiated = connection_info.protocol_version().zip(
+                        connection_info
+                            .negotiated_key_exchange_group()
+                            .map(|group| group.name()),
+                    );
                     let (sender, connection) = http1::handshake(TokioIo::new(tls))
                         .await
                         .map_err(io::Error::other)?;

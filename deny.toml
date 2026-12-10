@@ -61,9 +61,7 @@ wildcards = "deny"
 # Path dependencies between the unpublished workspace crates carry no version.
 allow-wildcard-paths = true
 skip = [
-    { crate = "getrandom@0.2", reason = "ring still uses 0.2; the server uses 0.4" },
     { crate = "syn@2", reason = "zeroize_derive and curve25519-dalek-derive still use 2.x" },
-    { crate = "windows-sys@0.52", reason = "Windows-only; ring pins an older version than tokio" },
 ]
 
 [sources]

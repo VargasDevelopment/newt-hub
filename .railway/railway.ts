@@ -11,7 +11,11 @@ export default defineRailway((ctx) => {
     source: github(repository, { ...source, rootDirectory: "/deploy/tunnel" }),
     build: { builder: "DOCKERFILE", watchPatterns: ["/deploy/tunnel/**"] },
     deploy: { sleepApplication: false },
-    env: { TUNNEL_TOKEN: preserve(), TUNNEL_ORIGIN_CA_PEM: preserve() },
+    env: {
+      TUNNEL_TOKEN: preserve(),
+      TUNNEL_ORIGIN_CA_PEM: preserve(),
+      TUNNEL_POST_QUANTUM: preserve(),
+    },
   });
   const data = volume("hub-data", { sizeMB: 1024 });
   const hub = service("hub-server", {

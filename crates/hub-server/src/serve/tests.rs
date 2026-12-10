@@ -91,7 +91,7 @@ fn tls_pair() -> Tls {
     for certificate in CertificateDer::pem_file_iter(dir.0.join("ca.pem")).unwrap() {
         roots.add(certificate.unwrap()).unwrap();
     }
-    let client = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let client = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)

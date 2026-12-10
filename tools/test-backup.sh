@@ -2,16 +2,54 @@
 # Run in the server image with /data disposable and network disabled.
 set -euo pipefail
 umask 077
+
+assert_backup_ok() {
+    local log=$1 object=$2 sha256=$3
+    [[ $log =~ ^\{\"timestamp_unix_ms\":[0-9]+,\"event\":\"backup_ok\",\"object\":\"backups/synthetic/[0-9]{4}-[0-9]{2}-[0-9]{2}[.]sqlite[.]age\",\"sha256\":\"[0-9a-f]{64}\"\}$ &&
+       $log == *"\"object\":\"$object\",\"sha256\":\"$sha256\"}" ]]
+}
+
+assert_age_stanza() {
+    local file=$1 stanza=$2 version_line stanza_line
+    {
+        IFS= read -r version_line
+        IFS= read -r stanza_line
+    } < "$file"
+    [[ $version_line == 'age-encryption.org/v1' && $stanza_line == "-> $stanza "* ]]
+    ! grep -a -q synthetic-canary "$file"
+}
+
+assert_drill_ok() {
+    local object=$1 identity=$2 out=$3 sha256=$4 expect_latch=$5
+    backup.sh drill "$object" "$identity" "$out" "$sha256"
+    [[ $(sqlite3 -batch -bail -readonly "$out" 'SELECT value FROM marker;') == synthetic-canary ]]
+    if [[ $expect_latch == yes ]]; then
+        [[ -f "${out}.restored-closed" && $(cat "${out}.restored-closed") == restored-closed ]]
+        [[ $(stat -c %a "${out}.restored-closed") == 600 ]]
+    else
+        [[ ! -e "${out}.restored-closed" ]]
+    fi
+}
+
+assert_drill_fails() {
+    local out=$1
+    shift
+    if backup.sh drill "$@"; then exit 1; fi
+    [[ ! -e "$out" ]]
+}
+
 workspace=$(mktemp -d)
 trap 'rm -rf -- "$workspace"' EXIT
 export TEST_R2_OBJECT="$workspace/r2.age"
 export HUB_DATASET=synthetic HUB_ORIGIN=https://hub.example.com
 export HUB_R2_ACCOUNT=0123456789abcdef0123456789abcdef HUB_R2_BUCKET=test-bucket
 export HUB_R2_ACCESS_KEY_ID=SyntheticKey HUB_R2_SECRET_ACCESS_KEY=SyntheticSecret
-age-keygen -o "$workspace/identity" 2>/dev/null
-age-keygen -o "$workspace/wrong" 2>/dev/null
+[[ $(age --version) == v1.4.0 && $(age-keygen --version) == v1.4.0 ]]
+age-keygen -pq -o "$workspace/identity" 2>/dev/null
+age-keygen -pq -o "$workspace/wrong" 2>/dev/null
 export HUB_BACKUP_RECIPIENT
 HUB_BACKUP_RECIPIENT=$(age-keygen -y "$workspace/identity")
+[[ $HUB_BACKUP_RECIPIENT == age1pq1* ]]
 mkdir "$workspace/bin" /data/synthetic
 cat > "$workspace/bin/curl" <<'CURL'
 #!/bin/bash
@@ -82,11 +120,11 @@ if TEST_REJECT_UPLOAD=yes backup.sh once; then exit 1; fi
 [[ ! -e /data/synthetic/backup-day && ! -e "$TEST_R2_OBJECT" ]]
 backup_log=$(backup.sh once)
 [[ -f /data/synthetic/backup-day && -f "$TEST_R2_OBJECT" ]]
-object="backups/synthetic/$(cat /data/synthetic/backup-day).sqlite.age"
+day=$(cat /data/synthetic/backup-day)
+object="backups/synthetic/${day}.sqlite.age"
 before=$(sha256sum "$TEST_R2_OBJECT")
 expected_sha256=${before%% *}
-[[ $backup_log =~ ^\{\"timestamp_unix_ms\":[0-9]+,\"event\":\"backup_ok\",\"object\":\"backups/synthetic/[0-9]{4}-[0-9]{2}-[0-9]{2}[.]sqlite[.]age\",\"sha256\":\"[0-9a-f]{64}\"\}$ &&
-   $backup_log == *"\"object\":\"$object\",\"sha256\":\"$expected_sha256\"}" ]]
+assert_backup_ok "$backup_log" "$object" "$expected_sha256"
 rm /data/synthetic/backup-day
 retry_log=$(backup.sh once)
 [[ $(sha256sum "$TEST_R2_OBJECT") == "$before" ]]
@@ -95,13 +133,11 @@ retry_log=$(backup.sh once)
 [[ $retry_log != *backup_ok* && $retry_log != *sha256* ]]
 exec 8>&-
 wait "$writer"
-! grep -a -q synthetic-canary "$TEST_R2_OBJECT"
+assert_age_stanza "$TEST_R2_OBJECT" mlkem768x25519
 
 work_db="$workspace/restored.sqlite"
-if backup.sh drill "$object" "$workspace/identity" "$work_db"; then exit 1; fi
-[[ ! -e "$work_db" ]]
-if backup.sh drill "$object" "$workspace/identity" "$work_db" not-a-sha; then exit 1; fi
-[[ ! -e "$work_db" ]]
+assert_drill_fails "$work_db" "$object" "$workspace/identity" "$work_db"
+assert_drill_fails "$work_db" "$object" "$workspace/identity" "$work_db" not-a-sha
 # A second valid snapshot encrypted to the same public recipient and origin
 # must be refused when its ciphertext sha256 does not match backup_ok.
 sqlite3 -batch -bail "$workspace/swapped.sqlite" \
@@ -111,34 +147,43 @@ sqlite3 -batch -bail "$workspace/swapped.sqlite" \
 age -r "$HUB_BACKUP_RECIPIENT" -o "$workspace/swapped.age" "$workspace/swapped.sqlite"
 cp "$TEST_R2_OBJECT" "$workspace/original.age"
 cp "$workspace/swapped.age" "$TEST_R2_OBJECT"
-if backup.sh drill "$object" "$workspace/identity" "$work_db" "$expected_sha256"; then exit 1; fi
-[[ ! -e "$work_db" ]]
+assert_drill_fails "$work_db" "$object" "$workspace/identity" "$work_db" "$expected_sha256"
 cp "$workspace/original.age" "$TEST_R2_OBJECT"
 
-if backup.sh drill "$object" "$workspace/wrong" "$work_db" "$expected_sha256"; then exit 1; fi
-[[ ! -e "$work_db" ]]
-if HUB_ORIGIN=https://unrelated.example.com backup.sh drill "$object" "$workspace/identity" "$work_db" "$expected_sha256"; then exit 1; fi
-[[ ! -e "$work_db" ]]
-backup.sh drill "$object" "$workspace/identity" "$work_db" "$expected_sha256"
-[[ $(sqlite3 -batch -bail -readonly "$work_db" 'SELECT value FROM marker;') == synthetic-canary ]]
-[[ ! -e "${work_db}.restored-closed" ]]
+assert_drill_fails "$work_db" "$object" "$workspace/wrong" "$work_db" "$expected_sha256"
+HUB_ORIGIN=https://unrelated.example.com assert_drill_fails "$work_db" "$object" "$workspace/identity" "$work_db" "$expected_sha256"
+assert_drill_ok "$object" "$workspace/identity" "$work_db" "$expected_sha256" no
 if backup.sh drill "$object" "$workspace/identity" "$work_db" "$expected_sha256"; then exit 1; fi
 # Restoring a live snapshot must publish a sibling closed-mode latch alongside the DB.
-live_object="backups/live/$(cat /data/synthetic/backup-day).sqlite.age"
+live_object="backups/live/${day}.sqlite.age"
 live_db="$workspace/live-restored.sqlite"
-backup.sh drill "$live_object" "$workspace/identity" "$live_db" "$expected_sha256"
-[[ $(sqlite3 -batch -bail -readonly "$live_db" 'SELECT value FROM marker;') == synthetic-canary ]]
-[[ -f "${live_db}.restored-closed" && $(cat "${live_db}.restored-closed") == restored-closed ]]
-[[ $(stat -c %a "${live_db}.restored-closed") == 600 ]]
+assert_drill_ok "$live_object" "$workspace/identity" "$live_db" "$expected_sha256" yes
 if backup.sh drill "$live_object" "$workspace/identity" "$live_db" "$expected_sha256"; then exit 1; fi
 # Refuse to publish a live restore if only the sibling latch path already exists.
 preexisting_latch="$workspace/preexisting-live.sqlite"
 : > "${preexisting_latch}.restored-closed"
-if backup.sh drill "$live_object" "$workspace/identity" "$preexisting_latch" "$expected_sha256"; then exit 1; fi
-[[ ! -e "$preexisting_latch" ]]
+assert_drill_fails "$preexisting_latch" "$live_object" "$workspace/identity" "$preexisting_latch" "$expected_sha256"
 truncate -s -1 "$TEST_R2_OBJECT"
-if backup.sh drill "$object" "$workspace/identity" "$workspace/corrupt.sqlite" "$expected_sha256"; then exit 1; fi
-[[ ! -e "$workspace/corrupt.sqlite" ]]
+assert_drill_fails "$workspace/corrupt.sqlite" "$object" "$workspace/identity" "$workspace/corrupt.sqlite" "$expected_sha256"
+
+# Verify backward-compatible classical age1... backup and restore during key transition.
+age-keygen -pq=false -o "$workspace/classic-identity" 2>/dev/null
+age-keygen -pq=false -o "$workspace/classic-wrong" 2>/dev/null
+classic_recipient=$(age-keygen -y "$workspace/classic-identity")
+[[ $classic_recipient == age1* && $classic_recipient != age1pq1* ]]
+rm -f /data/synthetic/backup-day "$TEST_R2_OBJECT"
+classic_log=$(HUB_BACKUP_RECIPIENT="$classic_recipient" backup.sh once)
+classic_day=$(cat /data/synthetic/backup-day)
+classic_object="backups/synthetic/${classic_day}.sqlite.age"
+classic_checksum=$(sha256sum "$TEST_R2_OBJECT")
+classic_sha256=${classic_checksum%% *}
+assert_backup_ok "$classic_log" "$classic_object" "$classic_sha256"
+assert_age_stanza "$TEST_R2_OBJECT" X25519
+classic_db="$workspace/classic-restored.sqlite"
+assert_drill_fails "$classic_db" "$classic_object" "$workspace/identity" "$classic_db" "$classic_sha256"
+assert_drill_fails "$classic_db" "$classic_object" "$workspace/classic-wrong" "$classic_db" "$classic_sha256"
+assert_drill_ok "$classic_object" "$workspace/classic-identity" "$classic_db" "$classic_sha256" no
+assert_drill_ok "backups/live/${classic_day}.sqlite.age" "$workspace/classic-identity" "$workspace/classic-live-restored.sqlite" "$classic_sha256" yes
 
 # Verify start-hub.sh keeps HUB_DATASET=live in offline maintenance when latched closed.
 install -d -m 0700 /data/control

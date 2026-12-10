@@ -137,7 +137,10 @@ OPENSSL_VECTORS="$PWD/.tools/hub-vectors/openssl-vectors" \
 `crates/hub-server` builds `newt-hub`, a thin HTTPS adapter around the Hub
 core in `hub-protocol`. It stores state in SQLite (WAL, `synchronous=FULL`)
 and runs each request's transaction on one database thread behind a bounded
-queue. TLS uses rustls with the ring provider. The core keeps every
+queue. TLS uses rustls with the aws-lc-rs provider, supporting hybrid post-quantum
+`X25519MLKEM768` key exchange for PQ-capable TLS 1.3 clients (with
+`X25519MLKEM768` prioritized in its provider) while remaining compatible with
+classical TLS 1.3 and TLS 1.2 clients. The core keeps every
 authentication, scope and transaction rule.
 
 Make a synthetic CA and server certificate with the system `openssl` CLI.
