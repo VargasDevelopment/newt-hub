@@ -1,5 +1,7 @@
 //! SQLite storage: crash atomicity and agreement with the reference store.
 
+#[path = "sqlite/migrations.rs"]
+mod migrations;
 mod support;
 
 use std::{
@@ -13,8 +15,8 @@ use std::{
 use newt_hub_protocol::hub::{
     self, Hash,
     storage::{
-        Challenge, Collection, Cutover, Grant, MemoryStorage, PendingJoin, Receipt, ReceiptKey,
-        Record, Relay, Scope, Storage, Transaction,
+        Challenge, Collection, Cutover, Grant, MemoryStorage, Receipt, ReceiptKey, Record, Relay,
+        Scope, Storage, Transaction,
     },
 };
 use newt_hub_server::sqlite::{OpenError, SqliteStorage};
@@ -443,37 +445,6 @@ fn sqlite_and_memory_stores_agree() {
 }
 
 #[test]
-fn pairing_v7_upgrade_preserves_rendezvous() {
-    let dir = Scratch::new();
-    let path = dir.0.join("pairing-v7.sqlite");
-    drop(SqliteStorage::open(&path, ORIGIN).unwrap());
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(
-        "DROP TABLE manifest_rows;
-         ALTER TABLE cutovers DROP COLUMN source_count;
-         ALTER TABLE cutovers DROP COLUMN inventory_root;
-         PRAGMA user_version = 7;",
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO pairing_rendezvous VALUES (?1, ?2, 123456, 600, NULL, NULL)",
-        rusqlite::params![COLLECTION, [8u8; 16]],
-    )
-    .unwrap();
-    drop(db);
-    let mut upgraded = SqliteStorage::open(&path, ORIGIN).unwrap();
-    upgraded
-        .transaction(|tx| {
-            let rendezvous = tx.rendezvous_by_code(123456)?.unwrap();
-            assert_eq!(rendezvous.collection, COLLECTION);
-            assert_eq!(rendezvous.attempt, [8; 16]);
-            assert_eq!(rendezvous.expires, 600);
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
 fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
     let dir = Scratch::new();
     let path = dir.0.join("cutover.sqlite");
@@ -507,118 +478,11 @@ fn a_cutover_fence_and_its_staging_survive_reopening_the_database() {
             assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
             assert!(tx.retired(&COLLECTION, &[7; 16])?);
             assert_eq!(tx.cutover(&COLLECTION)?, Some(cutover));
-            assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source.clone()));
-            assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged.clone()));
-            Ok(())
-        })
-        .unwrap();
-    drop(store);
-
-    let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch(
-        "DROP TABLE pairing_rendezvous; DROP TABLE manifest_rows;
-         ALTER TABLE cutovers DROP COLUMN source_count;
-         ALTER TABLE cutovers DROP COLUMN inventory_root;
-         PRAGMA user_version = 6;",
-    )
-    .unwrap();
-    drop(old);
-    let mut upgraded = SqliteStorage::open(&path, ORIGIN).unwrap();
-    upgraded
-        .transaction(|tx| {
-            assert_eq!(tx.cutover(&COLLECTION)?, Some(cutover));
-            assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged.clone()));
-            Ok(())
-        })
-        .unwrap();
-    drop(upgraded);
-
-    let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch("DROP TABLE pairing_rendezvous; DROP TABLE manifest_rows; ALTER TABLE cutovers DROP COLUMN source_count; ALTER TABLE cutovers DROP COLUMN inventory_root; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 5;")
-        .unwrap();
-    drop(old);
-
-    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
-    store
-        .transaction(|tx| {
-            assert!(tx.collection(&COLLECTION)?.unwrap().fenced);
-            assert_eq!(
-                tx.cutover(&COLLECTION)?,
-                Some(Cutover {
-                    fence: cutover.intent,
-                    ..cutover
-                })
-            );
             assert_eq!(tx.record(&COLLECTION, &BOOK)?, Some(source));
             assert_eq!(tx.staged_record(&COLLECTION, &BOOK)?, Some(staged));
             tx.save_cutover(COLLECTION, None)?;
             assert!(tx.retired(&COLLECTION, &[7; 16])?);
             assert!(tx.staged_record(&COLLECTION, &BOOK)?.is_none());
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
-fn a_v2_database_keeps_its_collection_when_setup_tables_are_added() {
-    let dir = Scratch::new();
-    let path = dir.0.join("old.sqlite");
-    let input = old();
-    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
-    store.transaction(|tx| write(tx, input)).unwrap();
-    drop(store);
-    let before = read(&path);
-    let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch(
-        "DROP TABLE setup_invite; DROP TABLE pending_join; DROP TABLE setup_managed;
-         DROP TABLE manifest_rows; DROP TABLE cutovers; DROP TABLE retired_devices; DROP TABLE staged_records;
-         DROP TABLE setup_joins; DROP TABLE pairing_rendezvous;
-         PRAGMA user_version = 2;",
-    )
-    .unwrap();
-    drop(old);
-    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
-    store
-        .transaction(|tx| {
-            assert!(tx.setup_collection()?.is_some());
-            assert!(tx.invite()?.is_none());
-            assert!(tx.pending_join()?.is_none());
-            assert!(!tx.has_setup_join(&COLLECTION, b"never")?);
-            Ok(())
-        })
-        .unwrap();
-    assert!(read(&path) == before);
-}
-
-#[test]
-fn a_v4_database_backfills_pending_join_into_setup_joins() {
-    let dir = Scratch::new();
-    let path = dir.0.join("v4.sqlite");
-    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
-    let descriptor = b"pending-device-descriptor".to_vec();
-    store
-        .transaction(|tx| {
-            tx.set_pending_join(Some(PendingJoin {
-                collection: COLLECTION,
-                grant: [9; 16],
-                expires: 100,
-                descriptor: descriptor.clone(),
-            }))?;
-            Ok(())
-        })
-        .unwrap();
-    drop(store);
-    let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch("DROP TABLE setup_joins; DROP TABLE pairing_rendezvous; DROP TABLE manifest_rows; ALTER TABLE cutovers DROP COLUMN source_count; ALTER TABLE cutovers DROP COLUMN inventory_root; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
-        .unwrap();
-    drop(old);
-    let mut store = SqliteStorage::open(&path, ORIGIN).unwrap();
-    store
-        .transaction(|tx| {
-            assert!(tx.has_setup_join(&COLLECTION, &descriptor)?);
-            assert!(!tx.has_setup_join(&COLLECTION, b"other")?);
-            tx.clear_setup_join(&COLLECTION, &descriptor)?;
-            assert!(!tx.has_setup_join(&COLLECTION, &descriptor)?);
             Ok(())
         })
         .unwrap();
@@ -635,20 +499,9 @@ fn logical_snapshot(path: &Path) -> LogicalSnapshot {
     use rusqlite::types::ValueRef;
 
     let conn = rusqlite::Connection::open(path).unwrap();
-    let app_id: i64 = conn
-        .pragma_query_value(None, "application_id", |row| row.get(0))
-        .unwrap();
-    let user_version: i64 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    let mut stmt = conn
-        .prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
-        .unwrap();
-    let schema: Vec<(String, String, Option<String>)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+    let app_id = migrations::pragma_i64(&conn, "application_id");
+    let user_version = migrations::pragma_i64(&conn, "user_version");
+    let schema = migrations::schema_entries(&conn);
     let mut tables = Vec::new();
     for (kind, name, _) in &schema {
         if kind != "table" || name.starts_with("sqlite_") {
@@ -693,12 +546,10 @@ fn refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases() {
     // Case 1: a v4 database in WAL mode is refused before any write with no
     // migration, schema change or row change.
     let v4_path = dir.0.join("v4.sqlite");
-    drop(SqliteStorage::open(&v4_path, ORIGIN).unwrap());
+    migrations::seed_prior_database(&v4_path, 4);
     let conn = rusqlite::Connection::open(&v4_path).unwrap();
-    conn.execute_batch("DROP TABLE setup_joins; DROP TABLE pairing_rendezvous; DROP TABLE manifest_rows; ALTER TABLE cutovers DROP COLUMN source_count; ALTER TABLE cutovers DROP COLUMN inventory_root; ALTER TABLE cutovers DROP COLUMN fence; PRAGMA user_version = 4;")
-        .unwrap();
     let v4_mode: String = conn
-        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
         .unwrap();
     assert!(v4_mode.eq_ignore_ascii_case("wal"), "{v4_mode}");
     drop(conn);

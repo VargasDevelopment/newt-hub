@@ -4,44 +4,20 @@ mod rendezvous;
 mod support;
 
 use newt_hub_protocol::{
-    client::{self, Service},
+    client,
     crypto::sha256,
     hub::{
         Error, Hub, Operation,
-        client::Signer,
         storage::{Storage, Transaction},
     },
 };
 use newt_hub_server::{SystemEntropy, sqlite::SqliteStorage};
-use support::{Key, Scratch, fixture};
+use support::{
+    Key, Scratch, enrollment_genesis as genesis, fixture, public_setup_request as request,
+};
 
 const ORIGIN: &str = "https://hub.example.com";
 const PUBLIC: Operation = Operation::SetupPublicFirst;
-
-fn genesis(id: u8) -> Vec<u8> {
-    let mut bytes = fixture("genesis");
-    assert_eq!(&bytes[6..22], &[1; 16]);
-    bytes[6..22].fill(id);
-    bytes
-}
-
-fn request(origin: &str, grant: u8, genesis: &[u8], key: u8) -> Vec<u8> {
-    let mut payload = [0; 512];
-    let payload = client::public_setup_payload(&[grant; 16], genesis, &mut payload).unwrap();
-    let mut proof = [0; 512];
-    let collection = sha256(genesis);
-    let service = Service {
-        origin,
-        grant: &[grant; 16],
-        collection: &collection,
-    };
-    let proof =
-        client::service_proof(&service, PUBLIC, &[0; 32], &sha256(payload), &mut proof).unwrap();
-    let signature = Key::new(key).sign_prehash(&sha256(proof));
-    client::public_setup_request(payload, &signature, &mut [0; 1024])
-        .unwrap()
-        .to_vec()
-}
 
 fn hub(path: &std::path::Path, capacity: Option<usize>) -> Hub<SqliteStorage, SystemEntropy> {
     let mut hub = Hub::new(
