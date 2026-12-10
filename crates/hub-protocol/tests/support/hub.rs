@@ -388,7 +388,7 @@ pub fn fresh(seed: u64) -> NetworkEntropy<Counter> {
 /// Test-only roster evidence: the core of a `kind` successor of `parent`
 /// over canonical device and recovery descriptors.
 pub fn core(parent: &Checkpoint, kind: u64, devices: &[&[u8]], recovery: Option<&[u8]>) -> Vec<u8> {
-    let rotates = matches!(kind, 2 | 5 | 6 | 7);
+    let rotates = newt_hub_protocol::roster::is_rotation_kind(kind);
     cbor(|out| {
         out.array(10)?;
         for value in [2, 1, 1] {

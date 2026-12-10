@@ -27,10 +27,15 @@
 
    The command requires exclusive SQLite access and refuses an unexpected
    version, schema, rollback journal or failed integrity check. Active file-free
-   pairing, pending Merkle cutovers, committed Merkle rotations and collections
-   above 200 live records block rollback.
-   A committed Merkle rotation requires a Hub version that supports its roster and
-   manifest. On failure,
+   pairing, pending Merkle cutovers, committed Merkle rotations, pending
+   non-removal inline cutovers (such as an in-progress `kind = 8` upgrade),
+   collections above 200 live records, and any Suite `≥ 2` or agile records
+   (Suite 2 genesis, successors including `kind = 8` upgrades, wraps, agile or
+   Suite 2 relay messages including `≤ 2,048 B` `PairingHello`/`PairStart`/
+   `Evidence` and messages over 2,048 B, or Suite 2 join descriptors) block
+   rollback fail-closed without modifying the database.
+   A committed Merkle rotation or Suite 2 record requires a Hub version that
+   supports its roster, wraps and manifest. On failure,
    keep the Hub offline and investigate. Keep the database and any SQLite
    sidecars together on the same volume. SQLite may have committed changes in the WAL.
 4. Start the v6 build on the same volume. With Compose, check out the v6

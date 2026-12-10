@@ -6,7 +6,7 @@
 pub mod cutover;
 pub mod merkle;
 pub mod pairing;
-
+pub mod roster;
 use zeroize::Zeroize;
 
 use crate::{
@@ -711,7 +711,7 @@ impl<'a> Envelope<'a> {
             || version > head.version
             || core.field(2)?.bytes()? != head.collection
             || core.field(3)?.bytes()? != parent.head
-            || core.field(4)?.uint()? != 2
+            || !crate::roster::is_rotation_kind(core.field(4)?.uint()?)
             || core.field(5)?.uint()? != version
             || core.field(6)?.uint()? != epoch
             || binding.field(3)?.bytes()? != sha256(core.encoded())

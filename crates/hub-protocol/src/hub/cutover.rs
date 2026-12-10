@@ -1,6 +1,11 @@
 //! Transactional freeze, bounded encrypted staging and atomic publication for
-//! removal. The Hub verifies metadata and signatures; only Newts hold keys.
-use std::vec::Vec;
+//! removal and suite-upgrade rotations. The Hub verifies metadata and
+//! signatures; only Newts hold keys.
+use std::{vec, vec::Vec};
+
+/// Work buffer for constructing a Suite 1 or Suite 2 `Core` (8 devices +
+/// recovery reaches ~12.5 KiB in Suite 2).
+const MAX_CORE_WORK: usize = 16 * 1024;
 
 use super::{
     Context, Entropy, Error, Form, Hash, Hub, Id, Name, Result, Storage, Transaction,
@@ -148,19 +153,23 @@ impl Context<'_> {
         }
         let core = fixed(intent.field(4)?)?;
         let existing = tx.cutover(&self.scope)?;
-        let (active, target) = match existing {
+        let (active, begin_fence, targets) = match existing {
             Some(saved)
                 if self.collection.fenced
                     && saved.intent == digest
                     && saved.core == core
                     && saved.inventory.is_none() == max_sources.is_some() =>
             {
-                (saved, None)
+                (saved, false, Vec::new())
             }
             None if !self.collection.fenced => {
-                let target = head
-                    .removal_target(&core, &mut [0; 2048])
-                    .ok_or(Error::Refused)?;
+                if at.version >= crate::wire::MAX_SUCCESSORS || at.epoch == u64::MAX {
+                    return Err(Error::Refused);
+                }
+                let mut work = vec![0; MAX_CORE_WORK];
+                let targets = head
+                    .removal_targets(self.parent_cbor(), &core, &mut work)
+                    .map_err(|_| Error::Refused)?;
                 let inventory = if max_sources.is_none() {
                     let sources = tx.inventory(&self.scope)?;
                     if sources.iter().any(|source| source.revision == u32::MAX) {
@@ -177,7 +186,8 @@ impl Context<'_> {
                         fence: self.challenge,
                         inventory,
                     },
-                    Some(target),
+                    true,
+                    targets,
                 )
             }
             _ => return Err(Error::Refused),
@@ -197,12 +207,14 @@ impl Context<'_> {
         } else {
             Vec::new()
         };
-        if let Some(target) = target {
+        if begin_fence {
             let mut collection = self.collection.clone();
             collection.fenced = true;
             tx.save_collection(self.scope, collection)?;
             tx.save_cutover(self.scope, Some(active))?;
-            retire(tx, self.scope, target)?;
+            for target in targets {
+                retire(tx, self.scope, target)?;
+            }
             super::setup::end_pairing(tx, self.scope, self.now, None)?;
             if tx
                 .invite()?
@@ -345,14 +357,20 @@ impl Context<'_> {
         }
         let cutover = self.active_cutover(tx, intent)?;
         let next = head.advance(signed).map_err(|_| Error::Refused)?;
-        if next.suite() != crate::wire::Suite::V1
-            || next.core_hash() != Some(cutover.core)
+        if next.core_hash() != Some(cutover.core)
             || at.epoch.checked_add(1) != Some(next.checkpoint().epoch)
         {
             return Err(Error::Refused);
         }
         next.verify_issued(wraps.iter().copied())
             .map_err(|_| Error::Refused)?;
+        for device in next.device_ids() {
+            if next.device_service(device).is_some_and(|(_, auth)| auth)
+                && tx.retired(&self.scope, device)?
+            {
+                return Err(Error::Refused);
+            }
+        }
         let signed = codec().decode(Form::SignedSuccessor, signed)?;
         let body = signed.field(0)?.view(Form::SignedBody);
         let manifest = body.field(2)?;
@@ -387,6 +405,11 @@ impl Context<'_> {
         }
         // Refusals still commit the consumed challenge, so complete
         // validation before changing any live roster, wrap or place.
+        for &old in head.device_ids() {
+            if next.device_service(&old).is_none() {
+                retire(tx, self.scope, old)?;
+            }
+        }
         for (entry, staged) in replacements {
             tx.save_record(self.scope, entry.source.book, staged)?;
         }

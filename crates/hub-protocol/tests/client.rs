@@ -1076,3 +1076,76 @@ fn device_can_publish_reconcile_and_read_the_enrollment_package() {
     assert!(pairing::commit(P256::HOST, &[0xf6], &[&wrap], &mut scratch).is_err());
     assert!(pairing::commit(P256::HOST, &successor, &[&[0xf6]], &mut scratch).is_err());
 }
+
+#[test]
+fn paginated_roster_read_enforces_bounds_and_rejects_malformed_pages() {
+    use newt_hub_protocol::client::roster;
+
+    let mut scratch = [0u8; 256];
+    let after = [0x42u8; 32];
+    assert!(roster::read_page(None, 0, &mut scratch).is_err());
+    assert!(roster::read_page(None, roster::MAX_PAGE + 1, &mut scratch).is_err());
+    assert!(host::roster_read_page(None, 0).is_err());
+    assert!(host::roster_read_page(None, roster::MAX_PAGE + 1).is_err());
+
+    let body = roster::read_page(Some(&after), 1, &mut scratch).unwrap();
+    assert_eq!(body.operation(), Operation::RosterRead);
+    assert_eq!(
+        body.request(),
+        host::roster_read_page(Some(&after), 1).unwrap().as_slice()
+    );
+
+    let genesis = vector("Genesis", 0);
+    let successor = vector("SignedSuccessor", 0);
+    let make_reply = |genesis: Option<&[u8]>, succs: &[&[u8]], has_more: u64| {
+        let mut out = vec![0x83];
+        match genesis {
+            Some(g) => out.extend_from_slice(g),
+            None => out.push(0xf6),
+        }
+        out.push(0x80 + succs.len() as u8);
+        for s in succs {
+            out.extend_from_slice(s);
+        }
+        out.push(has_more as u8);
+        out
+    };
+
+    let page_bytes = make_reply(Some(&genesis), &[&successor], 1);
+    let mut page = roster::chain_page(P256::HOST, &page_bytes).unwrap();
+    assert_eq!(page.genesis, Some(genesis.as_slice()));
+    assert!(page.has_more);
+    assert_eq!(page.remaining(), 1);
+    assert_eq!(
+        page.next().unwrap().unwrap().encoded(),
+        successor.as_slice()
+    );
+    assert!(page.next().is_none());
+
+    // Empty page with has_more = 0 is valid (caught up).
+    let done_empty = make_reply(None, &[], 0);
+    let mut done = roster::chain_page(P256::HOST, &done_empty).unwrap();
+    assert!(!done.has_more);
+    assert!(done.next().is_none());
+
+    // Empty page claiming has_more = 1 must be rejected (infinite-loop guard).
+    let loop_page = make_reply(None, &[], 1);
+    assert!(roster::chain_page(P256::HOST, &loop_page).is_err());
+
+    // Invalid has_more value (2) must be rejected.
+    let bad_flag = make_reply(None, &[&successor], 2);
+    assert!(roster::chain_page(P256::HOST, &bad_flag).is_err());
+
+    // Trailing byte must be rejected.
+    let mut trailing = page_bytes;
+    trailing.push(0);
+    assert!(roster::chain_page(P256::HOST, &trailing).is_err());
+
+    // Deeply nested untrusted CBOR arrays must be rejected cleanly by depth
+    // bound without stack overflow (regression guard for RV32IMC firmware).
+    let mut deep = vec![0x83, 0xf6, 0x81];
+    deep.extend(std::iter::repeat_n(0x81u8, 64));
+    deep.push(0x00);
+    deep.push(0x00);
+    assert!(roster::chain_page(P256::HOST, &deep).is_err());
+}

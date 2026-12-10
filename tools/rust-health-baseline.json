@@ -161,6 +161,7 @@
     },
     "crates/hub-protocol/src/client/merkle.rs": {},
     "crates/hub-protocol/src/client/pairing.rs": {},
+    "crates/hub-protocol/src/client/roster.rs": {},
     "crates/hub-protocol/src/crypto.rs": {
       "allow": 1,
       "expect": 1
@@ -172,7 +173,6 @@
       "unsafe_extern": 4,
       "unsafe_impl": 1
     },
-    "crates/hub-protocol/src/crypto/sdk_tests.rs": {},
     "crates/hub-protocol/src/crypto/xwing.rs": {},
     "crates/hub-protocol/src/device.rs": {},
     "crates/hub-protocol/src/device/activation.rs": {
@@ -182,18 +182,19 @@
     },
     "crates/hub-protocol/src/device/credentials.rs": {},
     "crates/hub-protocol/src/device/pairing.rs": {
-      "lines": 625
+      "lines": 601
     },
     "crates/hub-protocol/src/device/pairing_suite2.rs": {},
     "crates/hub-protocol/src/device/seal.rs": {},
     "crates/hub-protocol/src/device/trust.rs": {},
     "crates/hub-protocol/src/ecdsa.rs": {},
     "crates/hub-protocol/src/hub.rs": {
-      "lines": 1059
+      "lines": 1044
     },
     "crates/hub-protocol/src/hub/client.rs": {
       "expect": 3
     },
+    "crates/hub-protocol/src/hub/client/roster.rs": {},
     "crates/hub-protocol/src/hub/cutover.rs": {},
     "crates/hub-protocol/src/hub/merkle.rs": {},
     "crates/hub-protocol/src/hub/merkle/tree.rs": {},
@@ -203,6 +204,7 @@
     },
     "crates/hub-protocol/src/hub/rendezvous.rs": {},
     "crates/hub-protocol/src/hub/request.rs": {},
+    "crates/hub-protocol/src/hub/roster.rs": {},
     "crates/hub-protocol/src/hub/roster_cache.rs": {},
     "crates/hub-protocol/src/hub/setup.rs": {},
     "crates/hub-protocol/src/hub/storage.rs": {
@@ -220,7 +222,7 @@
     "crates/hub-protocol/src/merkle.rs": {},
     "crates/hub-protocol/src/record.rs": {},
     "crates/hub-protocol/src/roster.rs": {
-      "lines": 676
+      "lines": 613
     },
     "crates/hub-protocol/src/roster/add.rs": {},
     "crates/hub-protocol/src/roster/durable.rs": {

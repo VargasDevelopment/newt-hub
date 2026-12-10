@@ -310,6 +310,13 @@ const _: () = {
     assert!(core::mem::size_of::<VerifiedRoster>() <= 2560);
 };
 
+/// Transition kinds that advance `key_epoch` and rotate content/wrap keys
+/// (SPEC-ROSTER-2: removal, recovery replace/disable, recovery takeover, and
+/// Suite 2 upgrade / wrap-key rotation).
+pub const fn is_rotation_kind(kind: u64) -> bool {
+    matches!(kind, 2 | 5 | 6 | 7 | 8)
+}
+
 impl VerifiedRoster {
     pub fn genesis(p256: P256, expected_collection: &Hash, bytes: &[u8]) -> Result<Self> {
         let mut slot = None;
@@ -452,7 +459,7 @@ impl VerifiedRoster {
         let kind = core.field(4)?.uint()?;
         let version = core.field(5)?.uint()?;
         let epoch = core.field(6)?.uint()?;
-        let rotates = matches!(kind, 2 | 5 | 6 | 7 | 8);
+        let rotates = is_rotation_kind(kind);
         if version > MAX_SUCCESSORS
             || parent.version.checked_add(1) != Some(version)
             || parent.epoch.checked_add(u64::from(rotates)) != Some(epoch)

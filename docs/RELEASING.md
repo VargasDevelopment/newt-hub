@@ -8,7 +8,7 @@ firmware it supports.
 | Identity | What to check |
 |---|---|
 | Hub software | `newt-hub --version`, [`.cz.toml`](../.cz.toml), both crate manifests, the workspace crate entries in [`Cargo.lock`](../Cargo.lock), and `ARG HUB_VERSION` in the [Dockerfile](../Dockerfile). The image reports the same version in `org.opencontainers.image.version`. Git tags use `vX.Y.Z`. GHCR tags use the bare version `X.Y.Z`. |
-| Wire and cryptography | Wire `v1` and crypto suite `1` in [`hub-protocol`](../crates/hub-protocol). Releases that use this pair preserve its encoding and cryptographic behavior for compatible firmware. A breaking wire change requires a coordinated protocol version and Hub major-version decision with firmware. |
+| Wire and cryptography | Wire `v1` with crypto suites `1` (classical `X25519` + `AES-128-GCM`) and `2` (hybrid `X-Wing 0x647a` + `AES-256-GCM`) in [`hub-protocol`](../crates/hub-protocol). Suite 1 encoding, unpaginated `roster/read`, and cryptographic behavior remain 100% backward-compatible for Suite 1 firmware. Suite 2 collections (and collections upgraded via atomic `kind = 8` rotation) require Suite 2-capable firmware with paginated `roster/read` support; monotonic `min_suite` prevents Suite 1 downgrades once raised. A breaking wire change requires a coordinated protocol version and Hub major-version decision with firmware. |
 | SQLite schema | The [server](../crates/hub-server) uses `PRAGMA user_version = 8` and migrates databases from versions `2` through `7` to `8`. The conditional offline rollback floor is schema `6`. |
 | Deployment | Keep the same `HUB_ORIGIN` and persistent volume across upgrades. The origin binds the database and reader proofs to the endpoint. The volume holds the database and its durable state. |
 
@@ -60,7 +60,7 @@ new enrollments.
      image once, checks the binary version and OCI version, revision and
      source labels, runs `tools/test-backup.sh` in the image, and exports the
      tested image as an artifact.
-   - `controls` runs the full mutation suite (96 controls, all must pass).
+   - `controls` runs the full mutation suite (113 controls, all must pass).
    - `publish` is the sole job with `packages: write`. It verifies the
      artifact SHA-256 and loaded image identity, then checks that the GHCR tag
      is absent. It pushes one tag to `ghcr.io/vargasdevelopment/newt-hub`

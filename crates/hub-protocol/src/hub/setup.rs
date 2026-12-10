@@ -123,7 +123,9 @@ fn join(
     if active_pairing(tx, &collection, now)?.is_some() {
         return Err(Error::Refused);
     }
-    let (id, service_key) = ordinary_device(codec().decode(Form::Device, descriptor)?)?;
+    let decoded = codec().decode(Form::Device, descriptor)?;
+    super::roster::check_join_suite(tx, &collection, decoded)?;
+    let (id, service_key) = ordinary_device(decoded)?;
     if tx.retired(&collection, &id)? {
         return Err(Error::Refused);
     }
@@ -368,9 +370,14 @@ pub(super) fn promotion(
     let start = transcript.field(0)?.view(Form::PairStart);
     let main = start.named(Name::PeerA)?.view(Form::Device);
     let main_id = fixed(main.named(Name::Id)?)?;
+    let (selected_suite, _) = crate::wire::pair_start_suites(start)?;
     let before = previous.checkpoint();
     let core: Hash = fixed(approval.field(1)?)?;
-    if transcript.field(0)?.encoded() != relay.messages[2]
+    if previous.suite() != selected_suite
+        || next.suite() != selected_suite
+        || previous.min_suite() < selected_suite
+        || next.min_suite() < selected_suite
+        || transcript.field(0)?.encoded() != relay.messages[2]
         || transcript.field(1)?.encoded() != relay.messages[3]
         || transcript.field(2)?.encoded() != relay.messages[4]
         || transcript.field(3)?.encoded() != relay.messages[5]

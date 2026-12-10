@@ -42,8 +42,8 @@ use crate::{
 const STEPS: usize = 11;
 const ROLE_A: u64 = 1;
 const ROLE_B: u64 = 2;
-const MAX_BODY: usize = 4096;
-const MAX_WRAP: usize = 512;
+const MAX_BODY: usize = 16 * 1024;
+const MAX_WRAP: usize = crate::wire::MAX_WRAP_V2;
 
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -259,7 +259,7 @@ impl Attempt {
     }
 
     fn hello(&self) -> Result<Vec<u8>> {
-        let mut bytes = [0; 512];
+        let mut bytes = [0; 2048];
         Ok(self
             .own_hello()
             .write_hello(self.confirmation_role(), &codec(), &mut bytes)
@@ -467,7 +467,7 @@ impl<'a, S: Signer> Inviter<'a, S> {
 /// Step 3: freeze the start array from A's verified head and B's hello.
 fn inviter_start(attempt: &mut Attempt, head: &VerifiedRoster, hello: &[u8]) -> Result<Vec<u8>> {
     let peer = Peer::read_hello(Role::Joiner, &codec(), hello).map_err(|_| Error::Mismatch)?;
-    let mut bytes = [0; MAX_RELAY_MESSAGE];
+    let mut bytes = vec![0; MAX_RELAY_MESSAGE];
     let start = shared::write_start(
         &codec(),
         attempt.own_hello(),
@@ -949,7 +949,7 @@ pub fn approve<S: Signer>(
 const PENDING: &str = "enroll.pending";
 const PENDING_NEXT: &str = "enroll.next";
 const PENDING_MAGIC: &[u8] = b"NHE1";
-const MAX_PENDING: usize = 4096;
+const MAX_PENDING: usize = MAX_RELAY_MESSAGE + 128;
 
 /// B's durable record of an enrollment the authority may commit: the start
 /// it compared, and A's approved core once received. Host form only.
