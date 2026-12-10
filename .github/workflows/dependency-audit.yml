@@ -1,0 +1,46 @@
+name: Dependency audit
+
+# Checks Cargo.lock against deny.toml: RustSec advisories, licenses, bans and
+# sources. It reports only; any fix is a normal, reviewed dependency change.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/dependency-audit.yml
+  push:
+    tags: ["v*"]
+  # Weekly, so new advisories against an unchanged Cargo.lock still surface.
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_DENY_VERSION: "0.22.3"
+      # SHA-256 of cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz, matching
+      # the release's published .sha256 file and GitHub's asset digest.
+      CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install the pinned cargo-deny
+        run: |
+          archive="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl --proto '=https' --tlsv1.2 --retry 3 -fsSL -o "$RUNNER_TEMP/$archive.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/$archive.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/$archive.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 "$archive/cargo-deny"
+      - name: Check advisories, licenses, bans and sources
+        run: '"$RUNNER_TEMP/cargo-deny" --locked check advisories licenses bans sources'
