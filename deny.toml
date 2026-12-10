@@ -1,0 +1,67 @@
+# cargo-deny policy for the locked dependency graph. Checked by
+# .github/workflows/dependency-audit.yml. A finding is fixed by a normal,
+# reviewed dependency change; nothing here upgrades crates automatically.
+
+[graph]
+# Check every optional dependency, not just the default feature set.
+all-features = true
+
+[advisories]
+# Vulnerability advisories always fail the check. Unmaintained and unsound
+# crates fail too, anywhere in the graph, so each one is a deliberate,
+# reviewed decision. An exception goes in `ignore` with a reason, and an
+# exception that no longer matches fails so the fix also removes it.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+unused-ignored-advisory = "deny"
+ignore = [
+    # Only the AVX-512 backend is affected, and only when built with its cfg
+    # or AVX-512 target features; nothing here sets either. The Hub uses
+    # X25519 only, which the advisory lists as unaffected; `allow` keeps any
+    # other dependent from relying on that. The fix (curve25519-dalek 5.1.0)
+    # lands as its own reviewed lockfile change; the ignore lapses before the
+    # weekly scan on 2027-01-11 if that slips.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; the Hub builds the default backend and uses X25519 only", allow = ["x25519-dalek", "hpke"], expiry = "2027-01-10" },
+]
+
+[licenses]
+# Exactly the permissive licenses the locked graph needs, dev-dependencies
+# included. A new license is a reviewed change to this list; an entry nothing
+# uses any more fails the check so the list stays exact.
+include-dev = true
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+unused-allowed-license = "deny"
+
+[licenses.private]
+# The workspace crates are unpublished and carry no license field.
+ignore = true
+
+[bans]
+# Duplicate versions cost build time, not safety, and tools/rust_health.py
+# already makes every lockfile change explicit in review. New duplicates
+# warn; each skip below names the older, reviewed version so a third version
+# still warns.
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between the unpublished workspace crates carry no version.
+allow-wildcard-paths = true
+skip = [
+    { crate = "getrandom@0.2", reason = "ring still uses 0.2; the server uses 0.4" },
+    { crate = "syn@2", reason = "zeroize_derive and curve25519-dalek-derive still use 2.x" },
+    { crate = "windows-sys@0.52", reason = "Windows-only; ring pins an older version than tokio" },
+]
+
+[sources]
+# Only crates.io and local path crates.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
