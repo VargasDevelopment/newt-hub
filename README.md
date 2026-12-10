@@ -59,7 +59,8 @@ discard container logs with the `none` logging driver.
 
 [Hub operations](docs/HUB-OPERATIONS.md) covers operator controls,
 encrypted backups and restore, updates and rollback, retiring a lost device,
-and health checks.
+and health checks. The [release guide](docs/RELEASING.md) explains which versions
+work together and how to use tagged GHCR images once published.
 
 ## Protocol library
 

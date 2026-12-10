@@ -28,7 +28,9 @@ request, so run focused checks locally:
 | `Dockerfile`, `compose.yaml` or `deploy/` | `python3 tools/check.py --suite container` (needs Docker) |
 | Only Markdown | nothing; CI checks the rest |
 
-`python3 tools/check.py` with no options runs every suite.
+`python3 tools/check.py` with no options runs every suite. Hub CI also runs
+`python3 tools/test_release_image.py` on its GitHub runner. See the
+[release guide](docs/RELEASING.md) for versioning and release preparation.
 
 ## Rules
 

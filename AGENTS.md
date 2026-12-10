@@ -30,6 +30,7 @@ them even when a change looks too small to need them.
     `tools/openssl_vectors.c`: test vector generators.
   - `docs/PROTOCOL.md`: the normative protocol. `docs/ACCEPTANCE-TESTS.md`:
     its verification. `docs/HUB-OPERATIONS.md`: running a Hub.
+    The [release guide](docs/RELEASING.md) covers compatibility and releases.
 - Toolchain: Rust 1.93.1 with rustfmt, clippy and the embedded target, pinned
   in `rust-toolchain.toml`. Dependencies are exact pins; build with `--locked`.
 - Larger changes: open an issue first. A protocol, wire, schema, endpoint,
