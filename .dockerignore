@@ -1,4 +1,6 @@
 **
+!.cz.toml
+!Dockerfile
 !Cargo.toml
 !Cargo.lock
 !crates/

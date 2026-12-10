@@ -7,6 +7,7 @@ The live negative controls (an injected test-faults feature, and injected
 
 from pathlib import Path
 import sys
+import tempfile
 import tomllib
 import unittest
 
@@ -21,6 +22,32 @@ SERVER_LINE = "newt-hub-server v0.0.0 (/src/crates/hub-server)|"
 
 def tree(*lines: str) -> str:
     return "\n".join((SERVER_LINE, *lines, "tokio v1.54.1|net,rt-multi-thread")) + "\n"
+
+
+class VersionConsistency(unittest.TestCase):
+    def test_each_version_source_must_agree(self) -> None:
+        sources = {
+            ".cz.toml": '[tool.commitizen]\nversion = "{}"\n',
+            "crates/hub-protocol/Cargo.toml": '[package]\nversion = "{}"\n',
+            "crates/hub-server/Cargo.toml": '[package]\nversion = "{}"\n',
+            "Dockerfile": "ARG HUB_VERSION={}\n",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            for name, template in sources.items():
+                path = workspace / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(template.format("1.2.3"))
+
+            self.assertEqual(check.check_version_consistency(workspace), "1.2.3")
+            for name, template in sources.items():
+                with self.subTest(source=name):
+                    path = workspace / name
+                    path.write_text(template.format("1.2.4"))
+                    with self.assertRaisesRegex(check.GateFailure, "version mismatch:") as failure:
+                        check.check_version_consistency(workspace)
+                    self.assertIn(f"{name}: 1.2.4", str(failure.exception))
+                    path.write_text(template.format("1.2.3"))
 
 
 class ProductionViolations(unittest.TestCase):

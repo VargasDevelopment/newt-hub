@@ -29,6 +29,10 @@ fn install_panic_hook() {
 fn main() -> ExitCode {
     install_panic_hook();
     let mut args = std::env::args().skip(1).peekable();
+    if matches!(args.peek().map(String::as_str), Some("--version" | "-V")) {
+        println!("newt-hub {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if args.peek().is_some_and(|arg| arg == "control") {
         args.next();
         let Some(command) = args.next() else {

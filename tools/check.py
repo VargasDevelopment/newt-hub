@@ -2,7 +2,7 @@
 """Run the Newt Hub engineering gate shared by local development and CI.
 
 Suites:
-  quick      formatting, lints, the rust-health code-quality ratchet, the
+  quick      version consistency, formatting, lints, the rust-health ratchet, the
              protocol feature matrix, the embedded no_std/allocator-free build
              and the production feature guard
   tests      the rust-health self-tests/controls and the full locked workspace
@@ -22,11 +22,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CARGO = ("cargo",)
@@ -106,6 +108,56 @@ def workspace_copy() -> Iterator[Path]:
             shutil.copyfile(ROOT / file, copy / file)
         pin_toolchain(copy)
         yield copy
+
+
+def check_version_consistency(workspace: Path) -> str:
+    versions: dict[str, str] = {}
+    for path, tables in (
+        (".cz.toml", ("tool", "commitizen")),
+        ("crates/hub-protocol/Cargo.toml", ("package",)),
+        ("crates/hub-server/Cargo.toml", ("package",)),
+    ):
+        try:
+            section = tomllib.loads((workspace / path).read_text())
+            for table in tables:
+                section = section[table]
+            version = section["version"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise GateFailure(f"cannot read version from {path}: {error}") from error
+        if not isinstance(version, str) or not version:
+            raise GateFailure(f"expected a nonempty version string in {path}")
+        versions[path] = version
+
+    try:
+        dockerfile = (workspace / "Dockerfile").read_text()
+    except OSError as error:
+        raise GateFailure(f"cannot read Dockerfile: {error}") from error
+    defaults = re.findall(r"^ARG HUB_VERSION=(\S+)[ \t]*$", dockerfile, re.MULTILINE)
+    if len(defaults) != 1:
+        raise GateFailure("expected one ARG HUB_VERSION default in Dockerfile")
+    versions["Dockerfile"] = defaults[0]
+
+    if len(set(versions.values())) != 1:
+        by_file = "\n  ".join(f"{path}: {version}" for path, version in versions.items())
+        raise GateFailure(f"version mismatch:\n  {by_file}")
+    return versions[".cz.toml"]
+
+
+def check_runtime_version(image: str) -> None:
+    version = check_version_consistency(ROOT)
+    label = capture(
+        "docker", "image", "inspect", "--format",
+        '{{ index .Config.Labels "org.opencontainers.image.version" }}', image,
+    )
+    if label.returncode != 0 or label.stdout != f"{version}\n":
+        raise GateFailure(f"expected OCI version {version} on {image}, got {label.stdout!r}")
+    binary = capture(
+        "docker", "run", "--rm", "--network", "none", "--entrypoint",
+        "/usr/local/bin/newt-hub", image, "--version",
+    )
+    if binary.returncode != 0 or binary.stdout != f"newt-hub {version}\n":
+        raise GateFailure(f"expected newt-hub {version} in {image}, got {binary.stdout!r}")
+    print(f"PASS: {image} version label and binary both report {version}", flush=True)
 
 
 # Production feature isolation
@@ -250,6 +302,8 @@ def embedded_controls() -> None:
 
 
 def quick() -> None:
+    check_version_consistency(ROOT)
+    print("PASS: Commitizen, Cargo and Dockerfile versions match", flush=True)
     run(sys.executable, ROOT / "tools/test_check.py")
     run(sys.executable, ROOT / "tools/rust_health.py")
     run(*CARGO, "fmt", "--all", "--check")
@@ -281,6 +335,7 @@ def container() -> None:
     # test-compose.sh seeds and probes through the newt-hub:verify image.
     run("tools/test-compose.sh")
     run("docker", "build", "--tag", "newt-hub:runtime", ".")
+    check_runtime_version("newt-hub:runtime")
     run(
         "docker", "run", "--rm", "--network", "none", "--tmpfs", "/data",
         "-v", f"{ROOT / 'tools/test-backup.sh'}:/test-backup.sh:ro",
