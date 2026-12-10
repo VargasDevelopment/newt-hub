@@ -1,0 +1,41 @@
+name: Pull request title
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+# No concurrency group: edits must not cancel this required, inexpensive check.
+jobs:
+  pr-title:
+    name: pr-title
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install hash-verified Commitizen
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/pr-title-venv"
+          "$RUNNER_TEMP/pr-title-venv/bin/python" -I -B -m pip --isolated install \
+            --no-cache-dir --no-compile --no-deps --only-binary=:all: --require-hashes \
+            -r tools/commitizen-requirements.txt
+          "$RUNNER_TEMP/pr-title-venv/bin/python" -I -B -m pip --isolated check
+      - name: Test PR title validator and lockfile
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/pr-title-venv/bin/python" -I -B tools/test_pr_title.py -v
+      - name: Validate pull request title
+        shell: bash
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          "$RUNNER_TEMP/pr-title-venv/bin/python" -I -B tools/pr_title.py
