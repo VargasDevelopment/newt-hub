@@ -22,7 +22,10 @@ them even when a change looks too small to need them.
   - `deploy/`, `Dockerfile`, `compose.yaml`, `.railway/railway.ts`: the
     container image, its entrypoint and backups, the tunnel connector, the
     Compose setup and the official deployment's configuration.
-  - `tools/check.py`: the gate. `tools/*controls.py`: mutation controls.
+  - `tools/check.py`: the gate. `tools/rust_health.py` with
+    `tools/rust-health-baseline.json`: the code-health ratchet (unsafe,
+    panics, lint suppressions, crate edges, allocation in the core and the
+    pinned dependency set). `tools/*controls.py`: mutation controls.
     `tools/wire_vectors.py`, `tools/wycheproof_vectors.py`,
     `tools/openssl_vectors.c`: test vector generators.
   - `docs/PROTOCOL.md`: the normative protocol. `docs/ACCEPTANCE-TESTS.md`:
@@ -96,8 +99,8 @@ current system only: when the system changes, change the doc.
   and the title becomes the commit subject.
 - The body says what changed, why, the checks you ran, and `Closes #N`.
 - Comments explain why, briefly. Keep them true when the code changes.
-- Never add or upgrade a dependency without agreement. Update
-  `docs/NOTICES.txt` when `Cargo.lock` changes.
+- Never add or upgrade a dependency without agreement. When `Cargo.lock`
+  changes, update `docs/NOTICES.txt` and the baseline's `external_packages`.
 - Never push to `production`, deploy, publish a release or image, or change
   hosting, DNS, storage or credentials without the owner's explicit approval
   for that action.

@@ -5,6 +5,8 @@
    their saved positions through the v6 binary after downgrade.
 2. Pause enrollment and let outstanding pairing attempts expire. Run
    `newt-hub control suspend-sync /data/control` and verify mode is `closed`.
+   With Compose, run control commands through `docker compose exec hub`; they
+   need [operator controls](../docs/HUB-OPERATIONS.md#operator-controls).
    Take a [backup](../docs/HUB-OPERATIONS.md#backups) and check it. Then stop
    the listener so nothing else opens the database:
    - With Compose, run `docker compose stop hub`.
@@ -32,7 +34,8 @@
    keep the Hub offline and investigate. Keep the database and any SQLite
    sidecars together on the same volume. SQLite may have committed changes in the WAL.
 4. Start the v6 build on the same volume. With Compose, check out the v6
-   commit and run `docker compose up -d --build`. With the default
+   commit, remove flags it doesn't accept from `compose.override.yaml` (v6
+   has no `--max-records`), and run `docker compose up -d --build`. With the default
    entrypoint, deploy the v6 image with the offline marker still present,
    confirm that no v8 container still runs, then remove
    `/data/control/offline`, sync the control directory, and restart. Verify

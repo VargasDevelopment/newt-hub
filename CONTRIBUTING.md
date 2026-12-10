@@ -22,7 +22,7 @@ request, so run focused checks locally:
 
 | What you changed | Run |
 |---|---|
-| Most code | `python3 tools/check.py --suite quick` (formatting, lints, the protocol feature matrix, the embedded build and the production feature guard), plus the tests you touched |
+| Most code | `python3 tools/check.py --suite quick` (formatting, lints, the rust-health ratchet, the protocol feature matrix, the embedded build and the production feature guard), plus the tests you touched |
 | All tests | `python3 tools/check.py --suite tests` |
 | A safeguard with a mutation control | `python3 tools/check.py --suite controls` |
 | `Dockerfile`, `compose.yaml` or `deploy/` | `python3 tools/check.py --suite container` (needs Docker) |
@@ -46,7 +46,8 @@ request, so run focused checks locally:
   books or reading data.
 - **No unreviewed dependencies.** Dependencies are pinned exactly and built
   with `--locked`. Adding or upgrading one needs prior agreement in an issue.
-  When `Cargo.lock` changes, update [docs/NOTICES.txt](docs/NOTICES.txt).
+  When `Cargo.lock` changes, update [docs/NOTICES.txt](docs/NOTICES.txt) and
+  the `external_packages` list in `tools/rust-health-baseline.json`.
 - **Working notes stay out of the repository.** Logs, measurements, review
   rounds and plans go in the pull request or its issue. Docs describe the
   current system.

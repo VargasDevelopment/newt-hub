@@ -127,7 +127,7 @@ in progress.
 File-free enrollment is off by default. Set `HUB_ENROLLMENT_CAPACITY` in the
 server's environment (with Compose, in the [override](#compose-override)) to
 the number of collections the Hub may hold (`0` admits no new ones) and
-restart. Remove it to turn enrollment off again. The count includes retired
+recreate the container (`docker compose up -d`). Remove it to turn enrollment off again. The count includes retired
 collections. While enrollment is off, full, paused or `closed`, the endpoint
 answers HTTP 503 with CBOR `[1]` (full) or `[2]` (off or paused).
 `pause-enrollment` also pauses pairing codes; a reader can still cancel its
