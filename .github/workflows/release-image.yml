@@ -1,0 +1,130 @@
+name: Release Image
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+concurrency:
+  group: release-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      tar_sha256: ${{ steps.export.outputs.tar_sha256 }}
+      image_id: ${{ steps.export.outputs.image_id }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run release-image helper self-tests and workflow invariants
+        run: python3 -B tools/test_release_image.py -v
+      - name: Validate release tag, origin/main ancestry, and compatibility manifest
+        run: python3 -B tools/release_image.py verify --github-env "$GITHUB_ENV"
+      - name: Run canonical container gate (verify stage, Compose persistence, backup, tunnel)
+        run: python3 tools/check.py --suite container
+      - name: Build the exact tagged release image once
+        run: |
+          docker build \
+            --build-arg "HUB_VERSION=${HUB_VERSION}" \
+            --build-arg "HUB_REVISION=${HUB_REVISION}" \
+            --tag "$HUB_IMAGE_REF" \
+            .
+      - name: Verify runtime binary version, OCI labels, and backup/restore on the release image
+        run: |
+          python3 -B tools/release_image.py verify-image \
+            --image "$HUB_IMAGE_REF" \
+            --version "$HUB_VERSION" \
+            --revision "$HUB_REVISION"
+          docker run --rm --network none --tmpfs /data \
+            -v "$PWD/tools/test-backup.sh:/test-backup.sh:ro" \
+            --entrypoint /bin/bash \
+            "$HUB_IMAGE_REF" /test-backup.sh
+      - name: Export tested release image for publish
+        id: export
+        run: |
+          python3 -B tools/release_image.py save-image \
+            --image "$HUB_IMAGE_REF" \
+            --tar /tmp/release-artifact/release-image.tar \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Upload tested release image artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-image
+          path: /tmp/release-artifact/release-image.tar
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false
+
+  controls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release tag and origin/main ancestry before running controls
+        run: python3 -B tools/release_image.py verify
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Run every mutation control
+        run: python3 tools/check.py --suite controls
+
+  publish:
+    needs: [verify, controls]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Re-validate release tag, repository, ancestry, and compatibility manifest
+        run: |
+          python3 -B tools/release_image.py verify \
+            --require-repository VargasDevelopment/newt-hub \
+            --github-env "$GITHUB_ENV" \
+            --manifest-out /tmp/release-manifest.json
+      - name: Download tested release image artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-image
+          path: /tmp/release-artifact
+      - name: Load and verify tested release image before GHCR login
+        env:
+          EXPECTED_TAR_SHA256: ${{ needs.verify.outputs.tar_sha256 }}
+          EXPECTED_IMAGE_ID: ${{ needs.verify.outputs.image_id }}
+        run: |
+          python3 -B tools/release_image.py load-image \
+            --tar /tmp/release-artifact/release-image.tar \
+            --expected-tar-sha256 "$EXPECTED_TAR_SHA256" \
+            --expected-image-id "$EXPECTED_IMAGE_ID" \
+            --image "$HUB_IMAGE_REF" \
+            --version "$HUB_VERSION" \
+            --revision "$HUB_REVISION"
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Confirm immutable tag is absent and push to GHCR
+        run: |
+          python3 -B tools/release_image.py check-absent --image "$HUB_IMAGE_REF"
+          docker push "$HUB_IMAGE_REF"
+      - name: Record immutable digest and compatibility manifest in step summary
+        run: |
+          python3 -B tools/release_image.py summary \
+            --manifest /tmp/release-manifest.json \
+            --image "$HUB_IMAGE_REF" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
