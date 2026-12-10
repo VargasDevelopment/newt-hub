@@ -12,6 +12,7 @@ RUN rustup component add rustfmt clippy \
 # Fetch every locked dependency, including the embedded target's, so each
 # check below builds offline.
 RUN cargo fetch --locked
+COPY .cz.toml Dockerfile ./
 COPY tools/dev-tls.sh tools/check.py tools/test_check.py \
      tools/rust_source.py tools/rust_health.py tools/rust_health_test.py \
      tools/rust-health-baseline.json tools/
@@ -25,4 +26,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/newt-hub /usr/local/bin/
 COPY deploy/start-hub.sh deploy/backup.sh /usr/local/bin/
+ARG HUB_VERSION=0.0.0
+ARG HUB_REVISION=unknown
+LABEL org.opencontainers.image.version="${HUB_VERSION}" \
+      org.opencontainers.image.revision="${HUB_REVISION}" \
+      org.opencontainers.image.source="https://github.com/VargasDevelopment/newt-hub"
 ENTRYPOINT ["/usr/local/bin/start-hub.sh"]
