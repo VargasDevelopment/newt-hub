@@ -570,6 +570,60 @@ fn roster_read_returns_the_full_chain_or_the_suffix_after_a_known_head() {
     );
 }
 
+#[test]
+fn suite1_roster_reads_return_maximal_inline_successors_in_both_formats() {
+    let genesis = fixture("genesis");
+    let successors: Vec<_> = include_str!("fixtures/roster-maximal.txt")
+        .lines()
+        .map(hex)
+        .collect();
+    let split = successors.len() - 2;
+    let mut net = Net::new(ORIGIN);
+    let collection = net.preload(&genesis, successors.clone(), false);
+    let a = net.device(collection, A, 2);
+    let mut roster = VerifiedRoster::genesis(P256::HOST, &collection, &genesis).unwrap();
+    for signed in &successors[..split] {
+        roster.advance_in_place(signed).unwrap();
+    }
+    let cursor = roster.checkpoint().head;
+    let legacy = a
+        .call(
+            &mut net,
+            Operation::RosterRead,
+            &client::roster_read(Some(&cursor)),
+        )
+        .unwrap();
+    let legacy = client::chain(&legacy).unwrap();
+    assert_eq!(legacy.genesis, None);
+    assert_eq!(
+        legacy.successors,
+        [&successors[split][..], &successors[split + 1][..]]
+    );
+
+    let first = a
+        .call(
+            &mut net,
+            Operation::RosterRead,
+            &client::roster_read_page(None, 1).unwrap(),
+        )
+        .unwrap();
+    let first = client::chain_page(&first).unwrap();
+    assert_eq!(first.genesis, Some(genesis.as_slice()));
+    assert_eq!(first.successors, [&successors[0][..]]);
+    assert!(first.has_more);
+
+    for (index, signed) in legacy.successors.into_iter().enumerate() {
+        let request = client::roster_read_page(Some(&roster.checkpoint().head), 1).unwrap();
+        let reply = a.call(&mut net, Operation::RosterRead, &request).unwrap();
+        assert_eq!(reply.len(), 20_926);
+        let page = client::chain_page(&reply).unwrap();
+        assert_eq!(page.genesis, None);
+        assert_eq!(page.successors, [signed]);
+        assert_eq!(page.has_more, index == 0);
+        roster.advance_in_place(signed).unwrap();
+    }
+}
+
 fn relay(attempt: &Id, step: u64, message: Option<&[u8]>) -> Vec<u8> {
     cbor(|out| {
         out.array(3)?;

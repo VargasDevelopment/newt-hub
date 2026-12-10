@@ -186,18 +186,40 @@ fn mlkem_decaps_from_seed(
 /// Derive the 1,216-byte X-Wing encapsulation key (`ek_M || pk_X`) from a
 /// 32-byte X-Wing seed.
 pub fn public_key(seed: &[u8; SEED_LEN], scratch: &mut [u8]) -> Result<[u8; PK_LEN], Error> {
-    let expanded = shake256_expand_seed(seed)?;
-    let mlkem_seed: &[u8; 64] = expanded[..64].try_into().map_err(|_| Error::Bounds)?;
-    let sk_x: &[u8; 32] = expanded[64..96].try_into().map_err(|_| Error::Bounds)?;
     let mut pk = [0u8; PK_LEN];
-    let (ek_slot, pk_x_slot) = pk.split_at_mut(MLKEM768_EK_LEN);
-    let ek_out: &mut [u8; MLKEM768_EK_LEN] = ek_slot.try_into().map_err(|_| Error::Bounds)?;
-    if let Err(err) = mlkem_ek_from_seed(mlkem_seed, ek_out, scratch) {
+    public_key_into(seed, &mut pk, scratch)?;
+    Ok(pk)
+}
+
+/// Derive the X-Wing encapsulation key directly into caller-owned storage.
+/// The embedded SDK uses and wipes `scratch`. The Rust backend leaves it
+/// unused. On failure the output is cleared.
+pub fn public_key_into(
+    seed: &[u8; SEED_LEN],
+    pk: &mut [u8; PK_LEN],
+    scratch: &mut [u8],
+) -> Result<(), Error> {
+    if let Err(err) = derive_public_key(seed, pk, scratch) {
         pk.zeroize();
         return Err(err);
     }
+    Ok(())
+}
+
+fn derive_public_key(
+    seed: &[u8; SEED_LEN],
+    pk: &mut [u8; PK_LEN],
+    scratch: &mut [u8],
+) -> Result<(), Error> {
+    let expanded = shake256_expand_seed(seed)?;
+    let mlkem_seed = expanded.first_chunk::<64>().ok_or(Error::Bounds)?;
+    let sk_x = expanded.last_chunk::<32>().ok_or(Error::Bounds)?;
+    let (ek_out, pk_x_slot) = pk
+        .split_first_chunk_mut::<MLKEM768_EK_LEN>()
+        .ok_or(Error::Bounds)?;
+    mlkem_ek_from_seed(mlkem_seed, ek_out, scratch)?;
     pk_x_slot.copy_from_slice(&wrap_public(sk_x));
-    Ok(pk)
+    Ok(())
 }
 
 /// Validate an X-Wing encapsulation key (`ek_M` modulus check `< 3329` and
