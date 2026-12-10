@@ -198,7 +198,7 @@ pub fn carried_sources<'a>(
     let core = body.field(0)?.view(Form::Core);
     if signed.head()? != adopted.head
         || core.field(2)?.bytes()? != adopted.collection
-        || core.field(4)?.uint()? != 2
+        || !crate::roster::is_rotation_kind(core.field(4)?.uint()?)
         || core.field(5)?.uint()? != adopted.version
         || core.field(6)?.uint()? != adopted.epoch
     {
@@ -381,7 +381,7 @@ impl<'a> SavedCommit<'a> {
     /// caller must compare this to the exact durable, adopted checkpoint.
     pub fn checkpoint(&self) -> Result<Checkpoint> {
         let core = self.core()?;
-        if core.field(4)?.uint()? != 2 {
+        if !crate::roster::is_rotation_kind(core.field(4)?.uint()?) {
             return Err(Error::Refused);
         }
         Ok(Checkpoint {

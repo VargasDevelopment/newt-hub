@@ -3,7 +3,11 @@
 //! setup or a test) never reaches this module, so every trigger sends the same
 //! bytes over the same path.
 
+mod roster;
+
 use std::{string::String, vec, vec::Vec};
+
+pub use roster::{Chain, ChainPage, chain, chain_page, roster_read_page};
 
 use super::{Hash, Id, Operation, codec, encode, fixed};
 pub use crate::client::{Binding, DropProof, Outcome, Position};
@@ -246,7 +250,7 @@ fn request(request: &Request<'_>) -> Result<Vec<u8>> {
 
 /// A pairing/relay request: write `message` at `step`, or read it with None.
 pub fn relay(attempt: &Id, step: usize, message: Option<&[u8]>) -> Result<Vec<u8>> {
-    let mut output = [0; client::pairing::MAX_MESSAGE + 32];
+    let mut output = vec![0; client::pairing::MAX_MESSAGE + 32];
     let request = client::pairing::PairingRequest::Relay {
         attempt,
         step: step as u64,
@@ -296,23 +300,6 @@ pub fn wrap_read(head: &Hash, recipient: &Id) -> Vec<u8> {
 /// none to this device. Verify it against the head before opening it.
 pub fn wrap(reply: &[u8]) -> Result<Option<&[u8]>> {
     Ok(client::pairing::wrap(reply)?)
-}
-
-/// A roster/read reply: genesis (null for a suffix) and signed successors.
-/// Each object still needs verification against the durable head.
-pub struct Chain<'a> {
-    pub genesis: Option<&'a [u8]>,
-    pub successors: Vec<&'a [u8]>,
-}
-
-pub fn chain(reply: &[u8]) -> Result<Chain<'_>> {
-    let chain = client::chain(P256::HOST, reply)?;
-    Ok(Chain {
-        genesis: chain.genesis,
-        successors: chain
-            .map(|signed| signed.map(|signed| signed.encoded()))
-            .collect::<client::Result<_>>()?,
-    })
 }
 
 pub fn drop_proof(reply: &[u8]) -> Result<DropProof<'_>> {

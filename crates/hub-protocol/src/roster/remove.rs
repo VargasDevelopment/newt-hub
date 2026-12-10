@@ -2,7 +2,7 @@
 use super::{
     Checkpoint, Error, Id, Result, VerifiedRoster,
     add::{BODY_HEAD, SPACE, WrapKeys, WrapTarget, next_version},
-    upgrade::{ParentCbor, validate_manifest},
+    upgrade::{ParentCbor, RawMember, validate_manifest},
 };
 use crate::{
     Encoder,
@@ -98,6 +98,32 @@ impl VerifiedRoster {
         if !self.is_removable(removed) {
             return Err(Error::Transition);
         }
+        let mut kept = [None; MAX_DEVICES];
+        let mut count = 0usize;
+        for member in self.devices().iter().filter(|member| &member.id != removed) {
+            kept[count] = Some(self.raw_member(parent, member)?);
+            count += 1;
+        }
+        let recovery = match &self.recovery {
+            Some(recovery) => Some(self.raw_member(parent, recovery)?),
+            None => None,
+        };
+        let body =
+            self.encode_remove_core_raw(&kept[..count], recovery.as_ref(), self.min_suite, out)?;
+        Ok(self.p256.codec().validate(Form::Core, body)?)
+    }
+
+    fn encode_remove_core_raw<'a>(
+        &self,
+        kept: &[Option<RawMember<'_>>],
+        recovery: Option<&RawMember<'_>>,
+        min_suite: Suite,
+        out: &'a mut [u8],
+    ) -> Result<&'a [u8]> {
+        let count = kept.iter().filter(|m| m.is_some()).count();
+        if count == 0 || count >= self.device_count {
+            return Err(Error::Transition);
+        }
         let at = self.checkpoint;
         let mut out = Encoder::new(out);
         out.array(if self.suite == Suite::V1 { 10 } else { 11 })?;
@@ -113,18 +139,33 @@ impl VerifiedRoster {
         ] {
             out.uint(value)?;
         }
-        out.array(self.device_count - 1)?;
-        for member in self.devices().iter().filter(|member| &member.id != removed) {
-            self.raw_member(parent, member)?.encode(&mut out)?;
+        out.array(count)?;
+        for member in kept.iter().flatten() {
+            member.encode(&mut out)?;
         }
-        match &self.recovery {
-            Some(recovery) => self.raw_member(parent, recovery)?.encode(&mut out)?,
+        match recovery {
+            Some(recovery) => recovery.encode(&mut out)?,
             None => out.null()?,
         }
         if self.suite != Suite::V1 {
-            out.uint(self.min_suite.as_u64())?;
+            out.uint(min_suite.as_u64())?;
         }
-        Ok(self.p256.codec().validate(Form::Core, out.finish())?)
+        Ok(out.finish())
+    }
+
+    /// Return whether `core` matches a v6/Suite-1 single-device `kind = 2`
+    /// removal of one ordinary member from this Suite 1 roster.
+    pub fn matches_v1_single_removal(&self, core: &[u8; 32], work: &mut [u8]) -> Result<bool> {
+        if self.suite != Suite::V1 {
+            return Ok(false);
+        }
+        for member in self.devices().iter().filter(|member| member.role == 2) {
+            let body = self.remove_core(&member.id, work)?;
+            if sha256(body) == *core {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn capacity_from_core(&self, core: &[u8], max_body: usize) -> Result<([u8; 32], u8)> {
@@ -311,23 +352,85 @@ impl VerifiedRoster {
         })
     }
 
-    /// Resolve the commitment in a signed cutover intent without trusting a
-    /// reader- or Hub-supplied target ID. All candidates derive from this
-    /// verified parent; the service can deny the target when the fence lands.
+    /// Resolve the ordinary device ID(s) targeted by a `kind = 2` removal
+    /// cutover intent without trusting a reader- or Hub-supplied target ID.
+    /// Checks single-device and multi-device ordinary subsets (at most 7
+    /// ordinary devices => 127 subsets) and both current and ratcheted
+    /// `min_suite` values on Suite 2 rosters so every valid `kind = 2` target
+    /// is retired immediately when the fence lands.
     #[cfg(all(
         feature = "client-crypto",
         feature = "host-verify",
         not(target_os = "none")
     ))]
-    pub(crate) fn removal_target(&self, core: &[u8; 32], work: &mut [u8]) -> Option<Id> {
-        self.devices()
-            .iter()
-            .filter(|member| member.role == 2)
-            .map(|member| member.id)
-            .find(|id| {
-                self.remove_core(id, work)
-                    .is_ok_and(|body| crate::crypto::sha256(body) == *core)
-            })
+    pub(crate) fn removal_targets(
+        &self,
+        parent_cbor: &[u8],
+        core: &[u8; 32],
+        work: &mut [u8],
+    ) -> Result<std::vec::Vec<Id>> {
+        let mut ordinary_pos = [0usize; MAX_DEVICES];
+        let mut count = 0usize;
+        for (idx, member) in self.devices().iter().enumerate() {
+            if member.role == 2 {
+                ordinary_pos[count] = idx;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(std::vec::Vec::new());
+        }
+        // Extract and verify all parent raw members ONCE (at most 9 wrap_key_id
+        // hashes, zero redundant P-256 / ML-KEM re-validation inside the loop).
+        let parent = ParentCbor::verify(self, parent_cbor)?;
+        let mut all_members = [None; MAX_DEVICES];
+        for (slot, member) in all_members.iter_mut().zip(self.devices()) {
+            *slot = Some(self.raw_member(&parent, member)?);
+        }
+        let recovery = match &self.recovery {
+            Some(recovery) => Some(self.raw_member(&parent, recovery)?),
+            None => None,
+        };
+        let can_ratchet = self.suite == Suite::V2 && self.min_suite == Suite::V1;
+        let total = 1usize << count;
+        // Probe single-device removals first (common path), then multi-device subsets.
+        for single_only in [true, false] {
+            for mask in 1..total {
+                if (mask.count_ones() == 1) != single_only {
+                    continue;
+                }
+                let mut kept = all_members;
+                for (bit, &dev_idx) in ordinary_pos[..count].iter().enumerate() {
+                    if ((mask >> bit) & 1) != 0 {
+                        kept[dev_idx] = None;
+                    }
+                }
+                let len = self
+                    .encode_remove_core_raw(
+                        &kept[..self.device_count],
+                        recovery.as_ref(),
+                        self.min_suite,
+                        work,
+                    )?
+                    .len();
+                let mut matched = sha256(&work[..len]) == *core;
+                if !matched && can_ratchet {
+                    // Canonical Suite 2 Core ends with the single-byte uint min_suite (1 -> 2).
+                    work[len - 1] = Suite::V2.as_u64() as u8;
+                    matched = sha256(&work[..len]) == *core;
+                }
+                if matched {
+                    return Ok(ordinary_pos[..count]
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(bit, &dev_idx)| {
+                            (((mask >> bit) & 1) != 0).then_some(self.devices()[dev_idx].id)
+                        })
+                        .collect());
+                }
+            }
+        }
+        Ok(std::vec::Vec::new())
     }
 
     /// Authority signature for a canonical intent bound to this parent.

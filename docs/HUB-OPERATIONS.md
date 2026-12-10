@@ -36,9 +36,12 @@ post-quantum `X25519MLKEM768` key exchange for PQ-capable TLS 1.3 clients
 (with `X25519MLKEM768` prioritized in its provider) while remaining
 compatible with classical TLS 1.3 and TLS 1.2 clients. This protects TLS 1.3
 connections that negotiate `X25519MLKEM768` against passive harvest-now,
-decrypt-later collection on that hop; it does not make classical TLS 1.2
-client connections or v1 application-layer asymmetric keys and signatures
-post-quantum.
+decrypt-later collection on that hop; at the application layer, the Hub admits
+both classical Suite 1 (`X25519` + `AES-128-GCM`) collections for existing
+firmware and hybrid post-quantum Suite 2 (`X-Wing 0x647a` + `AES-256-GCM`)
+collections (including atomic `kind = 8` Suite 1 → Suite 2 upgrades and
+paginated `roster/read` catch-up). Classical TLS 1.2 connections and Suite 1
+application-layer wraps remain classical.
 
 ## Storage
 
@@ -325,6 +328,10 @@ when it starts. `PRAGMA user_version` shows the schema version.
 - **Same schema:** check out the previous known-good commit and run
   `docker compose up -d --build` on the same volume.
 - **Schema v8 to v6:** follow the [offline rollback procedure](../deploy/ROLLBACK.md).
+  Any Suite `≥ 2` or agile state (genesis, successors including `kind = 8`
+  upgrades, wraps, agile or Suite 2 relay messages, Suite 2 join descriptors,
+  or pending non-removal inline cutovers) blocks downgrade fail-closed so a v6
+  binary can never read unsupported Suite 2 state.
 - **Other schema changes:** fix forward. An older build refuses a newer
   schema without changing it.
 

@@ -251,10 +251,10 @@ Variable limits are counted in payload bytes (UTF-8 for text) or list entries, e
 | Signed-body commitments | 9 |
 | Inline frozen inventory and tag-24 rotation manifest, each | 200 rows |
 | Merkle live-record policy (default), batch, manifest page | 4,096 records, 16 envelopes, 128 rows |
-| Relay step message | 2,048 B |
+| Relay step message | 8,192 B |
 | Setup and replacement management authorization, each | 256 B |
 
-A 267-byte origin fits a 253-byte DNS name plus the scheme and an explicit five-digit port. The largest valid signed successor, with eight devices, a recovery descriptor, nine commitments and 200 replacement rows at the largest reachable integer widths, is 20,922 B. The largest wrap, at two-byte counters, is 251 B. A cutover commit with that successor and nine wraps is 23,217 B, and 23,335 B with its authentication wrapper, within the 64 KiB POST limit. A drop row is shorter than a replacement row. The maximum locator field sizes fit simultaneously with four nine-byte uint fields and the two-byte padding prefix. The local credential limit fits the longest pin-origin pair and maximum checkpoint counters.
+A 267-byte origin fits a 253-byte DNS name plus the scheme and an explicit five-digit port. The largest valid Suite 1 signed successor, with eight devices, a recovery descriptor, nine commitments and 200 replacement rows at the largest reachable integer widths, is 20,922 B, and the largest Suite 1 wrap, at two-byte counters, is 251 B, giving a cutover commit of 23,217 B (23,335 B with its authentication wrapper). Under Suite 2 (`1,216 B` X-Wing wrap public keys and `1,354 B` max wraps), an eight-device plus recovery core is ~12.2 KiB, a Merkle-backed signed successor is up to ~13.1 KiB, and a nine-wrap Merkle cutover commit is ~24.8 KiB—all within the 64 KiB POST limit. A drop row is shorter than a replacement row. The maximum locator field sizes fit simultaneously with four nine-byte uint fields and the two-byte padding prefix. The local credential limit fits the longest pin-origin pair and maximum checkpoint counters.
 
 Each collection permits one active cutover, one active pairing relay and one outstanding challenge per grant. The Hub accepts up to 4,096 live envelopes by default. `--max-records COUNT` changes admission of new records. Existing records stay readable, updatable and eligible for Merkle cutover when the configured limit decreases. The 200-row inline cutover limit remains part of the v1 profile. Each authenticated POST is at most 64 KiB. The management export and roster response each retain their 4 MiB bounds. Exports above that bound require a separate pagination protocol. Verify a roster response against the last verified head, using a bounded buffer per successor.
 
@@ -325,7 +325,7 @@ Use HTTPS POST with `application/cbor` on `/v1/<suffix>`. A served request retur
 | 1 | challenge | grant ID |
 | 2 | setup | genesis, setup authorization bytes |
 | 3 | pairing/relay | attempt ID b16, step uint, canonical step-message bytes or null to read |
-| 4 | roster/read | after-head hash or null |
+| 4 | roster/read | after-head hash or null[, limit uint (1..=64)] |
 | 5 | roster/commit | exact signed successor, list<wrap> |
 | 6 | wrap/read | head, recipient ID |
 | 7 | record/read | book ID |
@@ -363,7 +363,7 @@ Pairing relay steps 1–11 are hello A, hello B, start, commitment, share A, sha
 
 A roster or cutover commit carries list<wrap> after the signed successor: exactly one wrap for each commitment that successor issues, meaning each commitment whose issuing roster_version is the successor's, in recipient order and with no other wraps. An add carries only the joiner's wrap, a transfer the wraps of both role-changed members, a recovery provision the recovery wrap, and a rotation a fresh wrap for every successor recipient. The Hub verifies each wrap against that successor as SPEC-WRAP-1 requires and refuses a missing, extra, duplicate, reordered or unknown recipient's wrap. It stores the wraps by issuing head and recipient in the transaction that installs the head, and stores nothing for a commit it refuses. An exact retry resends the identical request; a stored successor with any other wraps is refused. Wrap read names a head in the stored chain and the grant's own device, which must be listed at the current head. It returns the wrap that head commits to that device, from the head that issued it, or null when the head commits none or when a later commit replaced that wrap and the Hub has released it. A joiner activates with its enrollment wrap, which must open, and, after any later commit, also with its wrap at the head, which supplies its keys. That wrap MUST carry the enrollment wrap's ID key, and the head MUST list the joiner's ID and public keys, in any role, since a transfer may change it. When the head keeps the enrolled state's key epoch, the head wrap MUST also carry the enrollment wrap's content key.
 
-Pre-authorization anchor lookup returns provisional anchor data only. Retrieval returns the requested scoped canonical object: a chain [genesis or null, list<signed successor>], with genesis and all successors for a null after-head, or null genesis and only the ordered suffix after a known head, wrap, record envelope, signed drop proof [signed successor, book ID], null for absence, bounded relay message, or backup anchor. Roster list returns the verified-head roster object scoped to the same collection. Management export returns [list<signed successor>, list<record envelope>, list<wrap>], bounded by the export limit. A suppression checkpoint is [sequence, SHA-256(canonical ledger tail entry)] with a null hash at the empty ledger. Denial kinds are 1 collection deletion, 2 device, 3 recovery and 4 management retirement. A collection deletion has a null target ID.
+Pre-authorization anchor lookup returns provisional anchor data only. Retrieval returns the requested scoped canonical object: a chain `[genesis or null, list<signed successor>]` for a 1-element `roster/read` `[after-head or null]`, or a bounded page `[genesis or null, list<signed successor>, has_more]` (`has_more` in `{0, 1}`) for a 2-element `roster/read` `[after-head or null, limit]` (`1 <= limit <= 64`; `0` or `> 64` is rejected with HTTP 400), with genesis and the ordered prefix for a null after-head, or null genesis and the ordered suffix after a known head (allowing memory-constrained readers with a 24 KiB reply budget to walk multi-successor Suite 2 chains one successor at a time via `limit = 1`), wrap, record envelope, signed drop proof [signed successor, book ID], null for absence, bounded relay message, or backup anchor. Roster list returns the verified-head roster object scoped to the same collection. Management export returns [list<signed successor>, list<record envelope>, list<wrap>], bounded by the export limit. A suppression checkpoint is [sequence, SHA-256(canonical ledger tail entry)] with a null hash at the empty ledger. Denial kinds are 1 collection deletion, 2 device, 3 recovery and 4 management retirement. A collection deletion has a null target ID.
 
 Cutover begin returns [receipt, exact frozen inventory, fence ID b32]. The
 fence ID is the challenge of the request that first opened that fence and stays
@@ -538,6 +538,12 @@ storage. Startup migrates production v6 and pairing-only v7 in one transaction,
 preserving collections, grants, records and setup state. The offline
 `newt-hub downgrade-v6 DATABASE` command checks the schema and integrity before
 removing the new storage in one transaction. Active file-free pairing, a pending
-or committed Merkle cutover, or a collection above the v6 inline cutover limit
-blocks downgrade. Expired codes are discarded. Unpromoted grants retain their
-original attempt scope and expiry. See the [offline rollback procedure](../deploy/ROLLBACK.md).
+or committed Merkle cutover, a pending non-removal or Suite 2 inline cutover
+(such as a pending `kind = 8` upgrade), a collection above the v6 inline
+cutover limit, or any Suite `≥ 2` or agile record (Suite 2 genesis, successor
+including a `kind = 8` upgrade, wrap, agile or Suite 2 relay message—including
+`≤ 2,048 B` Suite 2 `PairingHello` or agile 17-element `PairStart`/`Evidence`
+as well as messages over 2,048 B—or Suite 2 join descriptor) blocks downgrade
+fail-closed without modifying the database. Expired codes are
+discarded. Unpromoted grants retain their original attempt scope and expiry.
+See the [offline rollback procedure](../deploy/ROLLBACK.md).

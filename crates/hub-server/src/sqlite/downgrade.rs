@@ -69,9 +69,10 @@ pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         [],
         |row| row.get(0),
     )?;
-    if merkle_state || has_merkle_successor(&tx)? {
+    if merkle_state {
         return Err("Merkle cutover state prevents downgrade".into());
     }
+    check_v6_compatible_data(&tx)?;
     let oversized: bool = tx.query_one(
         "SELECT EXISTS(SELECT 1 FROM records GROUP BY collection HAVING count(*) > ?1)",
         [newt_hub_protocol::wire::MAX_ROTATION_ROWS as u32],
@@ -95,24 +96,187 @@ pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// Empty Merkle rotations still have a signed ManifestRoot in the roster.
-// Pin the v6 downgrade check to Suite 1 so Suite >= 2 successors fail closed.
-fn has_merkle_successor(connection: &Connection) -> Result<bool, Box<dyn std::error::Error>> {
-    let codec = Codec::with_max_suite(&V1Bounds, p256_point, Suite::V1);
-    let mut statement = connection.prepare("SELECT bytes FROM successors")?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
+/// Legacy v6 relay message byte limit; Suite 2 messages exceed this bound.
+const V6_MAX_RELAY_MESSAGE: usize = 2048;
+
+// Inspect collections.genesis, successors, wraps, relay messages, and join
+// descriptors so any Suite >= 2 record, agile PairStart, or invalid/Merkle
+// roster fails closed before altering the database.
+fn check_v6_compatible_data(connection: &Connection) -> Result<(), Box<dyn std::error::Error>> {
+    let v1 = Codec::with_max_suite(&V1Bounds, p256_point, Suite::V1);
+    let v2 = Codec::new(&V1Bounds, p256_point);
+
+    let mut genesis_stmt = connection.prepare("SELECT genesis FROM collections")?;
+    let mut genesis_rows = genesis_stmt.query([])?;
+    while let Some(row) = genesis_rows.next()? {
         let bytes: Vec<u8> = row.get(0)?;
-        let manifest = codec
-            .decode(Form::SignedSuccessor, &bytes)
-            .and_then(|signed| codec.decode(Form::SignedBody, signed.field(0)?.encoded()))
-            .and_then(|body| Ok(body.field(2)?))
-            .map_err(|_| "invalid stored roster successor")?;
-        if codec.decode(Form::ManifestRoot, manifest.encoded()).is_ok() {
-            return Ok(true);
+        if v1.decode(Form::Genesis, &bytes).is_err() {
+            if v2.decode(Form::Genesis, &bytes).is_ok() {
+                return Err("Suite 2 or higher genesis prevents downgrade".into());
+            }
+            return Err("invalid or unsupported stored genesis".into());
         }
     }
-    Ok(false)
+
+    let mut succ_stmt = connection.prepare("SELECT bytes FROM successors")?;
+    let mut succ_rows = succ_stmt.query([])?;
+    while let Some(row) = succ_rows.next()? {
+        let bytes: Vec<u8> = row.get(0)?;
+        let Ok(signed) = v1.decode(Form::SignedSuccessor, &bytes) else {
+            if v2.decode(Form::SignedSuccessor, &bytes).is_ok() {
+                return Err("Suite 2 or higher successor prevents downgrade".into());
+            }
+            return Err("invalid stored roster successor".into());
+        };
+        let body = signed
+            .field(0)
+            .map_err(|_| "invalid stored roster successor")?;
+        let manifest = v1
+            .decode(Form::SignedBody, body.encoded())
+            .and_then(|body| Ok(body.field(2)?))
+            .map_err(|_| "invalid stored roster successor")?;
+        if v1.decode(Form::ManifestRoot, manifest.encoded()).is_ok() {
+            return Err("Merkle cutover state prevents downgrade".into());
+        }
+    }
+
+    let mut wrap_stmt = connection.prepare("SELECT bytes FROM wraps")?;
+    let mut wrap_rows = wrap_stmt.query([])?;
+    while let Some(row) = wrap_rows.next()? {
+        let bytes: Vec<u8> = row.get(0)?;
+        if v1.decode(Form::Wrap, &bytes).is_err() {
+            if v2.decode(Form::Wrap, &bytes).is_ok() {
+                return Err("Suite 2 or higher wrap prevents downgrade".into());
+            }
+            return Err("invalid or unsupported stored wrap".into());
+        }
+    }
+
+    check_v6_relay_messages(connection, &v1, &v2)?;
+    check_v6_pending_cutovers(connection)?;
+
+    for sql in [
+        "SELECT descriptor FROM pending_join",
+        "SELECT descriptor FROM setup_joins",
+    ] {
+        let mut stmt = connection.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let bytes: Vec<u8> = row.get(0)?;
+            if v1.decode(Form::Device, &bytes).is_err() {
+                if v2.decode(Form::Device, &bytes).is_ok() {
+                    return Err("Suite 2 or higher join descriptor prevents downgrade".into());
+                }
+                return Err("invalid or unsupported stored join descriptor".into());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_v6_relay_messages(
+    connection: &Connection,
+    v1: &Codec<'_>,
+    v2: &Codec<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let oversized_relay: bool = connection.query_one(
+        "SELECT EXISTS(SELECT 1 FROM relay_messages WHERE length(message) > ?1)",
+        [V6_MAX_RELAY_MESSAGE as u32],
+        |row| row.get(0),
+    )?;
+    if oversized_relay {
+        return Err("Suite 2 relay message prevents downgrade".into());
+    }
+
+    // relay_messages.step is 0-indexed (0 = protocol step 1 Hello A, 1 = step 2
+    // Hello B, 2 = step 3 PairStart, 10 = step 11 Evidence). Inspect every
+    // suite-bearing step so <= 2048 B Suite 2 Hellos or agile PairStart/Evidence
+    // cannot slip into a v6 database (and step 3 = 32-byte commitment is untouched).
+    let mut hello_stmt =
+        connection.prepare("SELECT message FROM relay_messages WHERE step IN (0, 1)")?;
+    let mut hello_rows = hello_stmt.query([])?;
+    while let Some(row) = hello_rows.next()? {
+        let bytes: Vec<u8> = row.get(0)?;
+        if v1.decode(Form::PairingHello, &bytes).is_err() {
+            if v2.decode(Form::PairingHello, &bytes).is_ok() {
+                return Err("Suite 2 PairingHello relay prevents downgrade".into());
+            }
+            return Err("invalid or unsupported PairingHello relay prevents downgrade".into());
+        }
+    }
+
+    let mut pair_start_stmt =
+        connection.prepare("SELECT message FROM relay_messages WHERE step = 2")?;
+    let mut pair_start_rows = pair_start_stmt.query([])?;
+    while let Some(row) = pair_start_rows.next()? {
+        let bytes: Vec<u8> = row.get(0)?;
+        // v6 PairStart is always the canonical 15-element CBOR array (header byte 0x8f);
+        // agile 17-element PairStart uses 0x91 and is unrecognized by v6.
+        if bytes.first() != Some(&0x8f) || v1.decode(Form::PairStart, &bytes).is_err() {
+            return Err("agile or Suite 2 PairStart relay prevents downgrade".into());
+        }
+    }
+
+    let mut evidence_stmt =
+        connection.prepare("SELECT message FROM relay_messages WHERE step = 10")?;
+    let mut evidence_rows = evidence_stmt.query([])?;
+    while let Some(row) = evidence_rows.next()? {
+        let bytes: Vec<u8> = row.get(0)?;
+        if evidence_pair_start_header(v1, &bytes) != Some(0x8f) {
+            return Err("agile or Suite 2 Evidence relay prevents downgrade".into());
+        }
+    }
+    Ok(())
+}
+
+fn evidence_pair_start_header(v1: &Codec<'_>, bytes: &[u8]) -> Option<u8> {
+    let evidence = newt_hub_protocol::device::pairing::Evidence::decode(v1, bytes).ok()?;
+    let att_bytes = evidence.approval.field(0).ok()?.encoded();
+    let att = v1.decode(Form::EnrollmentAttestation, att_bytes).ok()?;
+    let tr_bytes = att.field(0).ok()?.encoded();
+    let tr = v1.decode(Form::Transcript, tr_bytes).ok()?;
+    tr.field(0).ok()?.encoded().first().copied()
+}
+
+// Any active inline cutover in v6 MUST be a v6-committable single-device
+// Suite 1 removal; reject pending inline kind = 8 upgrades or other
+// non-removal cutovers that v6 cannot commit.
+fn check_v6_pending_cutovers(connection: &Connection) -> Result<(), Box<dyn std::error::Error>> {
+    const ERR: &str = "non-removal or Suite 2 pending cutover prevents downgrade";
+    let mut cutover_stmt = connection.prepare("SELECT collection, core FROM cutovers")?;
+    let mut genesis_stmt = connection.prepare("SELECT genesis FROM collections WHERE id = ?1")?;
+    let mut succ_stmt = connection
+        .prepare("SELECT bytes FROM successors WHERE collection = ?1 ORDER BY position")?;
+    let mut cutover_rows = cutover_stmt.query([])?;
+    let mut work = vec![0u8; V6_MAX_RELAY_MESSAGE];
+    while let Some(row) = cutover_rows.next()? {
+        let col_bytes: Vec<u8> = row.get(0)?;
+        let core_bytes: Vec<u8> = row.get(1)?;
+        let collection: [u8; 32] = col_bytes.as_slice().try_into().map_err(|_| ERR)?;
+        let core: [u8; 32] = core_bytes.as_slice().try_into().map_err(|_| ERR)?;
+        let genesis: Vec<u8> = genesis_stmt
+            .query_one([collection.as_slice()], |r| r.get(0))
+            .map_err(|_| ERR)?;
+        let mut state = newt_hub_protocol::roster::VerifiedRoster::genesis(
+            newt_hub_protocol::roster::P256::HOST,
+            &collection,
+            &genesis,
+        )
+        .map_err(|_| ERR)?;
+        let mut s_rows = succ_stmt.query([collection.as_slice()])?;
+        while let Some(s_row) = s_rows.next()? {
+            let s_bytes: Vec<u8> = s_row.get(0)?;
+            state = state.advance(&s_bytes).map_err(|_| ERR)?;
+        }
+        if !state
+            .matches_v1_single_removal(&core, &mut work)
+            .map_err(|_| ERR)?
+        {
+            return Err(ERR.into());
+        }
+    }
+    Ok(())
 }
 
 #[derive(PartialEq)]

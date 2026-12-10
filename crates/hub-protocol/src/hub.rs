@@ -6,6 +6,7 @@ mod merkle;
 pub mod pairing;
 mod rendezvous;
 mod request;
+mod roster;
 mod roster_cache;
 mod setup;
 pub mod storage;
@@ -18,7 +19,7 @@ use crate::{
     crypto::sha256,
     roster::{P256, VerifiedRoster},
     verify::{p256_point, p256_prehash},
-    wire::{Codec, Fault, Form, MAX_ORIGIN, Name, Suite, V1Bounds, next_revision, origin_host},
+    wire::{Codec, Fault, Form, MAX_ORIGIN, Name, V1Bounds, next_revision, origin_host},
 };
 
 pub use crate::client::{Hash, Id, Operation};
@@ -611,27 +612,8 @@ impl Context<'_> {
             | Request::PairingPending
             | Request::PairingCancel(_)
             | Request::SetupReconcile => Err(Error::Refused),
-            Request::RosterRead(after) => {
-                let from = match after {
-                    None => 0,
-                    Some(hash) => self
-                        .chain
-                        .iter()
-                        .position(|state| state.checkpoint().head == hash)
-                        .ok_or(Error::Refused)?,
-                };
-                let successors = &self.collection.successors[from..];
-                let mut out = vec![0x82];
-                out.extend_from_slice(if after.is_none() {
-                    &self.collection.genesis
-                } else {
-                    &[0xf6]
-                });
-                out.extend_from_slice(&encode(3, |out| out.array(successors.len()))?);
-                for successor in successors {
-                    out.extend_from_slice(successor);
-                }
-                Ok(out)
+            Request::RosterRead { after, limit } => {
+                roster::read_reply(self.collection, self.chain, after, limit)
             }
             Request::RosterList => Ok(self
                 .collection
@@ -715,7 +697,7 @@ impl Context<'_> {
                 // Rotations change the epoch and go through cutover instead.
                 let state = head.advance(signed).map_err(|_| Error::Refused)?;
                 let next = state.checkpoint();
-                if next.epoch != current.epoch || state.suite() != Suite::V1 {
+                if next.epoch != current.epoch {
                     return Err(Error::Refused);
                 }
                 state
@@ -812,6 +794,13 @@ impl Context<'_> {
                 self.encode_receipt(&key, receipt)
             }
         }
+    }
+
+    fn parent_cbor(&self) -> &[u8] {
+        self.collection
+            .successors
+            .last()
+            .map_or(&self.collection.genesis, Vec::as_slice)
     }
 
     fn publish(
@@ -1020,15 +1009,12 @@ fn verify_chain(id: &Hash, collection: &Collection) -> Result<Vec<VerifiedRoster
         states.push(state);
         state = next;
     }
-    if state.suite() != Suite::V1 {
-        return Err(Error::Storage);
-    }
     states.push(state);
     Ok(states)
 }
 
 fn codec() -> Codec<'static> {
-    Codec::with_max_suite(&V1Bounds, p256_point, Suite::V1)
+    Codec::new(&V1Bounds, p256_point)
 }
 
 fn fixed<const N: usize>(value: crate::wire::Value<'_>) -> Result<[u8; N]> {

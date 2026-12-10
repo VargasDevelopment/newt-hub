@@ -7,7 +7,7 @@ use crate::{
 };
 
 pub const LAST_STEP: u64 = 11;
-pub const MAX_MESSAGE: usize = 2048;
+pub const MAX_MESSAGE: usize = 8192;
 pub const CODE_DIGITS: usize = 6;
 pub const CODE_SPACE: u32 = 10_u32.pow(CODE_DIGITS as u32);
 

@@ -168,8 +168,19 @@ impl<'a> Decoder<'a> {
         str::from_utf8(self.take(count)?).map_err(|_| Error::Utf8)
     }
 
-    // Only used to project fields from an already schema-validated object.
+    /// Bounded recursive skip of one canonical CBOR item. The deepest valid
+    /// protocol object has array depth 6 (`SignedSuccessor -> SignedBody ->
+    /// RotationManifest -> Rows -> ManifestRow -> InventoryRow`), so 16 gives
+    /// ample headroom while preventing stack exhaustion on untrusted input.
     pub(crate) fn item(&mut self) -> Result<&'a [u8], Error> {
+        const MAX_ITEM_DEPTH: usize = 16;
+        self.item_bounded(MAX_ITEM_DEPTH)
+    }
+
+    fn item_bounded(&mut self, depth: usize) -> Result<&'a [u8], Error> {
+        if depth == 0 {
+            return Err(Error::Bound);
+        }
         let start = self.input;
         match self.next()? >> 5 {
             0 => {
@@ -184,7 +195,7 @@ impl<'a> Decoder<'a> {
             4 => {
                 let count = self.array(start.len())?;
                 for _ in 0..count {
-                    self.item()?;
+                    self.item_bounded(depth - 1)?;
                 }
             }
             7 => self.null()?,

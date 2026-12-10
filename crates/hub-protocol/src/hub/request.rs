@@ -1,5 +1,7 @@
 use crate::client::merkle::{BATCH, Fence, PAGE};
+use crate::client::roster::MAX_PAGE as MAX_ROSTER_PAGE;
 use crate::wire::MAX_ROTATION_ROWS;
+use core::num::NonZeroUsize;
 use std::vec::Vec;
 
 use crate::{
@@ -27,7 +29,10 @@ pub(super) enum Request<'a> {
         step: usize,
         message: Option<&'a [u8]>,
     },
-    RosterRead(Option<Hash>),
+    RosterRead {
+        after: Option<Hash>,
+        limit: Option<NonZeroUsize>,
+    },
     /// A signed successor and the wraps it issues.
     RosterCommit(&'a [u8], Vec<&'a [u8]>),
     WrapRead(Hash, Id),
@@ -87,6 +92,19 @@ impl<'a> Request<'a> {
             }
             return Ok(Self::CutoverBegin(intent, signature, max_sources));
         }
+        if operation == RosterRead {
+            let items = input.array(2)?;
+            if !matches!(items, 1 | 2) {
+                return Err(Error::Invalid);
+            }
+            let after = optional(input, |input| Ok(*input.fixed()?))?;
+            let limit = if items == 2 {
+                Some(NonZeroUsize::new(count(input, MAX_ROSTER_PAGE)?).ok_or(Error::Invalid)?)
+            } else {
+                None
+            };
+            return Ok(Self::RosterRead { after, limit });
+        }
         let fields = match operation {
             RosterList | PairingOpen | PairingPending | SetupReconcile => 0,
             RosterCommit | WrapRead | RecordCas | CutoverStage | MutationStatus
@@ -94,7 +112,7 @@ impl<'a> Request<'a> {
             Relay | CutoverCommit | CutoverAbort | CutoverStageBatch | ManifestPage => 3,
             CutoverReadBatch => 4,
             Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem
-            | CutoverBegin => return Err(Error::Invalid),
+            | CutoverBegin | RosterRead => return Err(Error::Invalid),
             _ => 1,
         };
         array(input, fields)?;
@@ -112,7 +130,6 @@ impl<'a> Request<'a> {
                 },
                 message: optional(input, |input| Ok(input.bytes(MAX_RELAY_MESSAGE)?))?,
             },
-            RosterRead => Self::RosterRead(optional(input, |input| Ok(*input.fixed()?))?),
             RosterCommit => {
                 let (successor, wraps) = package(input)?;
                 Self::RosterCommit(successor, wraps)
@@ -176,7 +193,7 @@ impl<'a> Request<'a> {
                 Self::MutationStatus(original, *input.fixed()?)
             }
             Challenge | SetupFirst | SetupJoin | SetupPublicFirst | PairingRedeem
-            | CutoverBegin => return Err(Error::Invalid),
+            | CutoverBegin | RosterRead => return Err(Error::Invalid),
         })
     }
 }

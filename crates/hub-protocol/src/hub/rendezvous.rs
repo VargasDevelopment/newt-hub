@@ -106,6 +106,7 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
                 ..
             } = row;
             unfenced(tx, &collection)?;
+            super::roster::check_join_suite(tx, &collection, descriptor)?;
             if tx.retired(&collection, &device)? {
                 return Err(Error::Refused);
             }

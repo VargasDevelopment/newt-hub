@@ -16,6 +16,7 @@ use crate::{
 
 /// Borrowed descriptor row extracted directly from a verified parent CBOR
 /// object (`Genesis`, `SignedBody`, or `SignedSuccessor`).
+#[derive(Clone, Copy)]
 pub(super) struct RawMember<'a> {
     pub id: &'a Id,
     pub role: u8,

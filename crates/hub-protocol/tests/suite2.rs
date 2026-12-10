@@ -1862,16 +1862,19 @@ fn agile_pair_start_and_joiner_bootstrap_downgrade_resistance() {
         .unwrap()
     );
 
-    // (c) Hub fails closed on Suite 2 Genesis until Phase 2b-2 enables Suite 2
-    //     cutover, relay sizing, and pagination on the Hub.
+    // (c) Hub admits both Suite 1 and Suite 2 Genesis (Phase 2b-2) and refuses
+    //     unknown suites (0 / >= 3).
     let mut hub = newt_hub_protocol::hub::Hub::new(
         "https://hub.example.com",
         newt_hub_protocol::hub::storage::MemoryStorage::default(),
         support::hub::Draws::default(),
     )
     .unwrap();
-    assert!(hub.install_collection(&genesis).is_err());
+    assert!(hub.install_collection(&genesis).is_ok());
     assert!(hub.install_collection(&g1).is_ok());
+    let mut bad_suite_genesis = genesis.clone();
+    bad_suite_genesis[3] = 3;
+    assert!(hub.install_collection(&bad_suite_genesis).is_err());
 
     // (d) V1-capped Codec accepts a valid Suite 1 agile PairStart where peer A
     //     advertises [1, 2] and peer B advertises [1] (selected = 1).
