@@ -79,7 +79,7 @@ fn start(dir: &Path, hub: (&str, &str)) -> Provisioned {
 
 #[test]
 fn an_expired_pairing_grant_gets_403_at_challenge() {
-    use newt_hub_protocol::hub::storage::{Grant, Scope, Storage, Transaction};
+    use newt_hub_protocol::hub::storage::{Collection, Grant, Scope, Storage, Transaction};
     use newt_hub_server::sqlite::SqliteStorage;
 
     let dir = Scratch::new();
@@ -90,6 +90,15 @@ fn an_expired_pairing_grant_gets_403_at_challenge() {
     let grant = [0x35; 16];
     store
         .transaction(|tx| {
+            // A live, unfenced collection, so only the expiry can refuse.
+            tx.save_collection(
+                [0x36; 32],
+                Collection {
+                    genesis: Vec::new(),
+                    successors: Vec::new(),
+                    fenced: false,
+                },
+            )?;
             tx.save_grant(
                 grant,
                 Grant {

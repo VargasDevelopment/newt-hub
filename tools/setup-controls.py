@@ -27,15 +27,18 @@ ONE_CONFIRMATION = "one_newt_choosing_same_does_not_release_the_other_confirmati
 EPOCH = "an_epoch_wrap_reseals_only_the_surviving_identity_and_survives_cuts"
 MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
 CLIENT = "crates/hub-protocol/src/client.rs"
+NOT_SAVED = "Status::Pending { .. } | Status::Bootstrap | Status::Joining\n        ) && outcome == Outcome::NotSaved"
 
 CONTROLS = (
     ("client", "crates/hub-protocol/src/client/cutover.rs",
      "out.array(4)?;\n        out.uint(Form::CutoverAbort as u64)?;\n        out.uint(1)?;",
      "out.array(3)?;\n        out.uint(Form::CutoverAbort as u64)?;",
      "the_abort_signature_pins_its_tag_and_version"),
-    ("hub", CUTOVER, "|| !head.permits_cutover(&digest, signature).map_err(|_| Error::Refused)?",
-     "", ABORT),
-    ("hub", CUTOVER, "active.fence != *fence || ", "", ABORT),
+    ("hub", CUTOVER,
+     "if active.fence != *fence\n            || !head\n                .permits_cutover(&digest, signature)\n"
+     "                .map_err(|_| Error::Refused)?",
+     "if active.fence != *fence", ABORT),
+    ("hub", CUTOVER, "active.fence != *fence\n            || ", "", ABORT),
     ("hub", CUTOVER, "super::setup::end_pairing(tx, self.scope, self.now, None)?;", "",
      "aborting_cutover_cannot_reopen_a_rendezvous"),
     ("hub", "crates/hub-protocol/src/hub/storage.rs", "self.cutovers.remove(&collection);",
@@ -51,10 +54,12 @@ CONTROLS = (
      "    let access = access(tx, rosters, grant, now)?;",
      "a_challenge_and_valid_proof_do_not_authorize_a_grant_missing_from_the_roster"),
     ("hub", "crates/hub-protocol/src/client/cutover.rs",
-     "return if digest == old.digest { Ok(()) } else { Err(Error::Refused) };", "return Ok(());",
+     "return if digest == old.digest {\n                    Ok(())\n                } else {\n"
+     "                    Err(Error::Refused)\n                };",
+     "return Ok(());",
      "a_cutover_over_the_devices_capacity_leaves_the_hub_unfenced"),
     ("hub", "crates/hub-protocol/src/client/cutover.rs",
-     "signed.head()? != adopted.head || ", "", MIGRATION),
+     "signed.head()? != adopted.head\n        || ", "", MIGRATION),
     ("hub", "crates/hub-protocol/src/client/cutover.rs",
      "&self.intent != intent || sha256(self.core()?.encoded()) != *core",
      "sha256(self.core()?.encoded()) != *core", "a_saved_removal_retry_requires_the_exact_intent_parent_signer_and_wraps"),
@@ -90,28 +95,29 @@ CONTROLS = (
             return refusal.into();
         }
         self.seal_and_commit(status, |key, sealed, output, plain| {
-            reseal((status, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
-                keys.apply""",
+            reseal(
+                (status, Purpose::Credentials),""",
      """        let _ = radio;
         self.seal_and_commit(status, |key, sealed, output, plain| {
-            reseal((status, Purpose::Credentials), key, sealed, entropy, output, plain, |credentials| {
-                keys.apply""", EPOCH),
+            reseal(
+                (status, Purpose::Credentials),""", EPOCH),
     ("hub", CLIENT, "            || adopted(version) != Some(target)\n", "", MIGRATION),
     ("hub", CLIENT, "if self.digest() != proof.digest {", "if false && self.digest() != proof.digest {", MIGRATION),
 
     ("device", ACTIVATION,
-     "| ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {\n                (KeyChange(()), self.journal.commit_forget(&[VERSION, OFF]))",
-     "| ForgetRole::SoleAuthority { warned_and_offered_transfer: true } => {\n                (KeyChange(()), self.journal.commit_off(&[VERSION, OFF]))",
+     "} => (KeyChange(()), self.journal.commit_forget(&[VERSION, OFF])),",
+     "} => (KeyChange(()), self.journal.commit_off(&[VERSION, OFF])),",
      "private_forget_supersedes_a_newer_outer_record"),
     ("hub", SETUP, "if tx.retired(&collection, &id)? {",
      "if false && tx.retired(&collection, &id)? {",
      "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"),
     ("device", ACTIVATION,
-     "(ForgetRole::SoleAuthority { warned_and_offered_transfer: true }, _) => return Ok(KeyChange(())),",
+     "(\n                ForgetRole::SoleAuthority {\n                    warned_and_offered_transfer: true,\n"
+     "                },\n                _,\n            ) => return Ok(KeyChange(())),",
      "(ForgetRole::SoleAuthority { warned_and_offered_transfer: true } | ForgetRole::AcknowledgedPrivateForget, _) => return Ok(KeyChange(())),",
      "private_confirmation_authorizes_forget_but_never_setup_over_a_live_key"),
-    ("device", ACTIVATION, "pub fn forget(&mut self, radio: &mut impl Radio, role: ForgetRole) -> Result<ForgetReport, Refusal> {\n        if !radio.fenced() {",
-     "pub fn forget(&mut self, radio: &mut impl Radio, role: ForgetRole) -> Result<ForgetReport, Refusal> {\n        if false && !radio.fenced() {",
+    ("device", ACTIVATION, ") -> Result<ForgetReport, Refusal> {\n        if !radio.fenced() {",
+     ") -> Result<ForgetReport, Refusal> {\n        if false && !radio.fenced() {",
      "private_confirmation_authorizes_forget_but_never_setup_over_a_live_key"),
     ("hub", CUTOVER, "if !self.authority\n            || intent.field(2)?.bytes()? != self.scope",
      "if intent.field(2)?.bytes()? != self.scope", "only_the_main_newt_can_freeze_a_removal"),
@@ -156,12 +162,13 @@ CONTROLS = (
     ("pairing", PAIRING, "if attempt.steps[6].is_none() {",
      "if false && attempt.steps[6].is_none() {", ONE_CONFIRMATION),
     ("device", ACTIVATION, " && purpose == status.purpose()", "", BOOTSTRAP),
-    ("device", ACTIVATION, "credentials.grant != *grant || credentials.checkpoint.collection != *confirmed",
+    ("device", ACTIVATION,
+     "credentials.grant != *grant\n                            || credentials.checkpoint.collection != *confirmed",
      "credentials.checkpoint.collection != *confirmed", BOOTSTRAP),
     ("device", ACTIVATION, " || credentials.checkpoint.collection != *confirmed", "", BOOTSTRAP),
-    ("device", ACTIVATION, "Status::Pending { .. } | Status::Bootstrap | Status::Joining) && outcome == Outcome::NotSaved",
+    ("device", ACTIVATION, NOT_SAVED,
      "Status::Pending { .. } | Status::Joining) && outcome == Outcome::NotSaved", UNCERTAIN),
-    ("device", ACTIVATION, "Status::Pending { .. } | Status::Bootstrap | Status::Joining) && outcome == Outcome::NotSaved",
+    ("device", ACTIVATION, NOT_SAVED,
      "Status::Pending { .. } | Status::Bootstrap) && outcome == Outcome::NotSaved",
      "joining_must_confirm_its_local_write_before_redeeming"),
     ("device", ACTIVATION, "Status::Joining => credentials.keys.is_none() && at == BEFORE_JOIN,",
@@ -172,11 +179,11 @@ CONTROLS = (
      "a_join_replacement_changes_only_the_grant_in_the_joining_domain"),
     ("device", ACTIVATION, "if &saved == attempt =>", "if &saved == attempt || true =>",
      "an_expired_pending_enrollment_can_be_restarted_with_a_new_grant"),
-    ("hub", SERVICE, "if tx.retired(&grant.collection, &device)? {",
-     "if false && tx.retired(&grant.collection, &device)? {",
+    ("hub", SERVICE, "&& tx.retired(&grant.collection, &device)?\n    {",
+     "&& false && tx.retired(&grant.collection, &device)? {",
      "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
-    ("hub", CUTOVER, "retire(tx, collection, device)?;",
-     "let _ = (tx, collection, device);",
+    ("hub", CUTOVER, "retire(tx, collection, device)?;\n            Ok(!already)",
+     "let _ = (tx, collection, device);\n            Ok(!already)",
      "operator_retire_denies_challenge_and_signed_calls_without_fencing_the_collection"),
     ("hub", CUTOVER, "if !already && head.device_service(&device).is_none() {",
      "if false && !already && head.device_service(&device).is_none() {",

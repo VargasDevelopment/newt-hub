@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Run the Newt Hub engineering gate shared by local development and CI.
+
+Suites:
+  quick      formatting, lints, the protocol feature matrix, the embedded
+             no_std/allocator-free build and the production feature guard
+  tests      the full locked workspace test suite
+  controls   every mutation control (tools/setup-controls.py and
+             tools/test-enrollment-controls.py), timed
+  container  the verify and runtime images, Compose persistence, encrypted
+             backup/restore and the managed tunnel image
+  all        every suite above (default; the landing and release gate)
+
+The gate never edits tracked files. Builds write only to ignored caches
+(target/ and .tools/) and to temporary copies of the workspace.
+"""
+
+import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+CARGO = ("cargo",)
+LOCKED = ("--locked", "--offline")
+
+PROTOCOL = "newt-hub-protocol"
+SERVER = "newt-hub-server"
+# `default` is empty, so `--no-default-features` is also the default build.
+PROTOCOL_FEATURE_SETS = (
+    ("--no-default-features",),
+    ("--no-default-features", "--features", "client-crypto"),
+    ("--no-default-features", "--features", "crypto-vectors"),
+    ("--no-default-features", "--features", "host-verify"),
+    ("--no-default-features", "--features", "reviewed-ca-date-exception"),
+    ("--no-default-features", "--features", "test-faults"),
+    ("--all-features",),
+)
+
+EMBEDDED_TARGET = "riscv32imc-unknown-none-elf"
+EMBEDDED_FEATURE_SETS = ((), ("client-crypto",))
+# rustc reports this when any crate linked into an image without a global
+# allocator depends on `alloc`.
+ALLOCATOR_ERROR = "no global memory allocator found"
+STD_ERROR = "can't find crate for `std`"
+
+# The shipped server may resolve only these protocol features. Everything
+# else (test-faults, reviewed-ca-date-exception, crypto-vectors, ...) is
+# test-only, and so is the hpke differential-test crate.
+PRODUCTION_FEATURES = frozenset({"default", "client-crypto", "host-verify"})
+TEST_ONLY_PACKAGES = frozenset({"hpke"})
+SERVER_PROTOCOL_FEATURES = 'features = ["client-crypto", "host-verify"]'
+
+CONTROL_SCRIPTS = ("tools/setup-controls.py", "tools/test-enrollment-controls.py")
+
+
+class GateFailure(Exception):
+    pass
+
+
+def cargo_env() -> dict[str, str]:
+    # Match the control scripts: prefer the workspace's vendored CARGO_HOME.
+    env = dict(os.environ)
+    local_home = ROOT / ".cargo-home"
+    if "CARGO_HOME" not in env and (local_home / "registry").is_dir():
+        env["CARGO_HOME"] = str(local_home)
+    return env
+
+
+def pin_toolchain(directory: Path) -> None:
+    # rustup finds rust-toolchain.toml by walking up from the working
+    # directory, so temporary copies outside ROOT need their own. Docker
+    # builds exclude the file and use the image's pinned toolchain instead.
+    toolchain = ROOT / "rust-toolchain.toml"
+    if toolchain.is_file():
+        shutil.copyfile(toolchain, directory / toolchain.name)
+
+
+def run(*command: str | Path, cwd: Path = ROOT) -> None:
+    print("$", " ".join(str(part) for part in command), flush=True)
+    subprocess.run(command, cwd=cwd, env=cargo_env(), check=True)
+
+
+def capture(*command: str | Path, cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command, cwd=cwd, env=cargo_env(), text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+
+
+@contextmanager
+def workspace_copy() -> Iterator[Path]:
+    """Yield a disposable copy of the Cargo workspace for negative controls."""
+    with tempfile.TemporaryDirectory(prefix="newt-hub-check-") as name:
+        copy = Path(name)
+        shutil.copytree(ROOT / "crates", copy / "crates")
+        for file in ("Cargo.toml", "Cargo.lock"):
+            shutil.copyfile(ROOT / file, copy / file)
+        pin_toolchain(copy)
+        yield copy
+
+
+# Production feature isolation
+
+
+def production_violations(tree: str) -> list[str]:
+    """Return every test-only feature or package in the server's normal graph.
+
+    `tree` is `cargo tree --prefix none --format '{p}|{f}'` output.
+    """
+    violations = []
+    protocol_seen = False
+    for line in tree.splitlines():
+        package, _, features = line.partition("|")
+        name = package.split(" ", 1)[0]
+        if name in TEST_ONLY_PACKAGES:
+            violations.append(f"test-only package {name} is in the production graph")
+        if name == PROTOCOL:
+            protocol_seen = True
+            enabled = set(filter(None, features.split(",")))
+            violations += [
+                f"{PROTOCOL} feature {feature} is enabled in production"
+                for feature in sorted(enabled - PRODUCTION_FEATURES)
+            ]
+    if not protocol_seen:
+        # Fail closed: an unparsable tree must not pass as a clean one.
+        violations.append(f"{PROTOCOL} is missing from the production graph")
+    return violations
+
+
+def server_production_tree(workspace: Path) -> str:
+    # Normal edges only: dev-dependencies and their features never ship.
+    result = capture(
+        *CARGO, "tree", *LOCKED, "-p", SERVER, "-e", "normal",
+        "--prefix", "none", "--format", "{p}|{f}", cwd=workspace,
+    )
+    if result.returncode != 0:
+        raise GateFailure(f"cargo tree failed\n{result.stdout}")
+    return result.stdout
+
+
+def check_production_features() -> None:
+    violations = production_violations(server_production_tree(ROOT))
+    if violations:
+        raise GateFailure("production feature isolation:\n  " + "\n  ".join(violations))
+    print(f"PASS: {SERVER} resolves only {', '.join(sorted(PRODUCTION_FEATURES))}", flush=True)
+
+
+def production_features_control() -> None:
+    """Prove the guard notices a test-only feature reaching the server."""
+    with workspace_copy() as copy:
+        manifest = copy / "crates/hub-server/Cargo.toml"
+        text = manifest.read_text()
+        if text.count(SERVER_PROTOCOL_FEATURES) != 1:
+            raise GateFailure(f"control no longer targets the server's {PROTOCOL} features")
+        manifest.write_text(text.replace(
+            SERVER_PROTOCOL_FEATURES, 'features = ["client-crypto", "host-verify", "test-faults"]'))
+        violations = production_violations(server_production_tree(copy))
+    if not any("test-faults" in violation for violation in violations):
+        raise GateFailure(f"production feature guard missed an injected test-faults feature: {violations}")
+    print("PASS: production feature guard detected an injected test-faults feature", flush=True)
+
+
+# Embedded no_std / allocator-free build
+
+PROBE_MANIFEST = """\
+[package]
+name = "newt-hub-embedded-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "lib.rs"
+
+[dependencies]
+newt-hub-protocol = {{ path = "{protocol}", default-features = false }}
+
+[features]
+client-crypto = ["newt-hub-protocol/client-crypto"]
+
+[workspace]
+"""
+
+# A staticlib has no global allocator, so rustc rejects the link if any crate
+# in the protocol's graph depends on `alloc`; the target has no `std` at all.
+PROBE_SOURCE = """\
+#![no_std]
+pub use newt_hub_protocol;
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {}
+}
+"""
+
+
+def embedded_probe(workspace: Path, features: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+    """Link the protocol crate into a firmware-shaped image for the reader's target."""
+    with tempfile.TemporaryDirectory(prefix="newt-hub-probe-") as name:
+        probe = Path(name)
+        protocol = (workspace / "crates/hub-protocol").as_posix()
+        (probe / "Cargo.toml").write_text(PROBE_MANIFEST.format(protocol=protocol))
+        (probe / "lib.rs").write_text(PROBE_SOURCE)
+        # The probe is its own root, so `--locked` cannot hold; starting from
+        # the workspace lockfile keeps every shared dependency at its pin.
+        shutil.copyfile(workspace / "Cargo.lock", probe / "Cargo.lock")
+        pin_toolchain(probe)
+        command = [
+            *CARGO, "build", "--offline", "--target", EMBEDDED_TARGET,
+            "--target-dir", str(ROOT / "target/embedded-probe"),
+        ]
+        if features:
+            command += ["--features", ",".join(features)]
+        print("$", " ".join(command), f"(probe of {protocol})", flush=True)
+        return capture(*command, cwd=probe)
+
+
+def check_embedded() -> None:
+    for features in EMBEDDED_FEATURE_SETS:
+        result = embedded_probe(ROOT, features)
+        label = ",".join(features) or "no default features"
+        if result.returncode != 0:
+            raise GateFailure(f"embedded {EMBEDDED_TARGET} build ({label}) failed\n{result.stdout}")
+        print(f"PASS: {PROTOCOL} ({label}) links on {EMBEDDED_TARGET} without std or alloc", flush=True)
+
+
+def embedded_controls() -> None:
+    """Prove the probe rejects a protocol crate that pulls in alloc or std."""
+    for crate, expected in (("alloc", ALLOCATOR_ERROR), ("std", STD_ERROR)):
+        with workspace_copy() as copy:
+            with (copy / "crates/hub-protocol/src/lib.rs").open("a") as lib:
+                lib.write(f"\nextern crate {crate};\n")
+            result = embedded_probe(copy, ())
+        if result.returncode == 0 or expected not in result.stdout:
+            raise GateFailure(f"embedded probe accepted an injected `extern crate {crate}`\n{result.stdout}")
+        print(f"PASS: embedded probe rejected an injected `extern crate {crate}`", flush=True)
+
+
+# Suites
+
+
+def quick() -> None:
+    run(sys.executable, ROOT / "tools/test_check.py")
+    run(*CARGO, "fmt", "--all", "--check")
+    run(*CARGO, "clippy", *LOCKED, "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings")
+    # Clippy runs the full compiler check, so one pass per set covers both.
+    for features in PROTOCOL_FEATURE_SETS:
+        run(*CARGO, "clippy", *LOCKED, "-p", PROTOCOL, "--all-targets", *features, "--", "-D", "warnings")
+    check_embedded()
+    embedded_controls()
+    check_production_features()
+    production_features_control()
+
+
+def tests() -> None:
+    run(*CARGO, "test", *LOCKED, "--workspace", "--all-features")
+
+
+def controls() -> None:
+    started = time.monotonic()
+    for script in CONTROL_SCRIPTS:
+        with timed(script):
+            run(sys.executable, ROOT / script)
+    print(f"mutation controls: full suite took {time.monotonic() - started:.0f}s", flush=True)
+
+
+def container() -> None:
+    run("docker", "build", "--target", "verify", "--tag", "newt-hub:verify", ".")
+    # test-compose.sh seeds and probes through the newt-hub:verify image.
+    run("tools/test-compose.sh")
+    run("docker", "build", "--tag", "newt-hub:runtime", ".")
+    run(
+        "docker", "run", "--rm", "--network", "none", "--tmpfs", "/data",
+        "-v", f"{ROOT / 'tools/test-backup.sh'}:/test-backup.sh:ro",
+        "--entrypoint", "/bin/bash", "newt-hub:runtime", "/test-backup.sh",
+    )
+    run("docker", "build", "--tag", "newt-hub-tunnel:ci", "deploy/tunnel")
+
+
+SUITES = {"quick": quick, "tests": tests, "controls": controls, "container": container}
+
+TIMINGS: list[tuple[str, float]] = []
+
+
+@contextmanager
+def timed(label: str) -> Iterator[None]:
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        TIMINGS.append((label, time.monotonic() - started))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--suite", choices=(*SUITES, "all"), default="all")
+    suite = parser.parse_args(argv).suite
+    names = list(SUITES) if suite == "all" else [suite]
+    try:
+        for name in names:
+            print(f"== {name}", flush=True)
+            with timed(f"suite {name}"):
+                SUITES[name]()
+    except (GateFailure, subprocess.CalledProcessError) as error:
+        print(f"FAIL: {error}", file=sys.stderr, flush=True)
+        return 1
+    finally:
+        for label, seconds in TIMINGS:
+            print(f"{seconds:8.0f}s  {label}", flush=True)
+    print(f"PASS: {suite}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

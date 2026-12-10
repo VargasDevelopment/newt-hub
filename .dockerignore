@@ -7,3 +7,5 @@
 !deploy/*.sh
 !tools/
 !tools/dev-tls.sh
+!tools/check.py
+!tools/test_check.py

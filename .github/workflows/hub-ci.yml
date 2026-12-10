@@ -5,6 +5,9 @@ on:
     branches: [main]
   push:
     branches: [main, production]
+  # Nightly full gate on main, including every mutation control.
+  schedule:
+    - cron: "17 8 * * *"
 
 permissions:
   contents: read
@@ -20,15 +23,22 @@ jobs:
       - name: Confirm production commits came through main
         if: github.ref == 'refs/heads/production'
         run: git merge-base --is-ancestor HEAD origin/main
-      - name: Test the locked Rust workspace
-        run: docker build --target verify --tag newt-hub:verify .
-      - name: Check self-hosted persistence
-        run: tools/test-compose.sh
-      - name: Test encrypted backup and restore with the runtime tools
-        run: |
-          docker build --tag newt-hub:runtime .
-          docker run --rm --network none --tmpfs /data \
-            -v "$PWD/tools/test-backup.sh:/test-backup.sh:ro" \
-            --entrypoint /bin/bash newt-hub:runtime /test-backup.sh
-      - name: Build managed tunnel image
-        run: docker build --tag newt-hub-tunnel:ci deploy/tunnel
+      # The verify image runs the quick and tests suites in the pinned
+      # toolchain; the suite then checks the runtime and tunnel images.
+      - name: Run the gate's quick, tests and container suites
+        run: python3 tools/check.py --suite container
+
+  # Every control runs on every PR, push and nightly run. A separate job
+  # keeps it off the verify job's critical path.
+  controls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Run every mutation control
+        run: python3 tools/check.py --suite controls
