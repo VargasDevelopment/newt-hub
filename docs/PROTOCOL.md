@@ -244,7 +244,7 @@ A 267-byte origin fits a 253-byte DNS name plus the scheme and an explicit five-
 
 Each collection permits one active cutover, one active pairing relay and one outstanding challenge per grant. The Hub accepts up to 4,096 live envelopes by default. `--max-records COUNT` changes admission of new records. Existing records stay readable, updatable and eligible for Merkle cutover when the configured limit decreases. The 200-row inline cutover limit remains part of the v1 profile. Each authenticated POST is at most 64 KiB. The management export and roster response each retain their 4 MiB bounds. Exports above that bound require a separate pagination protocol. Verify a roster response against the last verified head, using a bounded buffer per successor.
 
-Challenges expire after 60 s and are consumed once. A pairing relay and its temporary grants expire after 10 min from creation, including reconnects. Automatic retries wait 1, 2 and 4 s after consecutive retryable failures, then leave the operation pending for manual reconciliation. A retry uses a new challenge and the identical saved body. Retain committed mutation receipts for at most 24 h, with at most 256 per collection, expiring oldest first; expiry leaves the client to reconcile from verified state. A conflict or refusal leaves no receipt, and its retry is evaluated again. An exact retry of a committed signed successor, from the device that was authority over its parent and within the parent's key_epoch, or of a live envelope with the base its revision implies, still reports that commit; any other replay of a stored successor is refused. An unresolved cutover, its journal and fence have no automatic expiry. Release obsolete staging and superseded wraps after durable commit; keep the full bounded signed chain, current wraps (including carried wraps), and current live records while the collection exists. Self-hosted private H1 retains no server-side export artifacts or IP logs. The official managed founder deployment may retain tunnel-attributed client IPs in restricted provider logs for seven days. Eligible database snapshots expire within 30 days. Retain suppressions at least as long as any eligible snapshot can revive their objects, and preserve sequence/hash continuity for the separately retained ledger.
+Challenges expire after 60 s and are consumed once. A pairing relay and its temporary grants expire after 10 min from creation, including reconnects. Automatic retries wait 1, 2 and 4 s after consecutive retryable failures, then leave the operation pending for manual reconciliation. A retry uses a new challenge and the identical saved body. Retain committed mutation receipts for at most 24 h, with at most 256 per collection, expiring oldest first; expiry leaves the client to reconcile from verified state. A conflict or refusal leaves no receipt, and its retry is evaluated again. An exact retry of a committed signed successor, from the device that was authority over its parent and within the parent's key_epoch, or of a live envelope with the base its revision implies, still reports that commit; any other replay of a stored successor is refused. An unresolved cutover, its journal and fence have no automatic expiry. Release obsolete staging and superseded wraps after durable commit; keep the full bounded signed chain, current wraps (including carried wraps), and current live records while the collection exists. The Hub retains no server-side export artifacts or IP logs. The official managed service may retain tunnel-attributed client IPs in restricted provider logs for seven days. Eligible database snapshots expire within 30 days. Retain suppressions at least as long as any eligible snapshot can revive their objects, and preserve sequence/hash continuity for the separately retained ledger.
 
 The origin is ASCII `https://host[:port]` with lowercase ASCII hostname (IDNs in A-label form), no path, query, fragment or userinfo, and default port omitted. Use canonical IPv4 spelling and bracketed canonical IPv6 spelling when a pin is provisioned for an IP origin. Use DNS labels of at most 63 ASCII bytes and a DNS name of at most 253 ASCII bytes, and reject final DNS labels consisting of decimal digits or an ASCII `0x` prefix followed by zero or more hexadecimal digits. Reject port zero and ports with leading zeros. CA trust requires a DNS hostname origin and the descriptor hostname MUST match it. Pin validation MUST match the exact origin and leaf SPKI digest.
 
@@ -341,7 +341,7 @@ Use HTTPS POST with `application/cbor` on `/v1/<suffix>`. A served request retur
 | 31 | manifest/page | rotation head, start index, count |
 | 32 | manifest/proof | rotation head, book ID |
 
-The private single-collection setup command issues one file at a time, valid for 10 minutes, with an origin, a leaf SPKI pin and an invite. `newt-hub add-a-newt` takes the same options as the listener and writes `newt-sync.txt` in the current directory. Deliver the first file directly to the intended reader. Its bearer can claim the empty collection once. Join files only admit a proposed device to a bounded relay. The private command does not issue another file while an enrollment remains live.
+The single-collection setup command issues one file at a time, valid for 10 minutes, with an origin, a leaf SPKI pin and an invite. `newt-hub add-a-newt` takes the same options as the listener and writes `newt-sync.txt` in the current directory. Deliver the first file directly to the intended reader. Its bearer can claim the empty collection once. Join files only admit a proposed device to a bounded relay. `add-a-newt` does not issue another file while a pairing is in progress.
 
 The two setup-file routes take the bare arrays above, only over authenticated HTTPS using an independently supplied pin or the official CA profile. The reader chooses a fresh grant ID and saves its identity before bootstrap redemption. Both routes reply with the collection hash as b32. If a response is lost, a signed setup reconciliation with the saved grant and service key returns that same hash. This proof uses null for the collection. It leaves the invite consumed. SQLite consumes the invite in the same transaction that installs the first collection and grant or reserves the join relay and temporary grant. The joiner's grant ID doubles as the attempt ID. The main Newt uses the signed pending route to read that ID or null. Either participant can cancel its attempt with a signed request. Only the main Newt may write the existing reader's steps. For collections enrolled through this command, the exact signed addition and verified wrap commit with the join grant's promotion, after step 11 binds the exact enrollment. If a setup join expires, is cancelled or is replaced after the main Newt signs the addition, retrying that exact commit for that joined device descriptor still stores the signed successor without activating the join grant, keeping each roster version single-use while still refusing adds for devices that never paired. The joiner then uses its grant to recover the signed result, verify the chain and open its wrap. It can recover that committed result after the relay expires.
 
@@ -423,7 +423,7 @@ record policies can use replenished challenge tokens and more connections.
 
 Mutations and status respond with the receipt array. Outcome is 1 committed, 2 conflict, 3 pending or 4 refused. Committed identity is the exact committed envelope/head digest or a lifecycle checkpoint hash as appropriate. The receipt grant identifies the original scoped grant. Status preserves the original request and operation context and is independently authorized on every lookup. Status for an unknown or expired request reports pending. Status is a read, so a write fence does not block it. Receipts are transport-authenticated observations and carry no membership or migration authority. Use uniform refusal on forbidden or unknown cross-scope requests.
 
-## File-free first-reader enrollment (private, default off)
+## File-free first-reader enrollment (default off)
 
 `POST /v1/setup/public-first` is operation 25. It accepts canonical CBOR
 `[[grant, genesis], signature]`, where grant is a fresh nonzero 16-byte ID,
@@ -434,7 +434,7 @@ HTTPS origin, grant, collection `SHA-256(genesis)`, operation 25, an all-zero
 32-byte challenge and request digest `SHA-256(CBOR([grant, genesis]))`.
 `client::public_setup_payload`, `client::service_proof` and
 `client::public_setup_request` supply the shared encoding. Version and suite
-remain 1. This is a private integration extension, not a firmware rollout.
+remain 1. This is an opt-in server extension.
 
 The zero challenge is exclusive to this enrollment proof: there is no grant
 on which to issue a nonce yet. It authorizes only the immutable initial
@@ -446,7 +446,7 @@ grant for different enrollment data is refused. Exact retries return the same
 collection without another slot, but retired devices and fenced collections
 remain refused. The endpoint cannot add members, retrieve content keys or
 provide a second-reader rendezvous. Existing setup-file endpoints and their
-invite and pairing rules are unchanged; the private CLI still serves only a
+invite and pairing rules are unchanged; `add-a-newt` still serves only a
 single-collection database and refuses multi-collection databases.
 
 The response is the existing CBOR collection byte string. Ordinary invalid
@@ -456,9 +456,8 @@ input is 400, invalid possession or identity collision is 403. Capacity is
 All requests require authenticated HTTPS and `application/cbor`, within the
 existing 64 KiB body, queue, connection and timeout limits. Public enrollment
 has no per-reader challenge budget before grant issuance; capacity bounds
-retained collections, not request CPU. Edge abuse controls and security
-boundary review remain prerequisites to enabling this private extension on
-the official service. No deployment is implied by this implementation.
+retained collections, not request CPU. A Hub reachable from the internet
+needs edge rate limiting in front of this endpoint before enabling it.
 
 Client integration MUST first durably save and read back the reader's keys,
 content keys, genesis, grant, origin/trust descriptor and exact request bytes.

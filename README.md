@@ -32,14 +32,11 @@ and key for that origin. No managed Newt service is required.
 Compose mounts the TLS files read-only and keeps `/data/hub.sqlite` and its
 WAL in the named `hub-data` volume. Use one instance per volume. To update,
 check out the reviewed commit and rerun `docker compose up -d --build`.
-Use SQLite's online backup command before an update. Keep the backup outside
-the volume and verify that it opens. `docker compose down` retains the
-volume. Avoid its `--volumes` option on an installation you want to keep.
+Take an [encrypted backup](docs/HUB-OPERATIONS.md#backups) before an update.
+`docker compose down` retains the volume. Avoid its `--volumes` option on an
+installation you want to keep. For rollback, return to a known-good commit
+that supports the on-disk schema and reuse the same volume.
 
-For rollback, return to a known-good commit that supports the on-disk schema
-and reuse the same volume. A migration can make older builds incompatible.
-Check schema compatibility before a rollback. Keep writes stopped during any
-restore and account for changes since the backup before choosing to restore it.
 To enroll a reader, export the same `HUB_ORIGIN` in your shell and run:
 
 ```sh
@@ -60,8 +57,9 @@ container as `HUB_LOG_DEVICE_KEY`. Keep the key outside source control and
 choose access controls and retention for your own log sink. Docker can also
 discard container logs with the `none` logging driver.
 
-The [managed deployment](docs/FOUNDER-DEPLOY.md) has its own Railway,
-Cloudflare, and backup configuration.
+[Hub operations](docs/HUB-OPERATIONS.md) covers operator controls,
+encrypted backups and restore, updates and rollback, retiring a lost device,
+and health checks.
 
 ## Protocol library
 
@@ -98,8 +96,8 @@ can be built offline once the approved archives are local.
 
 ```sh
 cargo test --locked --offline --all-features
-cargo +1.93.1 build --locked --offline --release --features client-crypto \
-  --target riscv32imc-unknown-none-elf
+cargo +1.93.1 build --locked --offline --release -p newt-hub-protocol \
+  --features client-crypto --target riscv32imc-unknown-none-elf
 ```
 
 The checked-in wire vectors use CPython 3.14.4, cbor2 6.3.0 and synthetic
@@ -180,10 +178,7 @@ cargo run --locked -p newt-hub-server --example dev-seed -- \
 
 The server tests run `tools/dev-tls.sh` and so need the `openssl` CLI.
 
-The private managed profile has separate [founder deployment](docs/FOUNDER-DEPLOY.md)
-and [operator instructions](docs/HUB-OPERATIONS.md).
-
-## Private file-free enrollment
+## File-free enrollment
 
 The server defaults to refusing file-free enrollment. Set
 `HUB_ENROLLMENT_CAPACITY` to an unsigned collection count in the server process
@@ -192,12 +187,12 @@ to disable it. The existing `pause-enrollment` control also pauses this endpoint
 closing enrollment leaves existing signed sync and reconciliation working.
 The cap counts all retained collections, including fenced ones, so fencing
 never silently frees enrollment space. Count, collection, grant and setup
-membership are committed in one SQLite immediate transaction. Private local
-operator provisioning remains an explicit bypass of public enrollment policy.
+membership are committed in one SQLite immediate transaction. Setup files
+from `add-a-newt` remain an explicit operator bypass of this enrollment policy.
 Multiple processes with inconsistent capacities are unsupported: use the
 existing one-instance-per-database deployment model.
 
-The [integration contract](docs/PROTOCOL.md#file-free-first-reader-enrollment-private-default-off)
+The [integration contract](docs/PROTOCOL.md#file-free-first-reader-enrollment-default-off)
 contains the proof, response and durability requirements. No setup file is
 needed for a first reader using this endpoint. The existing setup-file path
 remains available. The [second-reader rendezvous](docs/PROTOCOL.md#file-free-second-reader-pairing)
@@ -210,3 +205,10 @@ SQLite databases and loopback TLS:
 CARGO_HOME="$PWD/.cargo-home" cargo test --locked --offline --all-features --test enrollment
 python3 tools/test-enrollment-controls.py
 ```
+
+## Contributing, security and license
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for checks and pull request rules, and
+[SECURITY.md](SECURITY.md) to report a vulnerability privately. Newt Hub is
+under the [MIT License](LICENSE). Third-party components and their licenses
+are listed in [docs/NOTICES.txt](docs/NOTICES.txt).

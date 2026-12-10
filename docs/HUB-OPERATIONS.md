@@ -1,333 +1,405 @@
-# Founder-stage operations
+# Hub operations
 
-Use the dedicated Railway project and environment. Substitution examples use
-`hub.example.com`. The Lead may pause enrollment, suspend sync, and use
-verified rollback and synthetic restore procedures. Use the
-[GitHub release and rollback procedure](FOUNDER-DEPLOY.md#promotion-and-source-cutover)
-for deployment changes. The founder retains security-incident reopening,
-stage promotions, physical acceptance, reader-facing copy and custody of
-offline keys.
+This guide is for anyone running their own Hub. It covers the origin and TLS,
+storage, operator controls, enrollment, backups and restore, updates and
+rollback, and health checks. Examples use the [Compose setup](../README.md#run-with-docker-compose)
+and `hub.example.com`. Run the `docker compose` commands from the repository
+root, with the same `.env` you started the Hub with.
 
-## Pause or suspend
+The image can run in two ways:
 
-In the linked project use the following local commands via Railway SSH.
+- **Direct listener.** Compose starts `newt-hub` itself, which serves HTTPS
+  with your certificate. This is the setup the README describes.
+- **Default entrypoint.** Without Compose's entrypoint override, the image runs
+  `deploy/start-hub.sh`, which runs the Hub behind a separate Cloudflare
+  Tunnel connector (`deploy/tunnel/`) and uploads daily encrypted backups to a
+  Cloudflare R2 bucket. See [Default entrypoint](#default-entrypoint).
 
-```sh
-railway ssh --service hub-server -- newt-hub control status /data/control
-railway ssh --service hub-server -- newt-hub control pause-enrollment /data/control
-railway ssh --service hub-server -- newt-hub control suspend-sync /data/control
+The default `compose.yaml` passes the server only its origin, TLS files and
+database, plus `HUB_LOG_DEVICE_KEY`. Operator controls, a record limit and
+file-free enrollment need the [Compose override](#compose-override) below.
+
+## Origin and TLS
+
+`HUB_ORIGIN` is the HTTPS origin that readers dial. Setup files, signatures
+and challenges are bound to it, and the first start binds the database to
+it. Later starts refuse a database for another origin, and any file that is
+not a Hub database, without changing it. Keep the origin for the life of the
+database; changing it means a new database and new enrollments.
+
+Serve the full chain, leaf first. A setup file pins the public key of the
+Hub's leaf certificate, so renew the certificate with the same key pair.
+A reader that was set up with the old key refuses a new one.
+
+## Storage
+
+The Hub keeps everything in one SQLite database (WAL, `synchronous=FULL`)
+on a durable volume. Compose keeps `/data/hub.sqlite` and its WAL in the
+`hub-data` volume. Run one Hub per database. `docker compose down` keeps the
+volume; its `--volumes` option deletes it.
+
+## Compose override
+
+Compose reads `compose.override.yaml` next to `compose.yaml` automatically.
+Use it for every optional server setting, so updates to `compose.yaml` stay
+clean. This one enables [operator controls](#operator-controls), sets the
+record limit and turns on [file-free enrollment](#enrollment-and-capacity);
+keep only the lines you need. Its `command` replaces the one in
+`compose.yaml`, so it repeats the required flags.
+
+```yaml
+services:
+  hub:
+    environment:
+      - HUB_ENROLLMENT_CAPACITY=10
+    command:
+      - --origin
+      - ${HUB_ORIGIN:?set the public HTTPS origin}
+      - --bind
+      - "[::]:8443"
+      - --cert
+      - /tls/cert.pem
+      - --key
+      - /tls/key.pem
+      - --db
+      - /data/hub.sqlite
+      - --control-dir
+      - /data/control
+      - --max-records
+      - "4096"
 ```
 
-`pause-enrollment` blocks private invite issuance and both setup redemptions
-while leaving existing sync and signed reconciliation available. From closed,
-it stays closed. `suspend-sync` blocks all service operations. Both wait for
-an operation already inside the worker's fence to finish. The mode lives
-outside the database and survives deploys and replacement of the DB.
-Missing, unreadable or invalid mode keeps the managed service closed.
+Apply a change with `docker compose up -d`; `docker compose restart` doesn't
+read it.
 
-Verify `status` after changes and confirm a probe sees the expected behavior.
-A fenced, well-formed POST gets 503 and a `fenced` event. If the command or the
-expected fence cannot be verified, keep the service offline using Railway
-deployment controls. `resume-sync` allows existing sync with setup still
-paused. `open` also allows private setup. After a security incident the
-founder authorizes either reopening command. `mark-restored-closed` drains
-active work, writes `closed`, and persists `/data/control/restored-closed` so
-`resume-sync` and `open` fail with permission denied and `Mode::read` stays
-`closed` even if `mode` is overwritten.
+## Operator controls
 
-## Enrollment and record capacity
+Operator controls need a control directory: an existing directory on the
+same volume that the server reads with `--control-dir`. It holds the Hub's
+mode:
 
-The launcher keeps file-free first-reader enrollment disabled unless
-`HUB_ENROLLMENT_CAPACITY` is set. The capacity counts retained collections.
-Pausing enrollment also blocks opening and redeeming file-free pairing codes.
-An authority can still cancel its pending pairing while enrollment is paused.
+| Mode | Effect |
+|---|---|
+| `open` | Sync, setup files and enrollment all work. |
+| `sync-only` | Existing readers sync and reconcile. New setup and pairing are paused. |
+| `closed` | Service requests get HTTP 503 and log a `fenced` event. File-free enrollment gets its own paused answer (below). |
 
-`HUB_MAX_RECORDS` defaults to 4,096 live records per collection. Lowering it
-limits new records. Existing records stay readable, updatable and eligible for
-Merkle cutover.
+A missing, unreadable or invalid mode reads as `closed`, so a new control
+directory starts closed. Commands wait for any operation already in progress
+to finish, and the mode survives restarts and image updates.
 
-## Challenge admission
-
-The SQLite worker gives each grant a burst of 1,024 challenges and refills at
-four challenges per second. A full 4,096-record Merkle removal uses up to 546
-challenges, including the previous manifest. A depleted bucket returns HTTP 503 with a `grant_rate_limited`
-event and preserves the outstanding nonce. An invalid signature against a live
-challenge also spends a token if available, without writing to the database.
-Buckets start full after restart.
-
-Challenge issuance checks the grant and refuses retired devices and expired
-pairing grants. Signed requests still require a fresh proof and full access
-checks against current retirement, roster, fence and pairing state.
-
-## Retire a stolen device
-
-When a device or its grant is lost or stolen, retire its grant without taking
-the whole Hub offline or starting a cutover fence. List active device grants
-first to confirm the 64-hex collection ID and 32-hex device ID, then run
-`control retire` over Railway SSH:
+To add a control directory to the Compose setup, create it and choose a mode
+while the Hub still runs without it:
 
 ```sh
-railway ssh --service hub-server -- \
-  sqlite3 -batch -bail -readonly /data/live/hub.sqlite \
-  'SELECT lower(hex(collection)), lower(hex(scope)) FROM grants WHERE expires IS NULL;'
-railway ssh --service hub-server -- \
-  newt-hub control retire <collection-hex> <device-hex> \
-  /data/live/hub.sqlite /data/control
+docker compose exec hub install -d -m 0700 /data/control
+docker compose exec hub newt-hub control open /data/control
 ```
 
-The command acquires the exclusive control-directory lock (waiting for any
-in-flight worker operation to finish and fencing concurrent requests while it
-commits), requires the database to be at the current schema version (never
-creating or migrating it), checks that the collection and device exist in the
-database and that the device is not the collection's main (authority) device,
-and records the device in `retired_devices`. It leaves the control mode
-unchanged, refuses unknown collections, unknown devices, non-current schema
-versions or the collection authority with no logical change to the database (no
-migration, schema change or row change; SQLite WAL checkpointing or sidecar
-files may still occur), and is idempotent if run again for the same
-non-authority device.
-
-Once it prints `retired`, the Hub refuses that device's grant (HTTP 403) on
-both `/v1/challenge` and signed calls (including any challenge issued before
-retirement), and refuses re-enrollment under the same device ID. Other devices
-in the collection keep syncing and can still add devices or hand over
-authority. The operator command leaves the collection unfenced and keeps its
-current content key.
-
-If a protocol cutover is already fenced, the main Newt can sign
-`cutover/abort` before it signs the successor. Abort clears staging and
-resumes sync with the current key while keeping the target device retired.
-After the main Newt signs the successor, it must reconcile that exact commit.
-
-**Stolen main (authority) device or full collection retirement (shared infrastructure):**
-`control retire` refuses to retire a single collection authority (`refusing to
-retire the collection authority`), because removing the authority requires
-retiring the whole collection. On shared multi-collection infrastructure, use
-`control retire-collection` so the compromised collection is cut off
-immediately without interrupting unrelated readers on the same Hub:
+Then add `--control-dir /data/control` with the
+[Compose override](#compose-override) and run `docker compose up -d`. The
+retire, wipe and restore steps below need this. Change and check the mode
+with:
 
 ```sh
-railway ssh --service hub-server -- \
-  newt-hub control retire-collection <collection-hex> \
-  /data/live/hub.sqlite /data/control
+docker compose exec hub newt-hub control status /data/control
+docker compose exec hub newt-hub control pause-enrollment /data/control
+docker compose exec hub newt-hub control suspend-sync /data/control
+docker compose exec hub newt-hub control resume-sync /data/control
+docker compose exec hub newt-hub control open /data/control
 ```
 
-The command acquires the exclusive control-directory lock (draining in-flight
-worker operations while leaving the control mode unchanged), requires the
-current schema version (never creating or migrating the database), retires the
-authority and every member device of `<collection-hex>`, fences the collection,
-and clears any active cutover, invite, rendezvous, pending join or relay for
-that collection. Once it prints `retired`, every route for that collection
-(challenges, sync reads/writes, roster operations, cutover, pairing and setup
-replays) returns HTTP 403, while unrelated collections continue syncing
-uninterrupted. The command is idempotent if repeated and leaves unknown
-collections unchanged.
+`pause-enrollment` moves `open` to `sync-only` and leaves `closed` closed.
+`suspend-sync` moves to `closed`. `resume-sync` moves to `sync-only`, and
+`open` to `open`. After a change, check `status` and confirm that a request
+gets the expected answer.
 
-To recover after per-collection retirement, the affected reader Forgets the
-old collection on each remaining honest Newt and enrolls a fresh collection
-(new genesis keypair and collection ID); the retired collection remains
-tombstoned so its old grants and ID cannot be resurrected.
+## Enrollment and capacity
 
-**Emergency instance-wide shutdown / single-collection dataset reset:** Only
-when a single-collection private deployment must be wiped or an incident
-affects the entire instance:
+`newt-hub add-a-newt` issues a setup file for a reader
+([README](../README.md#run-with-docker-compose)). With a control directory,
+add `--control-dir /data/control` to that command so it honors the mode; it
+then needs `open`. The file is a credential that expires after 10 minutes.
+Copy it straight to the reader's card and delete every other copy. A new file
+replaces any earlier unused one, and the command refuses while a pairing is
+in progress.
 
-1. Run `newt-hub control suspend-sync /data/control` and verify `status` is
-   `closed` so all devices are cut off immediately.
-2. Enter offline maintenance (`/data/control/offline`, `sync -f /data/control`,
-   redeploy, wait for the previous deployment to show `REMOVED`, confirm
-   `/run/hub/offline` and `closed`).
-3. Preserve `/data/live/hub.sqlite` outside the served path via SQLite
-   `.backup` as evidence, then remove `/data/live/hub.sqlite` and any `-wal` or
-   `-shm` sidecars so the server starts with a fresh, empty database.
-4. Remove `/data/control/offline`, sync `/data/control`, redeploy, and verify
-   `closed` mode and an empty database (`0` collections).
-5. With founder authorization, run `newt-hub control open /data/control`,
-   Forget the old collection on each remaining honest reader, re-enroll them
-   with fresh `add-a-newt` setup files starting with the new main Newt, and
-   then run `newt-hub control pause-enrollment /data/control`.
+File-free enrollment is off by default. Set `HUB_ENROLLMENT_CAPACITY` in the
+server's environment (with Compose, in the [override](#compose-override)) to
+the number of collections the Hub may hold (`0` admits no new ones) and
+recreate the container (`docker compose up -d`). Remove it to turn enrollment off again. The count includes retired
+collections. While enrollment is off, full, paused or `closed`, the endpoint
+answers HTTP 503 with CBOR `[1]` (full) or `[2]` (off or paused).
+`pause-enrollment` also pauses pairing codes; a reader can still cancel its
+own pending pairing. Before you enable it on a Hub that anyone on the internet can reach,
+put a request rate limit in front of `/v1/`.
 
-## Probe, logs and spending
+`--max-records` (default 4,096; with Compose, set it in the
+[override](#compose-override)) caps the live records in each collection.
+Lowering it only limits new records. Existing records stay readable and
+updatable.
+
+Each device grant has a budget of 1,024 challenges that refills at four per
+second. A depleted grant gets HTTP 503 with a `grant_rate_limited` event, and
+its outstanding challenge stays valid. Budgets start full after a restart.
+
+## Retire a lost or stolen device
+
+These steps need [operator controls](#operator-controls).
+
+Retire one device's grant without taking the Hub offline. First list the
+devices that are not yet retired, to find the 64-hex collection ID and 32-hex
+device ID:
+
+```sh
+docker compose exec -T hub sqlite3 -batch -bail -readonly /data/hub.sqlite \
+  'SELECT lower(hex(collection)), lower(hex(scope)) FROM grants g
+   WHERE expires IS NULL AND NOT EXISTS (SELECT 1 FROM retired_devices r
+   WHERE r.collection = g.collection AND r.device = g.scope);'
+docker compose exec hub newt-hub control retire <collection-hex> <device-hex> \
+  /data/hub.sqlite /data/control
+```
+
+`retire` takes the control directory's lock, so in-flight work finishes
+first. It requires the current schema and never creates or migrates the
+database. It refuses an unknown collection or device and the collection's
+main Newt (its authority), and changes nothing when it refuses. Running it
+again for the same device is safe. Once it prints `retired`, the Hub refuses
+that device's grant with HTTP 403, including challenges issued earlier, and
+refuses to enroll the same device ID again. The rest of the collection keeps
+syncing with its current key. If a cutover is already fenced, the main Newt
+can sign `cutover/abort` first; the device stays retired.
+
+When the main Newt is lost, retire its whole collection:
+
+```sh
+docker compose exec hub newt-hub control retire-collection <collection-hex> \
+  /data/hub.sqlite /data/control
+```
+
+This retires every device in the collection, fences it, and clears its
+cutover, invites and pairing. Every route for that collection then returns
+HTTP 403; other collections keep syncing. The collection stays retired, so
+its grants and ID can't come back. Each remaining reader forgets it and
+enrolls in a fresh collection.
+
+To wipe a Hub that holds one collection, for example after an incident:
+
+1. Run `suspend-sync` and check that `status` is `closed`.
+2. Stop the Hub and keep a copy of the database as evidence:
+
+   ```sh
+   docker compose stop hub
+   docker compose run --rm --no-deps --entrypoint sqlite3 hub -batch -bail \
+     /data/hub.sqlite '.backup /data/evidence.sqlite'
+   docker compose run --rm --no-deps --entrypoint rm hub -f \
+     /data/hub.sqlite /data/hub.sqlite-wal /data/hub.sqlite-shm \
+     /data/control/restored-closed
+   ```
+
+   The last path is the [restore](#restore) latch, if any, which belongs to
+   the database you removed. Move `evidence.sqlite` off the volume when you
+   are done with it.
+3. Run `docker compose up -d`. The Hub starts closed with an empty database.
+4. Run `open`, forget the old collection on each reader, enroll the main Newt
+   first with a new setup file, then the others, and run `pause-enrollment`.
+
+## Backups
+
+Back up with SQLite's online backup, which includes the WAL, and encrypt the
+copy with [age](https://age-encryption.org/). Make the age identity on a
+trusted machine and keep it, with a second copy, away from the Hub. The Hub
+only needs the public recipient that `age-keygen -y` prints.
+
+```sh
+export HUB_BACKUP_RECIPIENT=age1...
+docker compose exec -T hub sqlite3 -batch -bail -readonly -cmd '.timeout 5000' \
+  /data/hub.sqlite '.backup /tmp/backup.sqlite'
+docker compose exec -T hub sqlite3 -batch -bail -readonly /tmp/backup.sqlite 'PRAGMA quick_check;'
+docker compose exec -T hub age -r "$HUB_BACKUP_RECIPIENT" \
+  -o /tmp/backup.sqlite.age /tmp/backup.sqlite
+docker compose cp hub:/tmp/backup.sqlite.age "hub-$(date -u +%F).sqlite.age"
+docker compose exec -T hub rm /tmp/backup.sqlite /tmp/backup.sqlite.age
+sha256sum "hub-$(date -u +%F).sqlite.age"
+```
+
+`quick_check` must print `ok`. Store the copy and its SHA-256 off the host.
+The backup holds the database only. TLS keys, the control directory and the
+age identity stay outside it.
+
+## Restore
+
+A restore brings back the state at the snapshot. Writes since then are lost,
+and the snapshot can revive what readers have since changed or removed, such
+as retired devices. The Hub keeps restored data closed: reopening needs the
+separately retained suppression evidence in
+[SPEC-REF-1](PROTOCOL.md#spec-ref-1--storage-and-supervised-restore), which
+this release doesn't keep. Reading positions stay on each reader, so the way
+back to service is a fresh database (see the wipe steps above) and new
+enrollments.
+
+Restore to inspect a snapshot, keep evidence, or rehearse with synthetic
+data. Never restore as a routine rollback. The steps below need
+[operator controls](#operator-controls).
+
+1. On a trusted machine with `age` and `sqlite3`, decrypt and check the copy.
+   Compare the backup's SHA-256 with the one you stored first.
+
+   ```sh
+   umask 077
+   age -d -i /path/to/age-identity -o restored.sqlite hub-YYYY-MM-DD.sqlite.age
+   sqlite3 -batch -bail -readonly restored.sqlite 'PRAGMA integrity_check;'
+   sqlite3 -batch -bail -readonly restored.sqlite 'PRAGMA application_id;'
+   sqlite3 -batch -bail -readonly restored.sqlite 'SELECT origin FROM hub;'
+   ```
+
+   Expect `ok`, `1313363266` and your `HUB_ORIGIN`.
+2. Latch the Hub closed, stop it, and keep the current database:
+
+   ```sh
+   docker compose exec hub newt-hub control mark-restored-closed /data/control
+   docker compose stop hub
+   docker compose run --rm --no-deps --entrypoint sqlite3 hub -batch -bail \
+     /data/hub.sqlite '.backup /data/pre-restore.sqlite'
+   ```
+
+   `mark-restored-closed` sets `closed` and writes
+   `/data/control/restored-closed`. While that file exists, `resume-sync` and
+   `open` fail with permission denied, and the Hub stays closed even if the
+   mode file is overwritten.
+3. Copy the checked file in and restore it:
+
+   ```sh
+   docker compose run --rm --no-deps -T --entrypoint sh hub \
+     -c 'umask 077; cat > /data/verified.sqlite' < restored.sqlite
+   docker compose run --rm --no-deps --entrypoint sqlite3 hub -batch -bail \
+     /data/hub.sqlite 'PRAGMA synchronous=FULL;' '.restore /data/verified.sqlite' \
+     'PRAGMA integrity_check;'
+   docker compose run --rm --no-deps --entrypoint rm hub /data/verified.sqlite
+   docker compose up -d
+   ```
+
+   Require `ok`, then check that `status` prints `closed`.
+
+## Updates and rollback
+
+Before an update, take a backup and check it. Then check out the reviewed
+commit and run `docker compose up -d --build`. A newer build migrates the
+database forward when it starts. `PRAGMA user_version` shows the schema
+version.
+
+- **Same schema:** check out the previous known-good commit and run
+  `docker compose up -d --build` on the same volume.
+- **Schema v8 to v6:** follow the [offline rollback procedure](../deploy/ROLLBACK.md).
+- **Other schema changes:** fix forward. An older build refuses a newer
+  schema without changing it.
+
+After any update or rollback, check the mode, HTTPS and a signed sync.
+
+## Health checks and logs
+
+The `synthetic-probe` example checks a running Hub from outside with `curl`.
+Pass a CA PEM that you verified separately for that endpoint. It requires
+TLS 1.2 with hostname checks against that CA only, and follows no redirects.
 
 ```sh
 cargo run --locked -p newt-hub-server --example synthetic-probe -- \
-  tls https://hub.example.com /path/to/approved-edge-ca.pem
+  tls https://hub.example.com:8443 /path/to/ca.pem
 cargo run --locked -p newt-hub-server --example synthetic-probe -- \
-  sync https://hub.example.com /path/to/approved-edge-ca.pem
+  sync https://hub.example.com:8443 /path/to/ca.pem
 ```
 
-Use a separately verified CA PEM for the endpoint under test. The probe
-requires TLS 1.2 with hostname verification and only that CA set, with no
-redirects. For the Cloudflare edge, use the self-signed roots that anchor
-the served chains (in December 2026, GTS Root R1 and R4) from a trusted
-root store and compare their public keys with a second store. Update the
-set when Cloudflare changes the issuing CA. The TLS mode expects the origin's 400 on an empty challenge. The
-sync mode writes one encrypted synthetic position and verifies its signed
-read-back using only the deterministic one-reader `dev-seed` collection. Use it on the disposable synthetic dataset
-before founder use, or on an isolated authorized staging run. The single
-private-enrollment store cannot host both populations. In the live founder
-dataset, use the TLS probe and aggregate sync outcomes. When the switch is
-closed, confirm the 503 and the application `fenced` event separately.
+`tls` expects the Hub's HTTP 400 for an empty challenge. `sync` writes one
+encrypted synthetic position and verifies its signed read-back. It needs
+the one-reader `dev-seed` collection, so use it only on a synthetic database.
+On a Hub with real readers, use `tls`. When the Hub is closed, expect 503 and
+a `fenced` event.
 
-Run the probe after a deployment, TLS change or recovery and during the
-Lead's routine checks. Hand off exceptions to the backup operator in the
-existing private channel. Confirm each UTC day has a `backup_ok` (recording the `object` key and
-ciphertext `sha256`) and a matching object; page the Lead for a missing copy, a
-`backup_exists` without an earlier `backup_ok`, or a failure. Check both services'
-CPU, RAM and egress and the SQLite volume's disk usage
-(`railway metrics --all --since 1d`; add `--raw` for the series). Measure
-volume use with `df` over Railway SSH, since the volume metric lags. Review workspace
-month-to-date and projected compute against the $5 credit and $10 hard cap,
-including the connector's share. Check disk at 50% and 75% and investigate
-persistent CPU/RAM spikes, more 503s or rising egress. Route built-in alerts
-where available and use the existing Lead check for metrics without a Hobby
-alert. Review R2 account storage and Class A usage alongside N2; investigate
-at 5 GB or 500,000 Class A operations. Avoid capacity decisions from the
-synthetic run alone.
+The server writes one JSON event per request to stdout: a timestamp, a
+server-generated request ID, the route class, HTTP status, duration, byte
+counts, a coarse failure class and the record outcome (`found`, `absent`,
+`conflict`, `committed` or `receipt_replayed`). A failed transaction never
+logs `committed`; a full queue logs `overloaded`. The app never logs client
+IP addresses or request contents.
 
-The app emits timestamp, a server-generated request ID, route class, HTTP
-status, duration, byte counts, coarse failure class, and record outcome. Raw
-client IP addresses are omitted from application logs across all routes. Byte
-counts are null when unavailable. Record outcomes come from the authorized
-operation, including `found`, `absent`, `conflict`, `committed` and
-`receipt_replayed`. A failed transaction never emits `committed`. Queue
-saturation reports `overloaded`. Rate-limit blocks at Cloudflare never enter
-the app.
+Device attribution is off by default. To turn it on, set
+`HUB_LOG_DEVICE_KEY` to a dedicated random key (`openssl rand -hex 32`). The
+Hub then logs a pseudonym for each device that changes every UTC day. Never
+reuse a protocol, device or backup key for it, and keep it out of source
+control. Choose the access and retention of your own log sink.
 
-The optional `HUB_LOG_DEVICE_KEY` is a dedicated, deployment-specific
-32-byte random key encoded as 64 hexadecimal characters. Generate it with
-`openssl rand -hex 32` and store it as a secret in the deployment environment.
-Do not reuse a protocol, device, recovery, or backup key. When present, the
-app logs a UTC-day-scoped pseudonym after device proof and access validation.
-The raw routing ID, reading record and secret are never emitted. Without the
-key the app omits device attribution. Keep the same key across ordinary
-replica restarts, and use different keys for synthetic and live environments.
+Watch disk use on the volume, and the rate of 503s.
 
-Use the official service's existing restricted Railway logs, with seven days
-of routine retention. Limit access to authorized operators for support and
-security. Separate logs from SQLite backups and reading insights. Any
-justified security-case export has restricted access, an owner and an expiry.
-Self-hosters choose their own stdout sink, access and retention.
+## Default entrypoint
 
-The app trusts the configured forwarding header only when the socket peer
-matches a DNS address of the connector in the isolated Railway environment, and
-uses it solely for in-memory admission and rate limiting (never serialized to
-application logs). A fresh lookup covers connector redeploys. Exercise
-protected-field canaries and confirm this peer match before a managed rollout.
+`deploy/start-hub.sh` runs the Hub behind a trusted proxy and adds a daily
+backup. It requires the `/data` mount, and:
 
-## Rollback
+| Variable | Purpose |
+|---|---|
+| `HUB_ORIGIN` | The public HTTPS origin. |
+| `HUB_DATASET` | `live` or `synthetic`. Each has its own database, `/data/<dataset>/hub.sqlite`. |
+| `HUB_TLS_CERT_PEM`, `HUB_TLS_KEY_PEM` | The listener's chain and key, as PEM text. |
+| `HUB_TUNNEL_HOST` | The connector's host name. The Hub trusts `CF-Connecting-IP` only from that host's addresses and uses it only in memory for rate limits. |
+| `HUB_BACKUP_RECIPIENT` | The age recipient for backups. |
+| `HUB_R2_ACCOUNT`, `HUB_R2_BUCKET`, `HUB_R2_ACCESS_KEY_ID`, `HUB_R2_SECRET_ACCESS_KEY` | The R2 bucket and an S3 token limited to it. Only the backup process gets the token. |
+| `HUB_MAX_RECORDS`, `HUB_ENROLLMENT_CAPACITY`, `HUB_LOG_DEVICE_KEY` | Optional; see above. |
 
-Suspend sync and verify it stopped. Save the current deployment ID and
-capture a verified database-only copy if the storage is readable. Select
-the previous known-good, control-aware deployment in Railway and roll back
-the app image with the current compatible configuration. Preserve the
-volume and the current database. If the earlier image cannot read the schema
-or honor the fence, keep service offline. For SQLite v8 to v6, use the
-[offline rollback procedure](../deploy/ROLLBACK.md). For other incompatible
-schemas, prepare a forward correction. Verify the mode, HTTPS and DB startup.
-Test with synthetic data, then restore only the authorized service mode.
-Escalate if any recovery evidence is uncertain.
+The control directory is `/data/control`, and a new one starts closed. Every
+15 minutes, once the database holds a collection, the backup process takes
+the day's snapshot, checks it, encrypts it, and uploads
+`backups/<dataset>/YYYY-MM-DD.sqlite.age` only if that object doesn't exist
+yet. It logs `backup_ok` with the object and its SHA-256, or
+`backup_exists` when the day's object is already there. Each object is at
+most 64 MiB. Expire old objects with a bucket lifecycle rule.
 
-## Backup and offline restore
-
-The server container checks every 15 minutes for the current UTC day's
-snapshot once the database contains an enrollment. It uses SQLite's online backup API via `.backup`, confirms
-`quick_check`, encrypts to the offline age recipient, and creates the object only when
-that key is absent, logging `backup_ok` with the uploaded `object` key and
-ciphertext `sha256`. A retry after loss of the local completion stamp preserves
-the day's existing copy and logs `backup_exists` with the `object` key (never a
-new digest). It uploads one independent object
-per UTC day per dataset under `backups/<dataset>/YYYY-MM-DD.sqlite.age`.
-The 64 MiB limit per object bounds the two daily streams to about 4 GiB
-over 30 days. Watch growth well before the per-object limit. The Railway
-volume, operator mode, TLS keys and any future suppression ledger are outside
-the backup boundary. Keep Railway volume snapshots disabled. A volume restore
-would roll back the maintenance mode together with the database.
-
-On a trusted restoration workstation, use scoped read-only S3 credentials
-in the environment for the download
-and the founder's independently held decryption identity. The script
-sends the `x-amz-content-sha256` header that R2 requires, so the drill
-also works with bookworm's curl 7.88.1 in the Hub image. The restored
-database goes in a restricted directory. Use the key corresponding to the
-snapshot, including after rotation.
+To check a backup, run the drill on a trusted machine with a read-only token
+for the bucket in the same `HUB_R2_*` variables. Pass the SHA-256 from the
+`backup_ok` event; age doesn't authenticate the sender, so the digest is what
+ties the file to your Hub.
 
 ```sh
 umask 077
 export HUB_ORIGIN=https://hub.example.com
-deploy/backup.sh drill backups/synthetic/YYYY-MM-DD.sqlite.age \
-  /path/to/age-identity /private/drill/new-hub.sqlite \
-  <expected-sha256>
+deploy/backup.sh drill backups/live/YYYY-MM-DD.sqlite.age \
+  /path/to/age-identity /private/drill/hub.sqlite <expected-sha256>
 ```
 
-Because age encrypts to a public recipient without authenticating the sender,
-pass the exact ciphertext `sha256` from the `backup_ok` log event for the
-expected deployment and backup run. Note that `backup_exists` (HTTP 412 under
-`If-None-Match: *`) confirms that the current UTC day's object was already
-present and preserved, not that a fresh snapshot was uploaded; verify fresh
-backup generation either on a new UTC day (observing a new `backup_ok` event
-with `object` and `sha256`) or against a clean disposable synthetic prefix
-without relaxing `If-None-Match: *`. The drill refuses any downloaded object
-whose SHA-256 differs from `<expected-sha256>` before decrypting, then
-verifies age decryption, SQLite integrity, Hub application ID and origin
-binding before publishing a new output file. For `backups/live/*`, the drill
-also writes a sibling `<output>.restored-closed` (`0600`) marker alongside the
-decrypted file. A digest mismatch, wrong key, wrong origin, corrupt input or
-existing destination fails. Measure elapsed time and check the snapshot date.
-Keep controlled temporary artifacts only for the drill. Keep the decryption
-identity off Railway.
+The drill refuses a digest mismatch, a wrong key, a wrong origin, a corrupt
+file or an existing output. For a `live` object it also writes
+`<output>.restored-closed`, a reminder that the copy must stay closed.
 
-Use the following offline procedure to install an already verified synthetic
-copy. For a live incident, the Lead can use step 1 to keep the original
-service offline and the drill above to prepare a copy for the founder.
+To restore a drilled copy into this setup, with the same limits as
+[Restore](#restore):
 
-1. Suspend sync. On Railway SSH create `/data/control/offline` and run
-   `sync -f /data/control`. Redeploy the same known-good image. It starts
-   only the maintenance shell container. Wait until the previous deployment
-   shows `REMOVED`, because Railway SSH can still reach the old instance
-   during rollout. SSH into the new deployment
-   instance and verify `test -f /run/hub/offline` and a `closed` mode.
-   Preserve the existing files and WAL as evidence outside the served
-   path. Check available volume space before making copies.
-2. Get the private deployment **instance** ID from Railway and transfer the
-   candidate using `scp <candidate> <instance-id>@ssh.railway.com:/data/control/verified.sqlite`
-   with the registered SSH key. Verify the candidate's SHA-256 from both
-   ends. Railway SSH also forwards stdin, so a small candidate can be sent
-   without the instance ID:
-   `base64 -w0 <candidate> | railway ssh --service hub-server -- sh -c 'umask 077; base64 -d > /data/control/verified.sqlite && sha256sum /data/control/verified.sqlite'`. Run as the Hub operator on Railway. The path to restore is
-   `/data/synthetic/hub.sqlite`. Check that `HUB_DATASET` is `synthetic`
-   before continuing.
-3. Save a pre-restore copy if readable. With the app offline, run these
-   commands for the synthetic dataset. The SQLite backup API handles the
-   WAL.
+1. Run `newt-hub control mark-restored-closed /data/control`. Do this for
+   every live restore, before the copy reaches `/data`.
+2. Enter [offline maintenance](#offline-maintenance).
+3. Transfer the drilled file to `/data/control/verified.sqlite` and check its
+   SHA-256 on both ends. Then, in the maintenance shell:
 
    ```sh
-   test "${HUB_DATASET:-}" = synthetic &&
-     test -f /run/hub/offline &&
-     test "$(newt-hub control status /data/control)" = closed &&
-     sqlite3 -batch -bail /data/synthetic/hub.sqlite \
-       'PRAGMA synchronous=FULL;' '.restore /data/control/verified.sqlite' \
-       'PRAGMA integrity_check;'
+   sqlite3 -batch -bail /data/<dataset>/hub.sqlite '.backup /data/control/pre-restore.sqlite'
+   sqlite3 -batch -bail /data/<dataset>/hub.sqlite \
+     'PRAGMA synchronous=FULL;' '.restore /data/control/verified.sqlite' \
+     'PRAGMA integrity_check;'
+   rm /data/control/verified.sqlite
    ```
 
-   Require `ok`. Remove the transferred candidate after verification. For a
-   fresh synthetic seed, use the same procedure with a new local
-   `dev-seed --readers 1` DB bound to the target HTTPS origin.
-4. In a synthetic drill, remove `/data/control/offline`, sync the directory
-   and redeploy. Verify closed mode on boot, run `resume-sync`, then run the
-   signed probe and verify the expected synthetic position. Suspend if either
-   check fails.
-5. Keep restored live data closed. Before placing any restored live snapshot
-   under `/data`, run `newt-hub control mark-restored-closed /data/control`
-   (which persists `/data/control/restored-closed` alongside `closed` mode).
-   While `/data/control/restored-closed` is present, `deploy/start-hub.sh`
-   keeps a `HUB_DATASET=live` container in offline maintenance, `newt-hub`
-   refuses `resume-sync` and `open`, and the control fence stays `closed` even
-   if `mode` is overwritten. Live reopening requires the independently
-   retained suppression evidence in [SPEC-REF-1](PROTOCOL.md#spec-ref-1--storage-and-supervised-restore),
-   which this deployment profile does not provide. The founder decides the
-   next step, such as a fresh live dataset and re-enrollment.
+   Require `ok`.
+4. Leave offline maintenance. A `live` dataset stays in maintenance while
+   `/data/control/restored-closed` exists; a `synthetic` one starts
+   `closed`.
 
-[Railway SSH and file transfers](https://docs.railway.com/cli/ssh) ·
-[Railway logging](https://docs.railway.com/observability/logs) ·
-[Cloudflare R2 limits](https://developers.cloudflare.com/r2/platform/limits/)
+### Offline maintenance
+
+When `/data/control/offline` exists, the container starts no listener and no
+backups; it only waits, so you can work on the volume in a shell. With
+`HUB_DATASET=live`, `/data/control/restored-closed` has the same effect.
+
+1. Run `suspend-sync`, then create the marker and sync it:
+   `touch /data/control/offline && sync -f /data/control`.
+2. Restart the container and make sure the previous one has stopped. Check
+   `test -f /run/hub/offline` and that `status` prints `closed`.
+3. Do the maintenance. To leave, remove the marker, sync the directory,
+   restart, and check the mode.

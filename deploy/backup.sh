@@ -15,7 +15,7 @@ backup_log() {
 }
 
 # Each object is a complete age-encrypted snapshot, so R2 can expire it
-# independently. The only decryption identity lives with the founder.
+# independently. The decryption identity stays offline, never on the Hub.
 r2_object() {
     local object=$1
     shift
