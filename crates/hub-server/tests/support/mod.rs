@@ -155,6 +155,41 @@ pub fn ca_trust(host: &str) -> Vec<u8> {
     bytes
 }
 
+/// A distinct synthetic genesis document keyed by `id`.
+pub fn enrollment_genesis(id: u8) -> Vec<u8> {
+    let mut bytes = fixture("genesis");
+    assert_eq!(&bytes[6..22], &[1; 16]);
+    bytes[6..22].fill(id);
+    bytes
+}
+
+/// A signed `SetupPublicFirst` request bound to `origin`.
+pub fn public_setup_request(origin: &str, grant: u8, genesis: &[u8], key: u8) -> Vec<u8> {
+    let mut payload = [0; 512];
+    let payload =
+        newt_hub_protocol::client::public_setup_payload(&[grant; 16], genesis, &mut payload)
+            .unwrap();
+    let mut proof = [0; 512];
+    let collection = sha256(genesis);
+    let service = newt_hub_protocol::client::Service {
+        origin,
+        grant: &[grant; 16],
+        collection: &collection,
+    };
+    let proof = newt_hub_protocol::client::service_proof(
+        &service,
+        Operation::SetupPublicFirst,
+        &[0; 32],
+        &sha256(payload),
+        &mut proof,
+    )
+    .unwrap();
+    let signature = Key::new(key).sign_prehash(&sha256(proof));
+    newt_hub_protocol::client::public_setup_request(payload, &signature, &mut [0; 1024])
+        .unwrap()
+        .to_vec()
+}
+
 pub struct Scratch(pub PathBuf);
 
 impl Scratch {

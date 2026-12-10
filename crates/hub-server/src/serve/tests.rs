@@ -799,3 +799,147 @@ fn device_pseudonyms_rotate_at_utc_midnight_and_are_scoped() {
         device(collection, reader, day(midnight), Some(&other_origin)),
     );
 }
+
+// When the single worker is busy and all MAX_QUEUED slots are occupied,
+// additional requests are rejected immediately with 503 (Event::Overloaded)
+// without entering the queue, and normal traffic succeeds once the queue
+// drains.
+#[test]
+fn full_worker_queue_returns_503_immediately_and_recovers_after_drain() {
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use hyper::service::Service;
+    use std::sync::mpsc as std_mpsc;
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let (release_tx, release_rx) = std_mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let handled = Arc::new(AtomicUsize::new(0));
+    let handled_in_worker = Arc::clone(&handled);
+
+    let (queue, worker, worker_stopped) = start_worker(None, move |job, _| {
+        let count = handled_in_worker.fetch_add(1, Ordering::SeqCst);
+        if count == 0 {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+        }
+        JobResult::Hub(Ok(job.body.to_vec()))
+    })
+    .unwrap();
+
+    let send_challenge = |router: Router, payload: Vec<u8>| async move {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/challenge")
+            .header(header::CONTENT_TYPE, "application/cbor")
+            .body(Body::from(payload))
+            .unwrap();
+        let response = TowerToHyperService::new(router)
+            .call(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let metrics = response
+            .extensions()
+            .get::<RequestMetrics>()
+            .copied()
+            .expect("route must attach RequestMetrics");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, metrics, body)
+    };
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let routes = Routes {
+                queue: queue.clone(),
+                body: Duration::from_secs(5),
+            };
+            let router = app(routes);
+
+            // 1. Occupy the single worker thread and wait until it blocks.
+            let blocking = tokio::spawn(send_challenge(router.clone(), vec![0xf6, 0x00]));
+            timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("worker must start handling the blocking request")
+                .unwrap();
+
+            // 2. Fill every slot of the bounded worker queue (MAX_QUEUED).
+            let mut queued = Vec::with_capacity(MAX_QUEUED);
+            for idx in 1..=MAX_QUEUED {
+                let payload = vec![0xf6, idx as u8];
+                queued.push((
+                    payload.clone(),
+                    tokio::spawn(send_challenge(router.clone(), payload)),
+                ));
+            }
+            timeout(Duration::from_secs(5), async {
+                while queue.capacity() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("bounded worker queue must fill to MAX_QUEUED");
+            assert_eq!(queue.capacity(), 0);
+            assert_eq!(handled.load(Ordering::SeqCst), 1);
+
+            // 3. While saturated, extra requests fail immediately with 503 and
+            //    Event::Overloaded without queuing or touching the worker.
+            for overflow_tag in [0xfe_u8, 0xff_u8] {
+                let (status, metrics, body) = timeout(
+                    Duration::from_secs(2),
+                    send_challenge(router.clone(), vec![0xf6, overflow_tag]),
+                )
+                .await
+                .expect("saturated queue must reject immediately without waiting");
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert!(body.is_empty(), "503 overload reply must have empty body");
+                assert!(matches!(metrics.event, Some(Event::Overloaded)));
+            }
+            assert_eq!(handled.load(Ordering::SeqCst), 1);
+
+            // 4. Release the blocked worker; every admitted request completes.
+            release_tx.send(()).unwrap();
+            let (status, _, body) = timeout(Duration::from_secs(5), blocking)
+                .await
+                .expect("blocking request must complete after release")
+                .unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body.as_ref(), &[0xf6, 0x00]);
+            for (expected, task) in queued {
+                let (status, _, body) = timeout(Duration::from_secs(5), task)
+                    .await
+                    .expect("queued request must drain after release")
+                    .unwrap();
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(body.as_ref(), expected.as_slice());
+            }
+            assert_eq!(handled.load(Ordering::SeqCst), 1 + MAX_QUEUED);
+            assert_eq!(queue.capacity(), MAX_QUEUED);
+
+            // 5. After draining, new normal requests succeed.
+            let (status, _, body) = timeout(
+                Duration::from_secs(5),
+                send_challenge(router.clone(), vec![0xf6, 0xaa]),
+            )
+            .await
+            .expect("post-drain request must succeed");
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body.as_ref(), &[0xf6, 0xaa]);
+            assert_eq!(handled.load(Ordering::SeqCst), 2 + MAX_QUEUED);
+
+            drop(router);
+            drop(queue);
+            timeout(Duration::from_secs(5), worker_stopped)
+                .await
+                .expect("worker must stop once all senders drop")
+                .unwrap_err();
+        });
+
+    worker.join().unwrap();
+}
