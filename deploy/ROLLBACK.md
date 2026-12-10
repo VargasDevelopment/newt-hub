@@ -5,19 +5,23 @@
    their saved positions through the v6 binary after downgrade.
 2. Pause enrollment and let outstanding pairing attempts expire. Run
    `newt-hub control suspend-sync /data/control` and verify mode is `closed`.
-   For Railway, follow the maintenance entry procedure in
-   [Backup and offline restore](../docs/HUB-OPERATIONS.md#backup-and-offline-restore).
-   Persist `/data/control/offline`, redeploy the v8 image, wait for the previous
-   deployment to show `REMOVED`, and verify `/run/hub/offline` in the maintenance
-   container. This stops both the listener and backup scheduler. Take a
-   verified backup of the current database. Check the mounted dataset and
-   database path before continuing.
-3. From the offline maintenance shell, run the v8 binary against the existing
-   database. For example, on the synthetic dataset:
+   Take a [backup](../docs/HUB-OPERATIONS.md#backups) and check it. Then stop
+   the listener so nothing else opens the database:
+   - With Compose, run `docker compose stop hub`.
+   - With the image's default entrypoint, enter
+     [offline maintenance](../docs/HUB-OPERATIONS.md#offline-maintenance),
+     which stops both the listener and the backup scheduler.
+
+   Check the database path before continuing.
+3. Run the v8 binary against the existing database. With Compose:
 
    ```sh
-   newt-hub downgrade-v6 /data/synthetic/hub.sqlite
+   docker compose run --rm --no-deps --entrypoint newt-hub hub \
+     downgrade-v6 /data/hub.sqlite
    ```
+
+   From the offline maintenance shell, run
+   `newt-hub downgrade-v6 /data/<dataset>/hub.sqlite`.
 
    The command requires exclusive SQLite access and refuses an unexpected
    version, schema, rollback journal or failed integrity check. Active file-free
@@ -27,12 +31,13 @@
    manifest. On failure,
    keep the Hub offline and investigate. Keep the database and any SQLite
    sidecars together on the same volume. SQLite may have committed changes in the WAL.
-4. Deploy the approved v6 image on the same volume with the offline marker
-   still present. Confirm that the v8 deployment is removed and the v6
-   deployment is in maintenance. Remove `/data/control/offline`, sync the
-   control directory, and redeploy v6. Verify SQLite version and integrity
-   and confirm the Hub starts in `closed` mode. When authorized, run
-   `newt-hub control resume-sync /data/control` and verify signed Sync reads
-   and backup operation before reopening enrollment. Existing device grants and
-   records survive. Readers must open a fresh pairing code after upgrading to
-   v8 again.
+4. Start the v6 build on the same volume. With Compose, check out the v6
+   commit and run `docker compose up -d --build`. With the default
+   entrypoint, deploy the v6 image with the offline marker still present,
+   confirm that no v8 container still runs, then remove
+   `/data/control/offline`, sync the control directory, and restart. Verify
+   the SQLite version and integrity and confirm the Hub starts in `closed`
+   mode. Then run `newt-hub control resume-sync /data/control` and verify
+   signed sync and backups before reopening enrollment. Existing device
+   grants and records survive. Readers must open a fresh pairing code after
+   upgrading to v8 again.
