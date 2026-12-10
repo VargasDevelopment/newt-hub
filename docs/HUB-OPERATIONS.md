@@ -31,6 +31,15 @@ Serve the full chain, leaf first. A setup file pins the public key of the
 Hub's leaf certificate, so renew the certificate with the same key pair.
 A reader that was set up with the old key refuses a new one.
 
+The server's TLS listener uses `rustls` with `aws-lc-rs`, supporting hybrid
+post-quantum `X25519MLKEM768` key exchange for PQ-capable TLS 1.3 clients
+(with `X25519MLKEM768` prioritized in its provider) while remaining
+compatible with classical TLS 1.3 and TLS 1.2 clients. This protects TLS 1.3
+connections that negotiate `X25519MLKEM768` against passive harvest-now,
+decrypt-later collection on that hop; it does not make classical TLS 1.2
+client connections or v1 application-layer asymmetric keys and signatures
+post-quantum.
+
 ## Storage
 
 The Hub keeps everything in one SQLite database (WAL, `synchronous=FULL`)
@@ -207,12 +216,19 @@ To wipe a Hub that holds one collection, for example after an incident:
 ## Backups
 
 Back up with SQLite's online backup, which includes the WAL, and encrypt the
-copy with [age](https://age-encryption.org/). Make the age identity on a
-trusted machine and keep it, with a second copy, away from the Hub. The Hub
-only needs the public recipient that `age-keygen -y` prints.
+copy with [age](https://age-encryption.org/). The container image ships pinned
+`age` `v1.4.0`, which supports both post-quantum hybrid (`age1pq1...`,
+`mlkem768x25519`) and classical X25519 (`age1...`) recipients.
+
+For new deployments, generate a post-quantum hybrid `age` identity (`age1pq1...`)
+on a trusted machine running `age >= v1.4.0` (`age-keygen -pq -o <identity>`,
+the default in `v1.4.0`) and keep it, with an independent recovery copy, away
+from the Hub. The Hub only needs the public recipient that `age-keygen -y`
+prints. Offline machines that decrypt `age1pq1...` backups also need
+`age >= v1.4.0`.
 
 ```sh
-export HUB_BACKUP_RECIPIENT=age1...
+export HUB_BACKUP_RECIPIENT=age1pq1...
 docker compose exec -T hub sqlite3 -batch -bail -readonly -cmd '.timeout 5000' \
   /data/hub.sqlite '.backup /tmp/backup.sqlite'
 docker compose exec -T hub sqlite3 -batch -bail -readonly /tmp/backup.sqlite 'PRAGMA quick_check;'
@@ -226,6 +242,23 @@ sha256sum "hub-$(date -u +%F).sqlite.age"
 `quick_check` must print `ok`. Store the copy and its SHA-256 off the host.
 The backup holds the database only. TLS keys, the control directory and the
 age identity stay outside it.
+
+To rotate an existing deployment from a classical `age1...` recipient to a
+post-quantum hybrid `age1pq1...` recipient without interrupting backups:
+
+1. Upgrade offline restore workstations to `age >= v1.4.0` first and confirm
+   they can decrypt an existing classical backup.
+2. Generate the new `age1pq1...` identity offline and retain both the old
+   classical identity and the new hybrid identity while older classical
+   snapshots remain within your retention window.
+3. Update `HUB_BACKUP_RECIPIENT` to the new `age1pq1...` public recipient and
+   restart the Hub.
+4. Confirm the next new daily snapshot uses a `-> mlkem768x25519` header stanza
+   and passes a restore drill with the new identity.
+5. Retire the old classical identity only after all previously created
+   classical snapshots have expired or been explicitly deleted. Rotating the
+   recipient protects future backups only; previously stored classical
+   snapshots remain classically encrypted until they age out or are purged.
 
 ## Restore
 
@@ -342,9 +375,20 @@ backup. It requires the `/data` mount, and:
 | `HUB_DATASET` | `live` or `synthetic`. Each has its own database, `/data/<dataset>/hub.sqlite`. |
 | `HUB_TLS_CERT_PEM`, `HUB_TLS_KEY_PEM` | The listener's chain and key, as PEM text. |
 | `HUB_TUNNEL_HOST` | The connector's host name. The Hub trusts `CF-Connecting-IP` only from that host's addresses and uses it only in memory for rate limits. |
-| `HUB_BACKUP_RECIPIENT` | The age recipient for backups. |
+| `HUB_BACKUP_RECIPIENT` | The age recipient for backups (`age1pq1...` recommended; classical `age1...` also accepted during rotation). |
 | `HUB_R2_ACCOUNT`, `HUB_R2_BUCKET`, `HUB_R2_ACCESS_KEY_ID`, `HUB_R2_SECRET_ACCESS_KEY` | The R2 bucket and an S3 token limited to it. Only the backup process gets the token. |
 | `HUB_MAX_RECORDS`, `HUB_ENROLLMENT_CAPACITY`, `HUB_LOG_DEVICE_KEY` | Optional; see above. |
+
+The optional Cloudflare Tunnel connector image (`deploy/tunnel/`) pins
+`cloudflared 2026.11.2`, which attempts hybrid post-quantum `X25519MLKEM768`
+key exchange to the edge by default and falls back to classical if the egress
+path interferes. Set `TUNNEL_POST_QUANTUM=true` on the connector to pass
+`--post-quantum` and require post-quantum key exchange without classical
+fallback (`false` or unset keeps the default; any other value exits nonzero).
+Verify `TUNNEL_POST_QUANTUM=true` in a staging environment on your target host
+network before enforcing it in production. Connector post-quantum mode covers
+only the tunnel hop between `cloudflared` and the edge, not classical TLS 1.2
+client connections to the edge.
 
 The control directory is `/data/control`, and a new one starts closed. Every
 15 minutes, once the database holds a collection, the backup process takes

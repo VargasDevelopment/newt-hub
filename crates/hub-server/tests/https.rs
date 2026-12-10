@@ -808,3 +808,75 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
         })
         .unwrap();
 }
+
+#[test]
+fn https_negotiates_x25519mlkem768_and_interoperates_with_classical_tls() {
+    use tokio_rustls::rustls::{
+        DEFAULT_VERSIONS, NamedGroup, ProtocolVersion, SupportedProtocolVersion,
+        crypto::{CryptoProvider, aws_lc_rs},
+        version::{TLS12, TLS13},
+    };
+
+    assert_eq!(
+        aws_lc_rs::default_provider()
+            .kx_groups
+            .first()
+            .map(|group| group.name()),
+        Some(NamedGroup::X25519MLKEM768),
+        "default aws-lc-rs provider must prioritize X25519MLKEM768"
+    );
+
+    let dir = Scratch::new();
+    let (_, host) = HUB_A;
+    certificates(&dir.0, &[host]);
+    let instance = Instance::start(&config(&dir.0, HUB_A)).unwrap();
+    let address = instance.address();
+    let ca = dir.0.join("ca.pem");
+
+    let negotiate = |provider: CryptoProvider, versions: &[&'static SupportedProtocolVersion]| {
+        let mut net = Https::with_tls(address, host, &ca, provider, versions);
+        let (status, _) = net
+            .send("challenge", &["application/cbor"], Vec::new())
+            .unwrap();
+        let (version, group) = net.negotiated.unwrap();
+        (version, group, status)
+    };
+
+    // Dual-version PQ-capable client negotiates TLS 1.3 with hybrid X25519MLKEM768.
+    assert_eq!(
+        negotiate(aws_lc_rs::default_provider(), DEFAULT_VERSIONS),
+        (
+            ProtocolVersion::TLSv1_3,
+            NamedGroup::X25519MLKEM768,
+            StatusCode::BAD_REQUEST,
+        )
+    );
+
+    // Classical-only TLS 1.3 client still interoperates cleanly.
+    let classical_tls13 = CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1],
+        ..aws_lc_rs::default_provider()
+    };
+    assert_eq!(
+        negotiate(classical_tls13, &[&TLS13]),
+        (
+            ProtocolVersion::TLSv1_3,
+            NamedGroup::X25519,
+            StatusCode::BAD_REQUEST,
+        )
+    );
+
+    // Classical TLS 1.2 client (matching X3 Mbed TLS 3.6.5) still interoperates.
+    let classical_tls12 = CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::SECP256R1, aws_lc_rs::kx_group::X25519],
+        ..aws_lc_rs::default_provider()
+    };
+    assert_eq!(
+        negotiate(classical_tls12, &[&TLS12]),
+        (
+            ProtocolVersion::TLSv1_2,
+            NamedGroup::secp256r1,
+            StatusCode::BAD_REQUEST,
+        )
+    );
+}

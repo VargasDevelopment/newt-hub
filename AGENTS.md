@@ -16,7 +16,7 @@ them even when a change looks too small to need them.
     machine with every authentication, scope and transaction rule; it builds
     only on the host (`client-crypto` plus `host-verify`).
   - `crates/hub-server`: the `newt-hub` binary, a thin HTTPS adapter around
-    `hub` (axum, hyper and rustls with ring), SQLite storage and its
+    `hub` (axum, hyper and rustls with aws-lc-rs), SQLite storage and its
     migrations, the operator control fence and the setup CLI. Examples:
     `dev-seed` and `synthetic-probe`.
   - `deploy/`, `Dockerfile`, `compose.yaml`, `.railway/railway.ts`: the

@@ -46,7 +46,7 @@ use tokio_rustls::{
     TlsAcceptor,
     rustls::{
         ServerConfig,
-        crypto::ring,
+        crypto::aws_lc_rs,
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     },
 };
@@ -291,7 +291,7 @@ pub(crate) fn tls(config: &Config) -> Result<(ServerConfig, hub::Hash), StartErr
     let pin = newt_hub_protocol::crypto::sha256(leaf.subject_public_key_info().as_ref());
     let key = PrivateKeyDer::from_pem_file(&config.private_key)
         .map_err(|error| failed(&config.private_key, &error))?;
-    let mut server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let mut server = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .and_then(|builder| builder.with_no_client_auth().with_single_cert(chain, key))
         .map_err(|error| failed(&config.certificate, &error))?;
