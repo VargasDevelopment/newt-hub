@@ -283,10 +283,11 @@ data. Never restore as a routine rollback. The steps below need
 
 ## Updates and rollback
 
-Before an update, take a backup and check it. Then check out the reviewed
-commit and run `docker compose up -d --build`. A newer build migrates the
-database forward when it starts. `PRAGMA user_version` shows the schema
-version.
+Before an update, take a [backup](#backups) and check it. Use the
+[release guide](RELEASING.md#upgrade-and-rollback) for tagged images. If you
+build from source, check out the reviewed commit and run
+`docker compose up -d --build`. A newer build migrates the database forward
+when it starts. `PRAGMA user_version` shows the schema version.
 
 - **Same schema:** check out the previous known-good commit and run
   `docker compose up -d --build` on the same volume.

@@ -23,6 +23,8 @@ jobs:
       - name: Confirm production commits came through main
         if: github.ref == 'refs/heads/production'
         run: git merge-base --is-ancestor HEAD origin/main
+      - name: Run release workflow tests
+        run: python3 tools/test_release_image.py
       # The verify image runs the quick and tests suites in the pinned
       # toolchain; the suite then checks the runtime and tunnel images.
       - name: Run the gate's quick, tests and container suites
