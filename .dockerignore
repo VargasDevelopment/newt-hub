@@ -9,3 +9,7 @@
 !tools/dev-tls.sh
 !tools/check.py
 !tools/test_check.py
+!tools/rust_source.py
+!tools/rust_health.py
+!tools/rust_health_test.py
+!tools/rust-health-baseline.json

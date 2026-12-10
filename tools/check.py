@@ -2,9 +2,11 @@
 """Run the Newt Hub engineering gate shared by local development and CI.
 
 Suites:
-  quick      formatting, lints, the protocol feature matrix, the embedded
-             no_std/allocator-free build and the production feature guard
-  tests      the full locked workspace test suite
+  quick      formatting, lints, the rust-health code-quality ratchet, the
+             protocol feature matrix, the embedded no_std/allocator-free build
+             and the production feature guard
+  tests      the rust-health self-tests/controls and the full locked workspace
+             test suite
   controls   every mutation control (tools/setup-controls.py and
              tools/test-enrollment-controls.py), timed
   container  the verify and runtime images, Compose persistence, encrypted
@@ -249,6 +251,7 @@ def embedded_controls() -> None:
 
 def quick() -> None:
     run(sys.executable, ROOT / "tools/test_check.py")
+    run(sys.executable, ROOT / "tools/rust_health.py")
     run(*CARGO, "fmt", "--all", "--check")
     run(*CARGO, "clippy", *LOCKED, "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings")
     # Clippy runs the full compiler check, so one pass per set covers both.
@@ -261,6 +264,7 @@ def quick() -> None:
 
 
 def tests() -> None:
+    run(sys.executable, ROOT / "tools/rust_health_test.py")
     run(*CARGO, "test", *LOCKED, "--workspace", "--all-features")
 
 
