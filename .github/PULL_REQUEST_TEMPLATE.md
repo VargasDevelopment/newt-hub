@@ -11,5 +11,5 @@ Closes #
 - Focused checks:
 - [ ] The title is a Conventional Commit; it becomes the squash-merge subject
 - [ ] Safeguard tests added or changed (security bounds, authorization, replay, durability, restore, enrollment gating): each has a negative control
-- [ ] Dependencies unchanged, or the change was agreed first and `docs/NOTICES.txt` is updated
+- [ ] Dependencies unchanged, or the change was agreed first and `docs/NOTICES.txt` and the `external_packages` list in `tools/rust-health-baseline.json` are updated
 - [ ] No secrets, real keys or certificates, real hostnames (use `example.com`), personal paths, or real reader data

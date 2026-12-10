@@ -96,8 +96,8 @@ can be built offline once the approved archives are local.
 
 ```sh
 cargo test --locked --offline --all-features
-cargo +1.93.1 build --locked --offline --release --features client-crypto \
-  --target riscv32imc-unknown-none-elf
+cargo +1.93.1 build --locked --offline --release -p newt-hub-protocol \
+  --features client-crypto --target riscv32imc-unknown-none-elf
 ```
 
 The checked-in wire vectors use CPython 3.14.4, cbor2 6.3.0 and synthetic
