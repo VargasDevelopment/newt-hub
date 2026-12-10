@@ -1,0 +1,272 @@
+{
+  "allowed_crate_edges": [
+    "crates/hub-server -> crates/hub-protocol"
+  ],
+  "external_packages": [
+    "aead 0.6.1 registry+https://github.com/rust-lang/crates.io-index",
+    "aes 0.9.4 registry+https://github.com/rust-lang/crates.io-index",
+    "aes-gcm 0.11.1 registry+https://github.com/rust-lang/crates.io-index",
+    "aes-gcm-siv 0.12.1 registry+https://github.com/rust-lang/crates.io-index",
+    "atomic-waker 1.1.2 registry+https://github.com/rust-lang/crates.io-index",
+    "autocfg 1.5.1 registry+https://github.com/rust-lang/crates.io-index",
+    "axum 0.8.9 registry+https://github.com/rust-lang/crates.io-index",
+    "axum-core 0.5.6 registry+https://github.com/rust-lang/crates.io-index",
+    "base16ct 1.0.0 registry+https://github.com/rust-lang/crates.io-index",
+    "bitflags 2.13.2 registry+https://github.com/rust-lang/crates.io-index",
+    "block-buffer 0.12.1 registry+https://github.com/rust-lang/crates.io-index",
+    "bytes 1.12.2 registry+https://github.com/rust-lang/crates.io-index",
+    "cc 1.12.0 registry+https://github.com/rust-lang/crates.io-index",
+    "cfg-if 1.0.5 registry+https://github.com/rust-lang/crates.io-index",
+    "cipher 0.5.2 registry+https://github.com/rust-lang/crates.io-index",
+    "cmov 0.5.4 registry+https://github.com/rust-lang/crates.io-index",
+    "const-oid 0.10.3 registry+https://github.com/rust-lang/crates.io-index",
+    "cpubits 0.1.1 registry+https://github.com/rust-lang/crates.io-index",
+    "cpufeatures 0.3.1 registry+https://github.com/rust-lang/crates.io-index",
+    "crypto-bigint 0.7.11 registry+https://github.com/rust-lang/crates.io-index",
+    "crypto-common 0.2.2 registry+https://github.com/rust-lang/crates.io-index",
+    "ctr 0.10.1 registry+https://github.com/rust-lang/crates.io-index",
+    "ctutils 0.4.8 registry+https://github.com/rust-lang/crates.io-index",
+    "curve25519-dalek 5.0.0 registry+https://github.com/rust-lang/crates.io-index",
+    "curve25519-dalek-derive 0.1.1 registry+https://github.com/rust-lang/crates.io-index",
+    "der 0.8.3 registry+https://github.com/rust-lang/crates.io-index",
+    "digest 0.11.3 registry+https://github.com/rust-lang/crates.io-index",
+    "ecdsa 0.17.0 registry+https://github.com/rust-lang/crates.io-index",
+    "elliptic-curve 0.14.3 registry+https://github.com/rust-lang/crates.io-index",
+    "fallible-iterator 0.3.0 registry+https://github.com/rust-lang/crates.io-index",
+    "fallible-streaming-iterator 0.1.9 registry+https://github.com/rust-lang/crates.io-index",
+    "ff 0.14.0 registry+https://github.com/rust-lang/crates.io-index",
+    "fiat-crypto 0.3.0 registry+https://github.com/rust-lang/crates.io-index",
+    "find-msvc-tools 0.1.16 registry+https://github.com/rust-lang/crates.io-index",
+    "foldhash 0.2.0 registry+https://github.com/rust-lang/crates.io-index",
+    "futures-core 0.3.34 registry+https://github.com/rust-lang/crates.io-index",
+    "futures-task 0.3.34 registry+https://github.com/rust-lang/crates.io-index",
+    "futures-util 0.3.34 registry+https://github.com/rust-lang/crates.io-index",
+    "getrandom 0.2.17 registry+https://github.com/rust-lang/crates.io-index",
+    "getrandom 0.4.3 registry+https://github.com/rust-lang/crates.io-index",
+    "ghash 0.6.0 registry+https://github.com/rust-lang/crates.io-index",
+    "group 0.14.0 registry+https://github.com/rust-lang/crates.io-index",
+    "hashbrown 0.17.2 registry+https://github.com/rust-lang/crates.io-index",
+    "hashlink 0.12.2 registry+https://github.com/rust-lang/crates.io-index",
+    "hkdf 0.13.0 registry+https://github.com/rust-lang/crates.io-index",
+    "hmac 0.13.0 registry+https://github.com/rust-lang/crates.io-index",
+    "hpke 0.15.1 registry+https://github.com/rust-lang/crates.io-index",
+    "http 1.5.0 registry+https://github.com/rust-lang/crates.io-index",
+    "http-body 1.1.0 registry+https://github.com/rust-lang/crates.io-index",
+    "http-body-util 0.1.5 registry+https://github.com/rust-lang/crates.io-index",
+    "httparse 1.10.1 registry+https://github.com/rust-lang/crates.io-index",
+    "httpdate 1.0.3 registry+https://github.com/rust-lang/crates.io-index",
+    "hybrid-array 0.4.15 registry+https://github.com/rust-lang/crates.io-index",
+    "hyper 1.13.0 registry+https://github.com/rust-lang/crates.io-index",
+    "hyper-util 0.1.21 registry+https://github.com/rust-lang/crates.io-index",
+    "inout 0.2.6 registry+https://github.com/rust-lang/crates.io-index",
+    "itoa 1.0.19 registry+https://github.com/rust-lang/crates.io-index",
+    "libc 0.2.191 registry+https://github.com/rust-lang/crates.io-index",
+    "libsqlite3-sys 0.39.1 registry+https://github.com/rust-lang/crates.io-index",
+    "matchit 0.8.4 registry+https://github.com/rust-lang/crates.io-index",
+    "memchr 2.8.3 registry+https://github.com/rust-lang/crates.io-index",
+    "mime 0.3.18 registry+https://github.com/rust-lang/crates.io-index",
+    "mio 1.2.5 registry+https://github.com/rust-lang/crates.io-index",
+    "num-traits 0.2.19 registry+https://github.com/rust-lang/crates.io-index",
+    "once_cell 1.21.4 registry+https://github.com/rust-lang/crates.io-index",
+    "p256 0.14.0 registry+https://github.com/rust-lang/crates.io-index",
+    "percent-encoding 2.3.2 registry+https://github.com/rust-lang/crates.io-index",
+    "pin-project-lite 0.2.18 registry+https://github.com/rust-lang/crates.io-index",
+    "pkg-config 0.3.34 registry+https://github.com/rust-lang/crates.io-index",
+    "polyval 0.7.3 registry+https://github.com/rust-lang/crates.io-index",
+    "primefield 0.14.0 registry+https://github.com/rust-lang/crates.io-index",
+    "primeorder 0.14.0 registry+https://github.com/rust-lang/crates.io-index",
+    "proc-macro2 1.0.107 registry+https://github.com/rust-lang/crates.io-index",
+    "quote 1.0.47 registry+https://github.com/rust-lang/crates.io-index",
+    "r-efi 6.0.0 registry+https://github.com/rust-lang/crates.io-index",
+    "rand_core 0.10.1 registry+https://github.com/rust-lang/crates.io-index",
+    "rfc6979 0.6.0 registry+https://github.com/rust-lang/crates.io-index",
+    "ring 0.17.14 registry+https://github.com/rust-lang/crates.io-index",
+    "rsqlite-vfs 0.2.0 registry+https://github.com/rust-lang/crates.io-index",
+    "rusqlite 0.41.1 registry+https://github.com/rust-lang/crates.io-index",
+    "rustc_version 0.4.1 registry+https://github.com/rust-lang/crates.io-index",
+    "rustls 0.23.46 registry+https://github.com/rust-lang/crates.io-index",
+    "rustls-pki-types 1.16.0 registry+https://github.com/rust-lang/crates.io-index",
+    "rustls-webpki 0.103.17 registry+https://github.com/rust-lang/crates.io-index",
+    "sec1 0.8.1 registry+https://github.com/rust-lang/crates.io-index",
+    "semver 1.0.28 registry+https://github.com/rust-lang/crates.io-index",
+    "serde_core 1.0.229 registry+https://github.com/rust-lang/crates.io-index",
+    "serde_derive 1.0.229 registry+https://github.com/rust-lang/crates.io-index",
+    "sha2 0.11.1 registry+https://github.com/rust-lang/crates.io-index",
+    "shlex 2.0.1 registry+https://github.com/rust-lang/crates.io-index",
+    "signature 3.0.0 registry+https://github.com/rust-lang/crates.io-index",
+    "slab 0.4.12 registry+https://github.com/rust-lang/crates.io-index",
+    "smallvec 1.16.6 registry+https://github.com/rust-lang/crates.io-index",
+    "socket2 0.6.5 registry+https://github.com/rust-lang/crates.io-index",
+    "sqlite-wasm-rs 0.6.3 registry+https://github.com/rust-lang/crates.io-index",
+    "subtle 2.6.1 registry+https://github.com/rust-lang/crates.io-index",
+    "syn 2.0.119 registry+https://github.com/rust-lang/crates.io-index",
+    "syn 3.0.10 registry+https://github.com/rust-lang/crates.io-index",
+    "sync_wrapper 1.0.2 registry+https://github.com/rust-lang/crates.io-index",
+    "thiserror 2.0.21 registry+https://github.com/rust-lang/crates.io-index",
+    "thiserror-impl 2.0.21 registry+https://github.com/rust-lang/crates.io-index",
+    "tokio 1.54.1 registry+https://github.com/rust-lang/crates.io-index",
+    "tokio-macros 2.7.2 registry+https://github.com/rust-lang/crates.io-index",
+    "tokio-rustls 0.26.6 registry+https://github.com/rust-lang/crates.io-index",
+    "tower 0.5.3 registry+https://github.com/rust-lang/crates.io-index",
+    "tower-layer 0.3.3 registry+https://github.com/rust-lang/crates.io-index",
+    "tower-service 0.3.3 registry+https://github.com/rust-lang/crates.io-index",
+    "try-lock 0.2.5 registry+https://github.com/rust-lang/crates.io-index",
+    "typenum 1.20.1 registry+https://github.com/rust-lang/crates.io-index",
+    "unicode-ident 1.0.27 registry+https://github.com/rust-lang/crates.io-index",
+    "universal-hash 0.6.1 registry+https://github.com/rust-lang/crates.io-index",
+    "untrusted 0.9.0 registry+https://github.com/rust-lang/crates.io-index",
+    "vcpkg 0.2.15 registry+https://github.com/rust-lang/crates.io-index",
+    "want 0.3.2 registry+https://github.com/rust-lang/crates.io-index",
+    "wasi 0.11.1+wasi-snapshot-preview1 registry+https://github.com/rust-lang/crates.io-index",
+    "windows-link 0.2.1 registry+https://github.com/rust-lang/crates.io-index",
+    "windows-sys 0.52.0 registry+https://github.com/rust-lang/crates.io-index",
+    "windows-sys 0.61.2 registry+https://github.com/rust-lang/crates.io-index",
+    "windows-targets 0.52.6 registry+https://github.com/rust-lang/crates.io-index",
+    "windows_aarch64_gnullvm 0.52.6 registry+https://github.com/rust-lang/crates.io-index",
+    "windows_aarch64_msvc 0.52.6 registry+https://github.com/rust-lang/crates.io-index",
+    "windows_i686_gnu 0.52.6 registry+https://github.com/rust-lang/crates.io-index",
+    "windows_i686_gnullvm 0.52.6 registry+https://github.com/rust-lang/crates.io-index",
+    "windows_i686_msvc 0.52.6 registry+https://github.com/rust-lang/crates.io-index",
+    "windows_x86_64_gnu 0.52.6 registry+https://github.com/rust-lang/crates.io-index",
+    "windows_x86_64_gnullvm 0.52.6 registry+https://github.com/rust-lang/crates.io-index",
+    "windows_x86_64_msvc 0.52.6 registry+https://github.com/rust-lang/crates.io-index",
+    "wnaf 0.14.1 registry+https://github.com/rust-lang/crates.io-index",
+    "x25519-dalek 3.0.0 registry+https://github.com/rust-lang/crates.io-index",
+    "zeroize 1.9.1 registry+https://github.com/rust-lang/crates.io-index",
+    "zeroize_derive 1.5.0 registry+https://github.com/rust-lang/crates.io-index"
+  ],
+  "files": {
+    "crates/hub-protocol/src/backup.rs": {
+      "expect": 2
+    },
+    "crates/hub-protocol/src/cbor.rs": {},
+    "crates/hub-protocol/src/client.rs": {
+      "lines": 1026
+    },
+    "crates/hub-protocol/src/client/cutover.rs": {
+      "unwrap": 1
+    },
+    "crates/hub-protocol/src/client/merkle.rs": {},
+    "crates/hub-protocol/src/client/pairing.rs": {},
+    "crates/hub-protocol/src/crypto.rs": {
+      "allow": 1,
+      "expect": 1
+    },
+    "crates/hub-protocol/src/crypto/hpke_base.rs": {},
+    "crates/hub-protocol/src/crypto/radio.rs": {},
+    "crates/hub-protocol/src/crypto/sdk.rs": {
+      "unsafe_block": 6,
+      "unsafe_extern": 3
+    },
+    "crates/hub-protocol/src/device.rs": {},
+    "crates/hub-protocol/src/device/activation.rs": {
+      "expect": 1,
+      "lines": 1319,
+      "unreachable": 1
+    },
+    "crates/hub-protocol/src/device/credentials.rs": {},
+    "crates/hub-protocol/src/device/pairing.rs": {
+      "lines": 625
+    },
+    "crates/hub-protocol/src/device/seal.rs": {},
+    "crates/hub-protocol/src/device/trust.rs": {},
+    "crates/hub-protocol/src/ecdsa.rs": {},
+    "crates/hub-protocol/src/hub.rs": {
+      "lines": 1059
+    },
+    "crates/hub-protocol/src/hub/client.rs": {
+      "expect": 3
+    },
+    "crates/hub-protocol/src/hub/cutover.rs": {},
+    "crates/hub-protocol/src/hub/merkle.rs": {},
+    "crates/hub-protocol/src/hub/merkle/tree.rs": {},
+    "crates/hub-protocol/src/hub/pairing.rs": {
+      "allow": 1,
+      "lines": 1178
+    },
+    "crates/hub-protocol/src/hub/rendezvous.rs": {},
+    "crates/hub-protocol/src/hub/request.rs": {},
+    "crates/hub-protocol/src/hub/roster_cache.rs": {},
+    "crates/hub-protocol/src/hub/setup.rs": {},
+    "crates/hub-protocol/src/hub/storage.rs": {
+      "lines": 525
+    },
+    "crates/hub-protocol/src/hub/sync.rs": {},
+    "crates/hub-protocol/src/hub/sync/apply.rs": {},
+    "crates/hub-protocol/src/hub/sync/evidence.rs": {
+      "lines": 2639
+    },
+    "crates/hub-protocol/src/hub/sync/live.rs": {
+      "expect_lint": 1
+    },
+    "crates/hub-protocol/src/lib.rs": {},
+    "crates/hub-protocol/src/merkle.rs": {},
+    "crates/hub-protocol/src/record.rs": {},
+    "crates/hub-protocol/src/roster.rs": {
+      "lines": 676
+    },
+    "crates/hub-protocol/src/roster/add.rs": {},
+    "crates/hub-protocol/src/roster/durable.rs": {
+      "lines": 510
+    },
+    "crates/hub-protocol/src/roster/remove.rs": {
+      "expect_lint": 1
+    },
+    "crates/hub-protocol/src/verify.rs": {},
+    "crates/hub-protocol/src/wire.rs": {},
+    "crates/hub-protocol/src/wire/origin.rs": {},
+    "crates/hub-protocol/src/wire/schema.rs": {},
+    "crates/hub-protocol/src/wire/view.rs": {},
+    "crates/hub-server/src/config.rs": {
+      "unwrap": 1
+    },
+    "crates/hub-server/src/control.rs": {},
+    "crates/hub-server/src/lib.rs": {},
+    "crates/hub-server/src/main.rs": {},
+    "crates/hub-server/src/operational_log.rs": {},
+    "crates/hub-server/src/serve.rs": {
+      "allow": 1,
+      "lines": 685
+    },
+    "crates/hub-server/src/serve/challenges.rs": {},
+    "crates/hub-server/src/serve/rendezvous.rs": {},
+    "crates/hub-server/src/setup.rs": {},
+    "crates/hub-server/src/sqlite.rs": {
+      "lines": 998
+    },
+    "crates/hub-server/src/sqlite/downgrade.rs": {},
+    "crates/hub-server/src/sqlite/schema.rs": {}
+  },
+  "ignored_tests": [
+    "crates/hub-protocol/tests/crypto.rs::openssl_seals_and_opens_protocol_contexts",
+    "crates/hub-protocol/tests/crypto.rs::wycheproof_protocol_profiles",
+    "crates/hub-server/src/main.rs::panic_hook_child",
+    "crates/hub-server/tests/challenge_cost.rs::sqlite_challenge_cost_at_zero_and_sixty_four_successors",
+    "crates/hub-server/tests/downgrade.rs::spill_rollback_journal",
+    "crates/hub-server/tests/sqlite.rs::crash_child"
+  ],
+  "line_limit": 500,
+  "no_alloc_crates": [
+    "crates/hub-protocol"
+  ],
+  "non_production_files": {
+    "crates/hub-protocol/src/crypto/vectors.rs": {
+      "panic": 1,
+      "unreachable": 2,
+      "unwrap": 3
+    },
+    "crates/hub-server/examples/dev-seed/main.rs": {},
+    "crates/hub-server/examples/dev-seed/seed.rs": {
+      "expect": 3
+    },
+    "crates/hub-server/examples/synthetic-probe/main.rs": {
+      "allow": 1
+    }
+  },
+  "test_support_paths": [
+    "crates/hub-protocol/src/crypto/vectors.rs"
+  ],
+  "unsafe_allowed_files": [
+    "crates/hub-protocol/src/crypto/sdk.rs"
+  ]
+}

@@ -12,7 +12,9 @@ RUN rustup component add rustfmt clippy \
 # Fetch every locked dependency, including the embedded target's, so each
 # check below builds offline.
 RUN cargo fetch --locked
-COPY tools/dev-tls.sh tools/check.py tools/test_check.py tools/
+COPY tools/dev-tls.sh tools/check.py tools/test_check.py \
+     tools/rust_source.py tools/rust_health.py tools/rust_health_test.py \
+     tools/rust-health-baseline.json tools/
 RUN python3 tools/check.py --suite quick
 RUN python3 tools/check.py --suite tests
 RUN cargo build --locked --offline --release -p newt-hub-server --examples
