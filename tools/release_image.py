@@ -75,6 +75,8 @@ VERSIONED_WIRE_FORMS = (
     "LocalSealingHeader",
     "ContentDerivationInfo | IdDerivationInfo",
 )
+# Forms that accept agile suites via `Field::Suite` (1..=Suite::MAX).
+AGILE_WIRE_FORMS = frozenset({"Genesis", "Core", "PairStart"})
 
 # Registry-specific diagnostics that confirm a manifest/tag does not exist.
 # Deliberately excludes generic phrases like "not found" so local errors such as
@@ -301,7 +303,24 @@ def extract_wire_compatibility(workspace: Path) -> tuple[int, int]:
             return int(literal.group(1))
         return None
 
-    observed: dict[str, tuple[int, int]] = {}
+    def extract_max_suite() -> int:
+        suite_path = workspace / "crates/hub-protocol/src/wire/suite.rs"
+        try:
+            suite_src = _strip_rust_comments(suite_path.read_text(encoding="utf-8"))
+        except OSError as error:
+            raise ReleaseError(f"cannot read {suite_path}: {error}") from error
+        enum_match = re.search(r"\bpub\s+enum\s+Suite\s*\{(.*?)\}", suite_src, re.DOTALL)
+        if enum_match is None:
+            raise ReleaseError(f"cannot find `pub enum Suite` in {suite_path}")
+        values = sorted(int(val) for val in re.findall(r"=\s*(\d+)\s*,", enum_match.group(1)))
+        if not values or values != list(range(1, len(values) + 1)):
+            raise ReleaseError(f"non-contiguous Suite discriminants in {suite_path}: {values!r}")
+        return values[-1]
+
+    agile_suite: int | None = None
+    versions: dict[str, int] = {}
+    fixed_suites: dict[str, int] = {}
+    agile_suites: dict[str, int] = {}
     for form in VERSIONED_WIRE_FORMS:
         match = re.search(rf"\b{re.escape(form)}\s*=>\s*&\[(.*?)\]\s*,", source, re.DOTALL)
         if match is None:
@@ -309,16 +328,32 @@ def extract_wire_compatibility(workspace: Path) -> tuple[int, int]:
         items = [part.strip() for part in match.group(1).split(",") if part.strip()]
         if len(items) < 2:
             raise ReleaseError(f"wire form {form!r} missing version/suite fields")
-        version, suite = resolve_token(items[0]), resolve_token(items[1])
-        if version is None or suite is None:
+        version = resolve_token(items[0])
+        if version is None:
             raise ReleaseError(f"wire form {form!r} does not pin fixed (version, suite): {items[:2]!r}")
-        observed[form] = (version, suite)
+        versions[form] = version
+        if form in AGILE_WIRE_FORMS and items[1] == "Suite":
+            if agile_suite is None:
+                agile_suite = extract_max_suite()
+            agile_suites[form] = agile_suite
+        else:
+            suite = resolve_token(items[1])
+            if suite is None:
+                raise ReleaseError(f"wire form {form!r} does not pin fixed (version, suite): {items[:2]!r}")
+            fixed_suites[form] = suite
 
-    unique = set(observed.values())
-    if len(unique) != 1:
-        details = ", ".join(f"{form}={pair}" for form, pair in observed.items())
-        raise ReleaseError(f"inconsistent wire (version, suite) across forms: {details}")
-    return next(iter(unique))
+    if len(set(versions.values())) != 1:
+        details = ", ".join(f"{form}={ver}" for form, ver in versions.items())
+        raise ReleaseError(f"inconsistent wire version across forms: {details}")
+    if len(set(fixed_suites.values())) != 1:
+        details = ", ".join(f"{form}={suite}" for form, suite in fixed_suites.items())
+        raise ReleaseError(f"inconsistent fixed wire suite across forms: {details}")
+    fixed_suite = next(iter(fixed_suites.values()))
+    if agile_suites and (set(agile_suites) != AGILE_WIRE_FORMS or agile_suite is None or agile_suite < fixed_suite):
+        raise ReleaseError(f"inconsistent agile wire suites across forms: {agile_suites!r}")
+    wire_version = next(iter(versions.values()))
+    wire_suite = agile_suite if agile_suites else fixed_suite
+    return (wire_version, wire_suite)
 
 
 def extract_sqlite_compatibility(workspace: Path) -> tuple[int, int, int]:

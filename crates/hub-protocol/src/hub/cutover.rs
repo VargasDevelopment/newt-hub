@@ -345,7 +345,8 @@ impl Context<'_> {
         }
         let cutover = self.active_cutover(tx, intent)?;
         let next = head.advance(signed).map_err(|_| Error::Refused)?;
-        if next.core_hash() != Some(cutover.core)
+        if next.suite() != crate::wire::Suite::V1
+            || next.core_hash() != Some(cutover.core)
             || at.epoch.checked_add(1) != Some(next.checkpoint().epoch)
         {
             return Err(Error::Refused);

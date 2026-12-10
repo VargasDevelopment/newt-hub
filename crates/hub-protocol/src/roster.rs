@@ -2,17 +2,20 @@ mod add;
 #[cfg(all(feature = "host-verify", not(target_os = "none")))]
 pub mod durable;
 mod remove;
+mod transition;
+mod upgrade;
 
 pub use add::{Add, signed_successor};
-pub use remove::{MAX_ROTATION_WRAP, Removal};
+pub use remove::{MAX_ROTATION_WRAP, MAX_ROTATION_WRAP_V2, Removal};
+pub use upgrade::{UpgradePlan, encode_device, encode_genesis, encode_recovery};
 
 use crate::{
     Decoder,
-    crypto::sha256,
+    crypto::{sha256, wrap_pk_hash_v2},
     ecdsa::{self, P256Port},
     wire::{
-        Codec, Fault, Form, MAX_DEVICES, MAX_SUCCESSORS, Name, P256PointCheck, Unavailable,
-        V1Bounds, Value, View,
+        Codec, Fault, Form, MAX_DEVICES, MAX_SUCCESSORS, Name, P256PointCheck, Suite, Unavailable,
+        V1Bounds, Value, View, XWING_PK_LEN, core_suites, genesis_suites,
     },
 };
 
@@ -126,6 +129,22 @@ impl<'a> SignedSuccessor<'a> {
     }
 }
 
+/// Hash-indexed 32-byte wrap-key identifier: raw 32-byte X25519 key for Suite 1,
+/// or `SHA-256("newt-hub-wrap-pk-v2" || wrap_pk)` for Suite 2.
+pub(crate) fn wrap_key_id(suite: Suite, raw: &[u8]) -> Result<[u8; 32]> {
+    match suite {
+        Suite::V1 => raw
+            .try_into()
+            .map_err(|_| Error::Wire(crate::Error::Schema)),
+        Suite::V2 => {
+            let pk: &[u8; XWING_PK_LEN] = raw
+                .try_into()
+                .map_err(|_| Error::Wire(crate::Error::Schema))?;
+            Ok(wrap_pk_hash_v2(pk))
+        }
+    }
+}
+
 /// A roster recipient, read where it lies. Recovery has role 3.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Row<'a> {
@@ -133,11 +152,11 @@ struct Row<'a> {
     role: u8,
     signing: &'a [u8; 65],
     service: &'a [u8; 65],
-    wrap: &'a [u8; 32],
+    wrap: [u8; 32],
 }
 
 impl<'a> Row<'a> {
-    fn decode(view: View<'a>) -> Result<Self> {
+    fn decode(view: View<'a>, suite: Suite) -> Result<Self> {
         let role = match view.form() {
             Form::Recovery => 3,
             _ => u8::try_from(view.named(Name::Role)?.uint()?)
@@ -148,16 +167,17 @@ impl<'a> Row<'a> {
             role,
             signing: fixed(view.named(Name::Signing)?)?,
             service: fixed(view.named(Name::Service)?)?,
-            wrap: fixed(view.named(Name::WrapKey)?)?,
+            wrap: wrap_key_id(suite, view.named(Name::WrapKey)?.bytes()?)?,
         })
     }
 
-    fn keys(&self) -> [&'a [u8]; 3] {
-        [self.signing, self.service, self.wrap]
+    fn keys(&self) -> [&[u8]; 3] {
+        [self.signing, self.service, &self.wrap]
     }
 }
 
-/// A recipient the roster keeps.
+/// A recipient the roster keeps (compact 32-byte wrap-key identifier so
+/// `VerifiedRoster` stays `<= 2.5 KiB` on RV32IMC even for Suite 2).
 #[derive(Clone)]
 struct Member {
     id: Id,
@@ -181,7 +201,7 @@ impl Member {
         self.role = row.role;
         self.signing = *row.signing;
         self.service = *row.service;
-        self.wrap = *row.wrap;
+        self.wrap = row.wrap;
     }
 
     fn row(&self) -> Row<'_> {
@@ -190,7 +210,7 @@ impl Member {
             role: self.role,
             signing: &self.signing,
             service: &self.service,
-            wrap: &self.wrap,
+            wrap: self.wrap,
         }
     }
 }
@@ -215,17 +235,26 @@ impl Commitment {
 struct Successor<'a> {
     body: View<'a>,
     core: View<'a>,
+    suite: Suite,
+    min_suite: Suite,
 }
 
 impl<'a> Successor<'a> {
     fn new(body: View<'a>) -> Result<Self> {
         let core = body.field(0)?.view(Form::Core);
-        Ok(Self { body, core })
+        let (suite, min_suite) = core_suites(core)?;
+        Ok(Self {
+            body,
+            core,
+            suite,
+            min_suite,
+        })
     }
 
     fn devices(&self) -> Result<impl Iterator<Item = Result<Row<'a>>> + use<'a>> {
+        let suite = self.suite;
         let rows = self.core.named(Name::Devices)?.items()?;
-        Ok(rows.map(|row| Row::decode(row?.view(Form::Device))))
+        Ok(rows.map(move |row| Row::decode(row?.view(Form::Device), suite)))
     }
 
     fn recovery(&self) -> Result<Option<Row<'a>>> {
@@ -233,7 +262,7 @@ impl<'a> Successor<'a> {
         if recovery.is_null() {
             return Ok(None);
         }
-        Row::decode(recovery.view(Form::Recovery)).map(Some)
+        Row::decode(recovery.view(Form::Recovery), self.suite).map(Some)
     }
 
     fn commitments(&self) -> Result<impl Iterator<Item = Result<Commitment>> + use<'a>> {
@@ -267,6 +296,8 @@ impl<'a> Successor<'a> {
 pub struct VerifiedRoster {
     p256: P256,
     checkpoint: Checkpoint,
+    suite: Suite,
+    min_suite: Suite,
     core_hash: Option<Hash>,
     devices: [Member; MAX_DEVICES],
     device_count: usize,
@@ -274,6 +305,10 @@ pub struct VerifiedRoster {
     commitments: [Commitment; MAX_DEVICES + 1],
     commitment_count: usize,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<VerifiedRoster>() <= 2560);
+};
 
 impl VerifiedRoster {
     pub fn genesis(p256: P256, expected_collection: &Hash, bytes: &[u8]) -> Result<Self> {
@@ -296,7 +331,8 @@ impl VerifiedRoster {
         if &collection != expected_collection {
             return Err(Error::Anchor);
         }
-        let initial = Row::decode(genesis.named(Name::Initial)?.view(Form::Device))?;
+        let (suite, min_suite) = genesis_suites(genesis)?;
+        let initial = Row::decode(genesis.named(Name::Initial)?.view(Form::Device), suite)?;
         let checkpoint = Checkpoint {
             collection,
             head: collection,
@@ -304,6 +340,8 @@ impl VerifiedRoster {
             epoch: 0,
         };
         let state = Self::empty_into(slot, p256, checkpoint);
+        state.suite = suite;
+        state.min_suite = min_suite;
         state.devices[0].fill(&initial);
         state.device_count = 1;
         Ok(())
@@ -348,6 +386,8 @@ impl VerifiedRoster {
             version: 0,
             epoch: 0,
         },
+        suite: Suite::V1,
+        min_suite: Suite::V1,
         core_hash: None,
         devices: [const { Member::EMPTY }; MAX_DEVICES],
         device_count: 0,
@@ -367,6 +407,16 @@ impl VerifiedRoster {
 
     pub fn checkpoint(&self) -> Checkpoint {
         self.checkpoint
+    }
+
+    /// Cryptographic suite of this verified roster state.
+    pub fn suite(&self) -> Suite {
+        self.suite
+    }
+
+    /// Monotonic minimum cryptographic suite floor of this verified roster.
+    pub fn min_suite(&self) -> Suite {
+        self.min_suite
     }
 
     /// SHA-256 of the canonical core that produced this state; None at genesis.
@@ -402,12 +452,20 @@ impl VerifiedRoster {
         let kind = core.field(4)?.uint()?;
         let version = core.field(5)?.uint()?;
         let epoch = core.field(6)?.uint()?;
-        let rotates = matches!(kind, 2 | 5 | 6 | 7);
+        let rotates = matches!(kind, 2 | 5 | 6 | 7 | 8);
         if version > MAX_SUCCESSORS
             || parent.version.checked_add(1) != Some(version)
             || parent.epoch.checked_add(u64::from(rotates)) != Some(epoch)
         {
             return Err(Error::Counter);
+        }
+        // Monotonic min_suite floor across ALL transition kinds 1..=8,
+        // explicitly including kind = 7 (Recovery Takeover).
+        if next.min_suite < self.min_suite || next.suite < next.min_suite {
+            return Err(Error::Transition);
+        }
+        if kind != 8 && next.suite != self.suite {
+            return Err(Error::Transition);
         }
         let head = sha256(body.encoded());
         let signer = if kind == 7 {
@@ -454,6 +512,8 @@ impl VerifiedRoster {
         if let Some(recovery) = next.recovery()? {
             self.recovery.insert(Member::EMPTY).fill(&recovery);
         }
+        self.suite = next.suite;
+        self.min_suite = next.min_suite;
         self.core_hash = Some(sha256(next.core.encoded()));
         self.device_count = devices;
         self.commitment_count = commitments;
@@ -536,139 +596,9 @@ impl VerifiedRoster {
             old.id == member.id || old.keys().iter().any(|key| member.keys().contains(key))
         })
     }
-
-    fn check_transition(&self, next: &Successor<'_>, kind: u64) -> Result<()> {
-        let old_count = self.device_count;
-        let old_authority = self.authority()?.row();
-        let recovery = next.recovery()?;
-        let same_recovery = self.recovery.as_ref().map(Member::row) == recovery;
-        let mut new_authority = None;
-        let mut new_count = 0;
-        let mut unchanged = 0;
-        let mut same_keys = 0;
-        let mut keeps_authority = recovery.is_some_and(|member| member.id == old_authority.id);
-        for device in next.devices()? {
-            let device = device?;
-            new_count += 1;
-            keeps_authority |= device.id == old_authority.id;
-            if let Some(old) = self
-                .devices()
-                .iter()
-                .map(Member::row)
-                .find(|old| old.id == device.id)
-                && old.keys() == device.keys()
-            {
-                same_keys += 1;
-                unchanged += usize::from(old == device);
-            }
-            if device.role == 1 {
-                new_authority.get_or_insert(device);
-            }
-        }
-        let new_authority = new_authority.ok_or(Error::Transition)?;
-        let same_authority = old_authority.id == new_authority.id;
-        let same_devices = unchanged == old_count && unchanged == new_count;
-        let valid = match kind {
-            1 => same_recovery && unchanged == old_count && new_count == old_count + 1,
-            2 => same_recovery && same_authority && unchanged == new_count && new_count < old_count,
-            3 => {
-                same_recovery && !same_authority && same_keys == old_count && same_keys == new_count
-            }
-            4 => same_devices && self.recovery.is_none() && recovery.is_some(),
-            5 => {
-                same_devices
-                    && self.recovery.is_some()
-                    && recovery.is_some_and(|member| self.is_fresh(&member))
-            }
-            6 => same_devices && self.recovery.is_some() && recovery.is_none(),
-            7 => {
-                same_recovery
-                    && unchanged + 1 == new_count
-                    && !keeps_authority
-                    && self.is_fresh(&new_authority)
-            }
-            _ => false,
-        };
-        if !valid {
-            return Err(Error::Transition);
-        }
-        Ok(())
-    }
-
-    fn check_commitments(&self, next: &Successor<'_>, version: u64, rotates: bool) -> Result<()> {
-        let mut checked = 0;
-        for member in next.devices()?.chain(next.recovery().transpose()) {
-            let member = member?;
-            let new = next.commitment(member.id)?;
-            let fresh = rotates || self.recipient(member.id).map(Member::row) != Some(member);
-            if fresh {
-                if new.as_ref().ok_or(Error::Commitment)?.version != version {
-                    return Err(Error::Commitment);
-                }
-            } else if new.as_ref() != self.commitment(member.id) {
-                return Err(Error::Commitment);
-            }
-            checked += usize::from(new.is_some());
-        }
-        if next.commitments()?.count() != checked {
-            return Err(Error::Commitment);
-        }
-        Ok(())
-    }
-
-    /// Check the wraps published with this successor state: exactly one for
-    /// each commitment it issues, in recipient order, each bound to this
-    /// state. Carried wraps were published with their issuing state.
-    pub fn verify_issued<'a>(&self, wraps: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
-        let version = self.checkpoint.version;
-        let mut issued = self.commitments[..self.commitment_count]
-            .iter()
-            .filter(|row| row.version == version);
-        for wrap in wraps {
-            let row = issued.next().ok_or(Error::Wrap)?;
-            self.verify_wrap(self, &row.id, wrap)?;
-        }
-        match issued.next() {
-            Some(_) => Err(Error::Wrap),
-            None => Ok(()),
-        }
-    }
-
-    /// Validate a wrap against this head and its separately verified issuing
-    /// state. The caller supplies the issuing state from this head's ancestry.
-    pub fn verify_wrap(&self, issuing: &Self, recipient: &Id, bytes: &[u8]) -> Result<()> {
-        let wrap = self.p256.codec().decode(Form::Wrap, bytes)?;
-        let row = self.commitment(recipient).ok_or(Error::Commitment)?;
-        let context = issuing.checkpoint;
-        if row.version != context.version
-            || context.epoch != self.checkpoint.epoch
-            || context.collection != self.checkpoint.collection
-            || sha256(bytes) != row.digest
-        {
-            return Err(Error::Wrap);
-        }
-        let member = issuing.recipient(recipient).ok_or(Error::Wrap)?.row();
-        if self.recipient(recipient).map(Member::row) != Some(member)
-            || issuing.commitment(recipient) != Some(row)
-        {
-            return Err(Error::Wrap);
-        }
-        let header = wrap.field(0)?.view(Form::WrapHeader);
-        if Some(fixed(header.field(0)?)?) != issuing.core_hash.as_ref()
-            || header.field(1)?.uint()? != context.version
-            || header.field(2)?.uint()? != context.epoch
-            || fixed(header.field(3)?)? != &context.collection
-            || fixed(header.field(5)?)? != recipient
-            || header.field(6)?.uint()? != u64::from(member.role)
-            || header.field(7)?.bytes()? != member.wrap.as_slice()
-        {
-            return Err(Error::Wrap);
-        }
-        Ok(())
-    }
 }
 
-fn fixed<'a, const N: usize>(value: Value<'a>) -> Result<&'a [u8; N]> {
+pub(super) fn fixed<'a, const N: usize>(value: Value<'a>) -> Result<&'a [u8; N]> {
     value
         .bytes()?
         .try_into()

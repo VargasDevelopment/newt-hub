@@ -1,7 +1,7 @@
 use zeroize::Zeroizing;
 
 use crate::{
-    crypto::sha256,
+    crypto::{self, hkdf_sha256, sha256, xwing},
     wire::{Codec, Form},
 };
 
@@ -11,6 +11,8 @@ const PACKED_LEN: usize = 49;
 const PAYLOAD_SYMBOLS: usize = 79;
 const GROUPS: usize = 16;
 pub const ENTRY_LEN: usize = PAYLOAD_SYMBOLS + GROUPS + (GROUPS - 1);
+/// Domain separator for Suite 2 paper Recovery Backup X-Wing seed derivation.
+pub const RECOVERY_XWING_V2_INFO: &[u8] = b"newt-hub-recovery-xwing-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -41,6 +43,25 @@ impl Backup {
     pub fn matches_anchor(&self, codec: &Codec<'_>, bytes: &[u8]) -> bool {
         codec.validate(Form::BackupAnchor, bytes).is_ok()
             && sha256(bytes).first_chunk() == Some(self.anchor_digest())
+    }
+
+    /// Derive the 32-byte Suite 2 X-Wing wrap seed from the unchanged 32-byte
+    /// offline paper recovery secret:
+    /// `HKDF-SHA256(salt = None, ikm = secret, info = "newt-hub-recovery-xwing-v2")`.
+    pub fn xwing_wrap_seed(&self) -> Result<Zeroizing<[u8; xwing::SEED_LEN]>, crypto::Error> {
+        let mut seed = Zeroizing::new([0u8; xwing::SEED_LEN]);
+        hkdf_sha256(None, self.secret(), RECOVERY_XWING_V2_INFO, &mut seed[..])?;
+        Ok(seed)
+    }
+
+    /// Derive the 1,216-byte Suite 2 X-Wing wrap public key directly from the
+    /// offline paper recovery secret and wipe the transient seed on return.
+    pub fn xwing_wrap_public(
+        &self,
+        scratch: &mut [u8],
+    ) -> Result<[u8; xwing::PK_LEN], crypto::Error> {
+        let seed = self.xwing_wrap_seed()?;
+        xwing::public_key(&seed, scratch)
     }
 
     /// The returned display bytes contain the secret. Clear other copies after use.

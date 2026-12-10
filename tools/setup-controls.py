@@ -224,6 +224,37 @@ MERKLE_CONTROLS = (
      "absence_requires_adjacent_rows_or_authenticated_endpoints"),
 )
 
+SUITE2_CONTROLS = (
+    ("suite2", "crates/hub-protocol/src/roster.rs",
+     "if next.min_suite < self.min_suite || next.suite < next.min_suite {",
+     "if false || next.suite < next.min_suite {",
+     "suite2_lifecycle_and_monotonic_min_suite_across_all_kinds_1_to_8"),
+    ("suite2", "crates/hub-protocol/src/roster/transition.rs",
+     "if old.keys() == device.keys() {",
+     "if old.signing == device.signing && old.service == device.service {",
+     "kind_8_suite_upgrade_rotation_from_v1_to_v2_and_negative_controls"),
+    ("suite2", "crates/hub-protocol/src/roster/transition.rs",
+     "if wrap_suite != issuing.suite\n            || wrap_suite < self.min_suite\n            || wrap_suite < issuing.min_suite",
+     "if false",
+     "suite2_lifecycle_and_monotonic_min_suite_across_all_kinds_1_to_8"),
+    ("suite2", "crates/hub-protocol/src/wire/suite.rs",
+     "if a.max_common(b) != Some(selected) {",
+     "if false && a.max_common(b) != Some(selected) {",
+     "agile_pair_start_and_joiner_bootstrap_downgrade_resistance"),
+    ("suite2", "crates/hub-protocol/src/device/pairing_suite2.rs",
+     "|| at_pin.min_suite() < selected_suite\n        || enrolled.min_suite() < selected_suite",
+     "|| false",
+     "agile_pair_start_and_joiner_bootstrap_downgrade_resistance"),
+    ("suite2", "crates/hub-protocol/src/device/pairing_suite2.rs",
+     "if !bool::from(actual_pk_hash.ct_eq(header_pk_hash)) {",
+     "if false && !bool::from(actual_pk_hash.ct_eq(header_pk_hash)) {",
+     "verified_roster_stays_compact_and_extracts_keys_from_parent_cbor"),
+    ("suite2", "crates/hub-protocol/src/cbor.rs",
+     "LOW_ORDER.iter().any(|point| point == key)",
+     "false",
+     "official_ietf_xwing_kats_and_negative_controls"),
+)
+
 SERVER_CONTROLS = (
     ("--test=merkle", CUTOVER, "if super::merkle::manifest_root(entries.clone())? != claimed {",
      "if super::merkle::manifest_root(entries.clone())? != claimed && false {", ATOMIC),
@@ -436,7 +467,7 @@ def main():
             shutil.copyfile(ROOT / file, work / file)
         (work / "tools").mkdir()
         shutil.copy2(ROOT / "tools" / "dev-tls.sh", work / "tools" / "dev-tls.sh")
-        for control in (*CONTROLS, *MERKLE_CONTROLS):
+        for control in (*CONTROLS, *MERKLE_CONTROLS, *SUITE2_CONTROLS):
             check(work, *control)
         for control in SERVER_CONTROLS:
             check_server(work, *control)

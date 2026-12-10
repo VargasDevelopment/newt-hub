@@ -1,13 +1,15 @@
 //! SPEC-ROSTER-2 kind 1: the authority's add-device body for one
-//! authenticated joiner, and the joiner's wrap under SPEC-WRAP-1.
+//! authenticated joiner, and the joiner's wrap under SPEC-WRAP-1 / SPEC-WRAP-2.
 
-use zeroize::Zeroizing;
-
-use super::{Checkpoint, Commitment, Error, Member, Result, Row, VerifiedRoster};
+use super::{
+    Checkpoint, Commitment, Error, Id, Member, Result, Row, VerifiedRoster,
+    upgrade::{ParentCbor, RawMember, encode_wrap_payload, write_wrap_header},
+    wrap_key_id,
+};
 use crate::{
     Encoder,
-    crypto::{self, NetworkEntropy, TryCryptoRng, seal_wrap, sha256},
-    wire::{Form, MAX_SUCCESSORS},
+    crypto::{self, NetworkEntropy, TryCryptoRng, seal_wrap, seal_wrap_v2, sha256},
+    wire::{Form, MAX_SUCCESSORS, Name, Suite, XWING_PK_LEN},
 };
 
 // The CBOR heads of a four-field tagged array: [tag, ...3 fields].
@@ -24,7 +26,10 @@ pub struct Add<'a> {
 }
 
 impl Row<'_> {
-    pub(super) fn encode(&self, out: &mut Encoder<'_>) -> core::result::Result<(), crate::Error> {
+    pub(super) fn encode_v1(
+        &self,
+        out: &mut Encoder<'_>,
+    ) -> core::result::Result<(), crate::Error> {
         let recovery = self.role == 3;
         out.array(if recovery { 4 } else { 5 })?;
         out.bytes(self.id)?;
@@ -33,21 +38,29 @@ impl Row<'_> {
         }
         out.bytes(self.signing)?;
         out.bytes(self.service)?;
-        out.bytes(self.wrap)
+        out.bytes(&self.wrap)
     }
 }
 
 impl VerifiedRoster {
     /// Whether `descriptor` is a current device with exactly these keys and role.
+    ///
+    /// A syntactically valid `Device` descriptor belonging to another suite
+    /// returns `Ok(false)` rather than an error, so cross-suite pairing lookups
+    /// never abort unrelated roster operations.
     pub fn lists(&self, descriptor: &[u8]) -> Result<bool> {
-        let member = self.device(descriptor)?;
+        let Some(member) = self.same_suite_device(descriptor)? else {
+            return Ok(false);
+        };
         Ok(self.devices().iter().any(|device| device.row() == member))
     }
 
     /// Whether a current device has `descriptor`'s ID and keys in any role,
     /// as it may after a transfer of authority.
     pub fn lists_keys(&self, descriptor: &[u8]) -> Result<bool> {
-        let member = self.device(descriptor)?;
+        let Some(member) = self.same_suite_device(descriptor)? else {
+            return Ok(false);
+        };
         Ok(self
             .devices()
             .iter()
@@ -55,9 +68,23 @@ impl VerifiedRoster {
             .any(|device| device.id == member.id && device.keys() == member.keys()))
     }
 
-    /// The kind 1 core that adds `joiner` (a canonical device descriptor) as
-    /// an ordinary member of this state.
+    fn same_suite_device<'a>(&self, bytes: &'a [u8]) -> Result<Option<Row<'a>>> {
+        let view = self.p256.codec().decode(Form::Device, bytes)?;
+        if view.named(Name::WrapKey)?.bytes()?.len() != self.suite.wrap_key_len() {
+            return Ok(None);
+        }
+        Ok(Some(Row::decode(view, self.suite)?))
+    }
+
+    /// The Suite 1 kind 1 core that adds `joiner` (a canonical device
+    /// descriptor) as an ordinary member of this state. For Suite 2 rosters,
+    /// use [`Self::add_core_with_parent`] so raw `1,216 B` recipient wrap keys
+    /// are extracted on demand from the parent CBOR without storing them in
+    /// `VerifiedRoster`.
     pub fn add_core<'a>(&self, joiner: &[u8], out: &'a mut [u8]) -> Result<&'a [u8]> {
+        if self.suite != Suite::V1 {
+            return Err(Error::Transition);
+        }
         let joiner = self.joiner(joiner)?;
         let at = self.checkpoint;
         let mut encoder = Encoder::new(out);
@@ -77,16 +104,66 @@ impl VerifiedRoster {
         let (before, after) = self.devices().split_at(split);
         let before = before.iter().map(Member::row);
         for member in before.chain([joiner]).chain(after.iter().map(Member::row)) {
-            member.encode(&mut encoder)?;
+            member.encode_v1(&mut encoder)?;
         }
         match &self.recovery {
-            Some(recovery) => recovery.row().encode(&mut encoder)?,
+            Some(recovery) => recovery.row().encode_v1(&mut encoder)?,
             None => encoder.null()?,
         }
         Ok(self.p256.codec().validate(Form::Core, encoder.finish())?)
     }
 
-    /// Build the kind 1 body for `add_core`, carrying every current
+    /// The suite-aware kind 1 core for Suite 1 or Suite 2, extracting existing
+    /// members' raw wrap public keys on demand from `parent_cbor`.
+    pub fn add_core_with_parent<'a>(
+        &self,
+        parent_cbor: &[u8],
+        joiner: &[u8],
+        out: &'a mut [u8],
+    ) -> Result<&'a [u8]> {
+        let parent = ParentCbor::verify(self, parent_cbor)?;
+        let (joiner_row, joiner_wrap_pk) = self.joiner_with_raw_wrap(joiner)?;
+        let at = self.checkpoint;
+        let mut encoder = Encoder::new(out);
+        encoder.array(if self.suite == Suite::V1 { 10 } else { 11 })?;
+        for value in [Form::Core as u64, 1, self.suite.as_u64()] {
+            encoder.uint(value)?;
+        }
+        encoder.bytes(&at.collection)?;
+        encoder.bytes(&at.head)?;
+        for value in [1, next_version(at.version)?, at.epoch] {
+            encoder.uint(value)?;
+        }
+        encoder.array(self.device_count + 1)?;
+        let split = self
+            .devices()
+            .partition_point(|member| member.id < *joiner_row.id);
+        let (before, after) = self.devices().split_at(split);
+        for member in before {
+            self.raw_member(&parent, member)?.encode(&mut encoder)?;
+        }
+        RawMember {
+            id: joiner_row.id,
+            role: joiner_row.role,
+            signing: joiner_row.signing,
+            service: joiner_row.service,
+            wrap_pk: joiner_wrap_pk,
+        }
+        .encode(&mut encoder)?;
+        for member in after {
+            self.raw_member(&parent, member)?.encode(&mut encoder)?;
+        }
+        match &self.recovery {
+            Some(recovery) => self.raw_member(&parent, recovery)?.encode(&mut encoder)?,
+            None => encoder.null()?,
+        }
+        if self.suite != Suite::V1 {
+            encoder.uint(self.min_suite.as_u64())?;
+        }
+        Ok(self.p256.codec().validate(Form::Core, encoder.finish())?)
+    }
+
+    /// Build the Suite 1 kind 1 body for `add_core`, carrying every current
     /// commitment and committing a fresh wrap of `id_key` and `content_key`
     /// to the joiner. Verify the signed result with `advance` before saving it.
     pub fn add_device<'a>(
@@ -98,6 +175,9 @@ impl VerifiedRoster {
         body: &'a mut [u8],
         wrap: &'a mut [u8],
     ) -> Result<Add<'a>> {
+        if self.suite != Suite::V1 {
+            return Err(Error::Transition);
+        }
         let (head, rest) = body.split_at_mut_checked(2).ok_or(SPACE)?;
         head.copy_from_slice(&BODY_HEAD);
         let core_len = self.add_core(joiner, rest)?.len();
@@ -107,7 +187,7 @@ impl VerifiedRoster {
         let wrap = self.seal_issued_wrap(
             &joiner,
             Checkpoint {
-                version: next_version(self.checkpoint.version)?,
+                version,
                 ..self.checkpoint
             },
             &core_hash,
@@ -118,15 +198,68 @@ impl VerifiedRoster {
             },
             wrap,
         )?;
+        self.finish_add_body(*joiner.id, version, core_len, body, wrap)
+    }
+
+    /// Build the suite-aware kind 1 body and wrap for Suite 1 or Suite 2,
+    /// extracting existing members' raw wrap keys from `parent_cbor` and
+    /// passing `scratch` for Suite 2 X-Wing encapsulation.
+    pub fn add_device_with_parent<'a>(
+        &self,
+        parent_cbor: &[u8],
+        joiner: &[u8],
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        keys: (&[u8; 32], &[u8; 32]),
+        scratch: &mut [u8],
+        outputs: (&'a mut [u8], &'a mut [u8]),
+    ) -> Result<Add<'a>> {
+        let (body, wrap) = outputs;
+        let (head, rest) = body.split_at_mut_checked(2).ok_or(SPACE)?;
+        head.copy_from_slice(&BODY_HEAD);
+        let core_len = self.add_core_with_parent(parent_cbor, joiner, rest)?.len();
+        let core_hash = sha256(&rest[..core_len]);
+        let (joiner_row, joiner_wrap_pk) = self.joiner_with_raw_wrap(joiner)?;
+        let version = next_version(self.checkpoint.version)?;
+        let wrap = self.seal_issued_wrap_for_suite(
+            WrapTarget {
+                suite: self.suite,
+                id: joiner_row.id,
+                role: joiner_row.role,
+                wrap_pk: joiner_wrap_pk,
+                at: Checkpoint {
+                    version,
+                    ..self.checkpoint
+                },
+                core_hash: &core_hash,
+            },
+            entropy,
+            WrapKeys {
+                id: keys.0,
+                content: keys.1,
+            },
+            scratch,
+            wrap,
+        )?;
+        self.finish_add_body(*joiner_row.id, version, core_len, body, wrap)
+    }
+
+    fn finish_add_body<'a>(
+        &self,
+        joiner_id: Id,
+        version: u64,
+        core_len: usize,
+        body: &'a mut [u8],
+        wrap: &'a [u8],
+    ) -> Result<Add<'a>> {
         let issued = Commitment {
-            id: *joiner.id,
+            id: joiner_id,
             version,
             digest: sha256(wrap),
         };
-
         let carried = &self.commitments[..self.commitment_count];
-        let split = carried.partition_point(|row| row.id < *joiner.id);
+        let split = carried.partition_point(|row| row.id < joiner_id);
         let (before, after) = carried.split_at(split);
+        let rest = &mut body[2..];
         let mut out = Encoder::new(&mut rest[core_len..]);
         out.array(carried.len() + 1)?;
         for row in before.iter().chain([&issued]).chain(after) {
@@ -142,7 +275,10 @@ impl VerifiedRoster {
     }
 
     fn device<'a>(&self, descriptor: &'a [u8]) -> Result<Row<'a>> {
-        Row::decode(self.p256.codec().decode(Form::Device, descriptor)?)
+        Row::decode(
+            self.p256.codec().decode(Form::Device, descriptor)?,
+            self.suite,
+        )
     }
 
     fn joiner<'a>(&self, descriptor: &'a [u8]) -> Result<Row<'a>> {
@@ -153,61 +289,115 @@ impl VerifiedRoster {
         Ok(joiner)
     }
 
+    fn joiner_with_raw_wrap<'a>(&self, descriptor: &'a [u8]) -> Result<(Row<'a>, &'a [u8])> {
+        let view = self.p256.codec().decode(Form::Device, descriptor)?;
+        let raw_wrap = view.named(Name::WrapKey)?.bytes()?;
+        if raw_wrap.len() != self.suite.wrap_key_len() {
+            return Err(Error::Transition);
+        }
+        let row = Row::decode(view, self.suite)?;
+        if row.role != 2 || !self.is_fresh(&row) {
+            return Err(Error::Transition);
+        }
+        Ok((row, raw_wrap))
+    }
+
     pub(super) fn seal_issued_wrap<'a>(
         &self,
-        joiner: &Row<'_>,
+        recipient: &Row<'_>,
         at: Checkpoint,
         core_hash: &[u8; 32],
         entropy: &mut NetworkEntropy<impl TryCryptoRng>,
         keys: WrapKeys<'_>,
         wrap: &'a mut [u8],
     ) -> Result<&'a [u8]> {
+        self.seal_issued_wrap_for_suite(
+            WrapTarget {
+                suite: Suite::V1,
+                id: recipient.id,
+                role: recipient.role,
+                wrap_pk: &recipient.wrap,
+                at,
+                core_hash,
+            },
+            entropy,
+            keys,
+            &mut [],
+            wrap,
+        )
+    }
+
+    pub(super) fn seal_issued_wrap_for_suite<'a>(
+        &self,
+        target: WrapTarget<'_>,
+        entropy: &mut NetworkEntropy<impl TryCryptoRng>,
+        keys: WrapKeys<'_>,
+        scratch: &mut [u8],
+        wrap: &'a mut [u8],
+    ) -> Result<&'a [u8]> {
+        let wrap_id = wrap_key_id(target.suite, target.wrap_pk)?;
         let (head, rest) = wrap.split_at_mut_checked(2).ok_or(SPACE)?;
         head.copy_from_slice(&WRAP_HEAD);
         let mut out = Encoder::new(rest);
-        out.array(9)?;
-        out.uint(Form::WrapHeader as u64)?;
-        out.bytes(core_hash)?;
-        out.uint(at.version)?;
-        out.uint(at.epoch)?;
-        out.bytes(&at.collection)?;
-        out.uint(1)?;
-        out.bytes(joiner.id)?;
-        out.uint(joiner.role.into())?;
-        out.bytes(joiner.wrap)?;
+        write_wrap_header(
+            &mut out,
+            target.suite,
+            target.core_hash,
+            target.at,
+            target.id,
+            target.role,
+            &wrap_id,
+        )?;
         let header_len = out.finish().len();
-        let header = &rest[..header_len];
+        let (header, tail) = rest.split_at_mut(header_len);
         // Wrap info is the header under its own tag, the second byte.
         let mut info = [0; MAX_WRAP_HEADER];
         let info = info.get_mut(..header_len).ok_or(SPACE)?;
         info.copy_from_slice(header);
         info[1] = Form::WrapInfo as u8;
 
-        let mut payload = Zeroizing::new([0; PAYLOAD_LEN + 16]);
-        let mut out = Encoder::new(&mut payload[..PAYLOAD_LEN]);
-        out.array(3)?;
-        out.uint(Form::WrapPayload as u64)?;
-        out.bytes(keys.id)?;
-        out.bytes(keys.content)?;
-        let sealed = seal_wrap(
-            entropy,
-            joiner.wrap,
-            info,
-            header,
-            &mut payload[..PAYLOAD_LEN],
-        )
-        .map_err(|error| match error {
+        let mut payload = encode_wrap_payload(keys.id, keys.content)?;
+        let map_err = |error| match error {
             crypto::Error::Entropy | crypto::Error::ClonedState => Error::Entropy,
             _ => Error::Wrap,
-        })?;
-        payload[PAYLOAD_LEN..].copy_from_slice(&sealed.tag);
-
-        let mut out = Encoder::new(&mut rest[header_len..]);
-        out.bytes(&sealed.encapsulation)?;
+        };
+        let mut out = Encoder::new(tail);
+        match target.suite {
+            Suite::V1 => {
+                let pk: &[u8; 32] = target.wrap_pk.try_into().map_err(|_| Error::Wrap)?;
+                let sealed = seal_wrap(entropy, pk, info, header, &mut payload[..PAYLOAD_LEN])
+                    .map_err(map_err)?;
+                payload[PAYLOAD_LEN..].copy_from_slice(&sealed.tag);
+                out.bytes(&sealed.encapsulation)?;
+            }
+            Suite::V2 => {
+                let pk: &[u8; XWING_PK_LEN] = target.wrap_pk.try_into().map_err(|_| Error::Wrap)?;
+                let sealed = seal_wrap_v2(
+                    entropy,
+                    pk,
+                    info,
+                    header,
+                    &mut payload[..PAYLOAD_LEN],
+                    scratch,
+                )
+                .map_err(map_err)?;
+                payload[PAYLOAD_LEN..].copy_from_slice(&sealed.tag);
+                out.bytes(&sealed.encapsulation)?;
+            }
+        }
         out.bytes(&payload[..])?;
         let len = 2 + header_len + out.finish().len();
         Ok(self.p256.codec().validate(Form::Wrap, &wrap[..len])?)
     }
+}
+
+pub(super) struct WrapTarget<'a> {
+    pub(super) suite: Suite,
+    pub(super) id: &'a Id,
+    pub(super) role: u8,
+    pub(super) wrap_pk: &'a [u8],
+    pub(super) at: Checkpoint,
+    pub(super) core_hash: &'a [u8; 32],
 }
 
 pub(super) struct WrapKeys<'a> {

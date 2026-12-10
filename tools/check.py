@@ -42,6 +42,7 @@ SERVER = "newt-hub-server"
 PROTOCOL_FEATURE_SETS = (
     ("--no-default-features",),
     ("--no-default-features", "--features", "client-crypto"),
+    ("--no-default-features", "--features", "sdk-crypto"),
     ("--no-default-features", "--features", "crypto-vectors"),
     ("--no-default-features", "--features", "host-verify"),
     ("--no-default-features", "--features", "reviewed-ca-date-exception"),
@@ -50,7 +51,7 @@ PROTOCOL_FEATURE_SETS = (
 )
 
 EMBEDDED_TARGET = "riscv32imc-unknown-none-elf"
-EMBEDDED_FEATURE_SETS = ((), ("client-crypto",))
+EMBEDDED_FEATURE_SETS = ((), ("client-crypto",), ("sdk-crypto",))
 # rustc reports this when any crate linked into an image without a global
 # allocator depends on `alloc`.
 ALLOCATOR_ERROR = "no global memory allocator found"
@@ -334,6 +335,7 @@ newt-hub-protocol = {{ path = "{protocol}", default-features = false }}
 
 [features]
 client-crypto = ["newt-hub-protocol/client-crypto"]
+sdk-crypto = ["newt-hub-protocol/sdk-crypto"]
 
 [workspace]
 """

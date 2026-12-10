@@ -213,3 +213,62 @@ pub fn canonical_x25519(key: &[u8; 32]) -> bool {
     };
     key.iter().rev().cmp(PRIME.iter().rev()).is_lt()
 }
+
+/// Canonical low-order Curve25519 u-coordinates (`< 2^255 - 19`) that yield an
+/// all-zero shared secret under any clamped X25519 scalar.
+pub fn is_low_order_x25519(key: &[u8; 32]) -> bool {
+    const LOW_ORDER: [[u8; 32]; 5] = [
+        [0; 32],
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ],
+        [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ],
+        [
+            0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+            0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+            0xd0, 0x9f, 0x11, 0x57,
+        ],
+        [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ],
+    ];
+    LOW_ORDER.iter().any(|point| point == key)
+}
+
+/// FIPS 203 Section 7.2 ML-KEM-768 encapsulation key modulus check: every
+/// 12-bit little-endian coefficient in the first 1,152 bytes must be `< 3329`.
+pub fn canonical_mlkem768_ek(ek: &[u8; 1184]) -> bool {
+    const Q: u16 = 3329;
+    let mut offset = 0;
+    while offset < 1152 {
+        let b0 = u16::from(ek[offset]);
+        let b1 = u16::from(ek[offset + 1]);
+        let b2 = u16::from(ek[offset + 2]);
+        let d0 = b0 | ((b1 & 0x0f) << 8);
+        let d1 = (b1 >> 4) | (b2 << 4);
+        if d0 >= Q || d1 >= Q {
+            return false;
+        }
+        offset += 3;
+    }
+    true
+}
+
+/// X-Wing (`0x647a`) encapsulation key check: canonical FIPS 203 ML-KEM-768
+/// key (`1,184 B`) followed by a canonical, non-low-order X25519 key (`32 B`).
+pub fn canonical_xwing_pk(key: &[u8; 1216]) -> bool {
+    let Some(ek_m) = key.first_chunk::<1184>() else {
+        return false;
+    };
+    let Some(pk_x) = key.last_chunk::<32>() else {
+        return false;
+    };
+    canonical_mlkem768_ek(ek_m) && canonical_x25519(pk_x) && !is_low_order_x25519(pk_x)
+}

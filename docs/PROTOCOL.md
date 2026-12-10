@@ -10,7 +10,7 @@ The protocol supports end-to-end encrypted handoff of reading positions between 
 
 Use RFC 8949 §4.2.1 core deterministic CBOR with exact positional arrays, shortest unsigned integers, definite lengths, fixed-width opaque byte strings and explicit nulls where specified. The registry MUST assign distinct numeric purpose tags and explicit wire versions and suites. Reject maps, floats, negative integers, CBOR tags, trailing bytes, extra or missing fields, duplicate roster IDs or keys and unsorted lists. Specify a single order for each list, UTF-8 fields and encoded-byte limits. Signing MUST preserve validated text bytes. Decode within bounds for depth, size and count, then re-encode and compare before trusting the value. Endpoints MUST reject unsupported versions and inputs outside the published bounds before allocating from untrusted lengths. Origins are canonical HTTPS origins fixed at enrollment and compared by exact canonical bytes.
 
-**Key encodings and uniqueness.** An X25519 public key is a 32-byte little-endian u-coordinate. Reject it if the most significant bit of the last byte is set or if u ≥ 2^255 − 19; encoders MUST emit only canonical values. Reject an all-zero X25519 shared secret. A P-256 public key is uncompressed SEC1 (b65, prefix 0x04) and MUST be a valid point on the curve, not the point at infinity. Within one roster, every device ID and recovery ID MUST be distinct, and every public key byte string MUST be distinct across all members and all key slots (signing, service and wrap); a member MUST NOT reuse one key in two slots. Reject a roster, pair start or descriptor that violates this.
+**Key encodings and uniqueness.** An X25519 public key is a 32-byte little-endian u-coordinate. Reject it if the most significant bit of the last byte is set or if u ≥ 2^255 − 19; encoders MUST emit only canonical values. Reject an all-zero X25519 shared secret. A Suite 2 X-Wing (`0x647a`) public key is `b1216` (`ek_M (1184 B) || pk_X (32 B)`): reject any `ek_M` with a 12-bit coefficient ≥ 3329 (FIPS 203 §7.2 modulus check), reject any non-canonical or small-order `pk_X` on encapsulation, and reject any small-order `ct_X` on decapsulation. A P-256 public key is uncompressed SEC1 (b65, prefix 0x04) and MUST be a valid point on the curve, not the point at infinity. Within one roster, every device ID and recovery ID MUST be distinct, and every public key byte string MUST be distinct across all members and all key slots (signing, service and wrap); a member MUST NOT reuse one key in two slots. Reject a roster, pair start or descriptor that violates this.
 
 **Bounds.** Every `bytes`, `text` and `list<T>` field has a published maximum encoded length or count. Codecs MUST take these bounds as explicit per-schema parameters and enforce them before reading or allocating. Use the version 1 limits in SPEC-WIRE-1. Fixed-width fields require their exact lengths irrespective of the bounds supplied by the caller.
 
@@ -55,6 +55,9 @@ Every successor MUST increment roster_version by one and have exactly one main S
 | Replace Recovery Backup | Replace the recovery recipient with a new ID and fresh keys | Authority | +1 | Fresh wraps for the successor recipients |
 | Turn off Recovery Backup | Remove the recovery descriptor | Authority | +1 | Fresh wraps for the successor recipients |
 | Replace lost authority | Remove the lost authority, install one freshly proven authority, keep only explicitly confirmed verified surviving members and preserve the recovery descriptor | Current recovery signer | +1 | Fresh wraps for the successor recipients |
+| Upgrade suite / wrap keys (kind 8) | Preserve all device and recovery identities, roles, signing keys and service keys while upgrading `suite` to 2, ratcheting `min_suite`, and/or rotating Suite 2 wrap keys | Authority | +1 | Fresh wraps for the successor recipients |
+
+**Suite agility and monotonic `min_suite`.** Supported suites are `1` (classical X25519/AES-128-GCM wraps) and `2` (hybrid X-Wing `0x647a`/AES-256-GCM wraps); reject suite `0` or any suite `≥ 3`. Suite 1 `Genesis` and `Core` imply `min_suite = 1` and remain byte-identical. Suite 2 `Genesis` and `Core` carry an explicit trailing `min_suite` field. Across every transition kind `1..=8`—explicitly including `kind = 7` (recovery takeover)—a successor MUST satisfy `next.min_suite >= parent.min_suite` and `next.suite >= next.min_suite`, and every verified wrap MUST satisfy `wrap.suite == issuing.suite` and `wrap.suite >= min_suite`. Non-upgrade transitions (`kind != 8`) MUST keep `next.suite == parent.suite` and unchanged wrap keys for retained members. Agile pairing uses a 17-element `PairStart` carrying both peers' sorted `supported_suites` lists and `selected_suite = max(common_suites)`, hashed into SAS and signed in `EnrollmentAttestation`; joiners MUST verify `fetched_roster.min_suite >= PairStart.selected_suite` before activation.
 
 A fresh replacement descriptor MUST use an ID and keys absent from the immediate parent roster. An ordinary device wrap-key replacement MUST exclude the old recipient through the removal path, then use authenticated enrollment for the new key. Transfer followed by removal covers a departing ordinary authority. At epoch zero the genesis device initially has no commitment because it derives the keys locally. Transfer adds its commitment if its bound role changes. Further successors carry that commitment under the same rules as for other devices. A signed transition MUST carry eligible commitments for every unchanged descriptor with a current-epoch commitment. A rotation MUST issue wraps for all and only the successor recipients. Retire superseded service grants through SPEC-HUB-2. An intact signature from a stolen authority can still enroll a new member after pairing. Show every adopted roster change. Warn before Forget on a sole authority and offer transfer.
 
@@ -63,6 +66,14 @@ A fresh replacement descriptor MUST use an ID and keys absent from the immediate
 Use RFC 9180 Base mode with DHKEM(X25519, HKDF-SHA256) 0x0020, HKDF-SHA256 0x0001 and AES-128-GCM 0x0001. Use one fresh encapsulation per recipient and one seal per context. Never serialize sender state. Persist an immutable package for publication and retry identical bytes. Use live entropy even though record AEAD is misuse-resistant.
 
 Hash the canonical core before sealing. The canonical wrap header and HPKE info each bind the issuing core hash, issuing roster_version, key_epoch, collection, suite, recipient ID, role and exact wrap public key, under separate purpose domains. Use the header as AAD. The payload holds the scoped ID key and current content key. Each commitment identifies the recipient, issuing roster_version and SHA-256 of the complete canonical wrap. Verify the exact commitment set, descriptor, epoch and wrap digest before opening. A carried wrap uses its original verified issuing context in the same epoch. The commitment list in the signed body is the source for wrap verification. The rotation manifest covers records only.
+
+## SPEC-WRAP-2 · Suite 2 post-quantum hybrid wraps
+
+Suite 2 replaces only the recipient wrap KEM/AEAD with RFC 9180 Base mode using `X-Wing` (`KEM_ID = 0x647a`, `draft-connolly-cfrg-xwing-kem`), `HKDF-SHA256` (`KDF_ID = 0x0001`) and `AES-256-GCM` (`AEAD_ID = 0x0002`); record encryption remains RFC 8452 AES-256-GCM-SIV (`SPEC-RECORD-2`).
+
+- **X-Wing (`0x647a`) derivation and combiner.** A 32-byte `seed` expands via `SHAKE256(seed)` to 96 bytes: `(d, z)` (64 B) for deterministic FIPS 203 ML-KEM-768 KeyGen and 32 B X25519 scalar `sk_X`. The public key is `wrap_pk = ek_M (1,184 B) || pk_X (32 B)` (`1,216 B`) and the encapsulation is `enc = ct_M (1,088 B) || ct_X (32 B)` (`1,120 B`). The shared secret is `SHA3-256(ss_M || ss_X || ct_X || pk_X || 0x5c2e2f2f5e5c)`. Corrupted `ct_M` follows ML-KEM-768 implicit rejection cleanly through the combiner; small-order `pk_X` or `ct_X` and non-canonical `ek_M` MUST fail closed.
+- **Recipient key digest binding.** Suite 2 `WrapHeader` and `WrapInfo` store the 32-byte digest `SHA-256("newt-hub-wrap-pk-v2" || wrap_pk)` in the `wrap key` field (keeping the canonical Suite 2 wrap at most `1,354 B`, within the `1,408 B` wrap budget). The complete `WrapHeader` is passed as HPKE AAD and `WrapInfo` as HPKE `info`. Before opening, the recipient MUST verify in constant time that `SHA-256("newt-hub-wrap-pk-v2" || xwing_pk(seed))` equals `WrapHeader.wrap_key`, binding the full 1,216-byte public key against key-substitution attacks.
+- **Paper Recovery Backup derivation.** Suite 2 Recovery derives its 32-byte X-Wing seed as `HKDF-SHA256(IKM = secret, salt = "", info = "newt-hub-recovery-xwing-v2")`, preserving the existing 49-byte / 110-character paper recovery code unchanged.
 
 ## SPEC-RECORD-1 · Identity and locator
 
@@ -214,6 +225,9 @@ The approved protocol crate pins below disable direct default features. Cargo.lo
 | aes 0.9.4 | zeroize |
 | aes-gcm 0.11.1 | zeroize |
 | polyval 0.7.3 | none |
+| ml-kem 0.3.7 | zeroize |
+| sha3 0.12.0 | zeroize |
+| shake 0.1.0 | zeroize |
 | p256 0.14.0 | ecdsa, host only |
 
 Host tools use Rust 1.93.1. Device P-256 uses the pinned SDK's ECDSA and its blinding path through `ecdsa::P256Port`. The crate derives the RFC 6979 nonces itself, so the private scalar never enters the SDK's heap-backed HMAC-DRBG, normalizes low-s, and asks the port to scrub the stack after each signature. Host and device run the same roster verifier with their own P-256 point check and prehash verifier. The verifier requires 1 ≤ r < n and 1 ≤ s ≤ ⌊n/2⌋ before it calls the prehash verifier, so a platform port cannot admit high-s. A verified roster state is a fixed-capacity copy that holds no reference to the successor buffer, so one buffer serves every step. A decision on the proposed Mbed TLS upgrade to at least 3.6.8 is required before device freeze. Record effective TLS validation for both trust modes, including CA date behavior. Backup entry timing and errors qualify the entry format before shipping it.
@@ -250,15 +264,15 @@ The origin is ASCII `https://host[:port]` with lowercase ASCII hostname (IDNs in
 
 | Tag | Name | Array fields following the tag |
 |---|---|---|
-| 1 | genesis | version, suite, initial device descriptor |
-| 2 | core | version, suite, collection, parent head, kind, roster version, epoch, list<device descriptor>, recovery descriptor or null |
+| 1 | genesis | version, suite, initial device descriptor[, min_suite (Suite 2 only)] |
+| 2 | core | version, suite, collection, parent head, kind, roster version, epoch, list<device descriptor>, recovery descriptor or null[, min_suite (Suite 2 only)] |
 | 3 | signed body | core, list<commitment>, rotation manifest, ManifestRoot or null |
 | 4 | signed successor | signed body, signature |
-| 5 | wrap header | core hash, issuing roster version, epoch, collection, suite, recipient ID, role, wrap key |
+| 5 | wrap header | core hash, issuing roster version, epoch, collection, suite, recipient ID, role, wrap key (b32 raw X25519 for Suite 1; `SHA-256("newt-hub-wrap-pk-v2" \|\| wrap_pk)` b32 for Suite 2) |
 | 6 | wrap info | same fields as wrap header, with this tag |
-| 7 | wrap | wrap header, HPKE encapsulation b32, sealed payload bytes with HPKE tag |
+| 7 | wrap | wrap header, HPKE encapsulation (b32 for Suite 1; b1120 for Suite 2), sealed payload bytes with HPKE tag |
 | 8 | wrap payload | ID key, content key |
-| 9 | pair start | version, suite, challenge A, challenge B, role A (1), role B (2), origin text, trust descriptor, genesis hash, head hash, roster version, epoch, descriptor A, proposed descriptor B |
+| 9 | pair start | version, suite, challenge A, challenge B, role A (1), role B (2), origin text, trust descriptor, genesis hash, head hash, roster version, epoch, descriptor A, proposed descriptor B[, supported_a, supported_b (agile 17-element form)] |
 | 10 | pair commitment | pair start, B share b32 |
 | 11 | SAS info | SHA-256(T) |
 | 12 | confirmation info | role, SHA-256(T) |
@@ -295,7 +309,7 @@ The origin is ASCII `https://host[:port]` with lowercase ASCII hostname (IDNs in
 
 Positional nested arrays are as follows.
 
-- Device descriptor = [device ID, role, signing key b65, service key b65, wrap key b32]. Recovery descriptor = [recovery ID, signing key b65, service key b65, wrap key b32]. Roles are 1 authority, 2 ordinary, and 3 recovery. Pairing roles are distinct from roster roles. Kinds 1–7 follow the order of the SPEC-ROSTER-2 table.
+- Device descriptor = [device ID, role, signing key b65, service key b65, wrap key (b32 for Suite 1, b1216 for Suite 2)]. Recovery descriptor = [recovery ID, signing key b65, service key b65, wrap key (b32 for Suite 1, b1216 for Suite 2)]. Roles are 1 authority, 2 ordinary, and 3 recovery. Pairing roles are distinct from roster roles. Kinds 1–8 follow the order of the SPEC-ROSTER-2 table.
 - Commitment = [recipient ID, issuing roster version, wrap digest]. T = [pair start, commitment digest, A share b32, B share b32]. Derive each 32-byte confirmation key using confirmation info, and MAC the canonical confirmation input with HMAC-SHA256. Possession, enroll approval and cutover intent signatures sign SHA-256 of their respective canonical arrays. The enrollment attestation packages the two confirmation MACs followed by signing proofs A and B and service proofs A and B.
 - Record envelope = [record header, nonce b12, ciphertext bytes, tag b16]. Locator padding is an unsigned two-byte big-endian encoded length followed by exactly that many canonical locator bytes and zeros through the fixed bucket. Reject out-of-range lengths and any nonzero padding.
 - Source inventory row = [book ID, source revision, source digest]. Manifest row = [source inventory row, replacement digest or null, loss reason code or null]. Exactly one of replacement and reason is present. Both outcomes are the source's next revision, so reject a row whose source revision is 2^32−1. Loss reason codes are 1 missing and 2 corrupt; reject any other value. A row with a reason stands for the drop [25, book ID, source revision, source digest, reason code], rebuilt from the row and never sent separately. Its canonical bytes are `85 18 19 50` ‖ book ID (16 B) ‖ source revision as a shortest-form CBOR uint ‖ `58 20` ‖ source digest (32 B) ‖ the one-byte code `01` or `02`. The drop digest is SHA-256 of those bytes, and its logical revision is source revision plus one.

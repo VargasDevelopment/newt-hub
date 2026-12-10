@@ -2,7 +2,7 @@ use std::{fs, io, path::Path, time::Duration};
 
 use newt_hub_protocol::{
     verify::p256_point,
-    wire::{Codec, Form, V1Bounds},
+    wire::{Codec, Form, Suite, V1Bounds},
 };
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, config::DbConfig};
@@ -96,8 +96,9 @@ pub fn downgrade_v6(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // Empty Merkle rotations still have a signed ManifestRoot in the roster.
+// Pin the v6 downgrade check to Suite 1 so Suite >= 2 successors fail closed.
 fn has_merkle_successor(connection: &Connection) -> Result<bool, Box<dyn std::error::Error>> {
-    let codec = Codec::new(&V1Bounds, p256_point);
+    let codec = Codec::with_max_suite(&V1Bounds, p256_point, Suite::V1);
     let mut statement = connection.prepare("SELECT bytes FROM successors")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {

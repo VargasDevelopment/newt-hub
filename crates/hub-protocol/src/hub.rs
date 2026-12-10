@@ -1,6 +1,4 @@
-//! Transport-independent Hub core. An adapter routes each POST body by its
-//! suffix and supplies the configured origin, trusted server time,
-//! transactional storage and entropy.
+//! Transport-independent Hub core: routes POST bodies with origin, time, storage, and entropy.
 
 pub mod client;
 mod cutover;
@@ -20,7 +18,7 @@ use crate::{
     crypto::sha256,
     roster::{P256, VerifiedRoster},
     verify::{p256_point, p256_prehash},
-    wire::{Codec, Fault, Form, MAX_ORIGIN, Name, V1Bounds, next_revision, origin_host},
+    wire::{Codec, Fault, Form, MAX_ORIGIN, Name, Suite, V1Bounds, next_revision, origin_host},
 };
 
 pub use crate::client::{Hash, Id, Operation};
@@ -131,25 +129,23 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
     /// Trusted provisioning boundary until setup lands. Never route it.
     pub fn install_collection(&mut self, genesis: &[u8]) -> Result<Hash> {
         let collection = sha256(genesis);
+        codec().validate(Form::Genesis, genesis)?;
         VerifiedRoster::genesis(P256::HOST, &collection, genesis).map_err(|_| Error::Invalid)?;
         self.storage.transaction(|tx| {
             if tx.collection(&collection)?.is_some() {
                 return Err(Error::Refused);
             }
-            tx.save_collection(
-                collection,
-                Collection {
-                    genesis: genesis.into(),
-                    successors: Vec::new(),
-                    fenced: false,
-                },
-            )?;
+            let record = Collection {
+                genesis: genesis.into(),
+                successors: Vec::new(),
+                fenced: false,
+            };
+            tx.save_collection(collection, record)?;
             Ok(collection)
         })
     }
 
-    /// Trusted provisioning boundary until pairing lands. The service key
-    /// comes from the verified head roster.
+    /// Trusted provisioning boundary until pairing lands. Service key comes from head.
     pub fn issue_grant(&mut self, collection: Hash, device: Id) -> Result<Id> {
         let entropy = &mut self.entropy;
         self.storage.transaction(|tx| {
@@ -719,7 +715,7 @@ impl Context<'_> {
                 // Rotations change the epoch and go through cutover instead.
                 let state = head.advance(signed).map_err(|_| Error::Refused)?;
                 let next = state.checkpoint();
-                if next.epoch != current.epoch {
+                if next.epoch != current.epoch || state.suite() != Suite::V1 {
                     return Err(Error::Refused);
                 }
                 state
@@ -1024,12 +1020,15 @@ fn verify_chain(id: &Hash, collection: &Collection) -> Result<Vec<VerifiedRoster
         states.push(state);
         state = next;
     }
+    if state.suite() != Suite::V1 {
+        return Err(Error::Storage);
+    }
     states.push(state);
     Ok(states)
 }
 
 fn codec() -> Codec<'static> {
-    Codec::new(&V1Bounds, p256_point)
+    Codec::with_max_suite(&V1Bounds, p256_point, Suite::V1)
 }
 
 fn fixed<const N: usize>(value: crate::wire::Value<'_>) -> Result<[u8; N]> {
