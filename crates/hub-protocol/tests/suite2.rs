@@ -409,6 +409,9 @@ fn official_ietf_xwing_kats_and_negative_controls() {
         let eseed = hex_arr::<64>(eseed_h);
         let exp_ss = hex_arr::<32>(ss_h);
         let pk = xwing::public_key(&seed, &mut scratch).unwrap();
+        let mut caller_pk = [0xa5; XWING_PK_LEN];
+        xwing::public_key_into(&seed, &mut caller_pk, &mut scratch).unwrap();
+        assert_eq!(caller_pk, pk, "V{idx} caller output");
         assert!(canonical_xwing_pk(&pk));
         assert!(xwing::check_public_key(&pk, &mut scratch).is_ok());
         assert_eq!(sha256(&pk), hex_arr::<32>(pk_sha_h), "V{idx} pk");

@@ -13,7 +13,7 @@ use newt_hub_protocol::{
     wire::{Codec, Form, V1Bounds},
 };
 
-use support::hub::fresh;
+use support::hub::{Key, core, fresh, sign};
 
 fn hex(line: &str) -> Vec<u8> {
     line.as_bytes()
@@ -627,6 +627,67 @@ fn two_maximal_rotations_verify_through_one_reused_buffer() {
     codec.validate(Form::SignedBody, compact).unwrap();
     assert_eq!(state.checkpoint().version, 34);
     assert_eq!(state.checkpoint().epoch, 26);
+}
+
+#[test]
+fn suite1_inline_successor_maxima_by_device_count() {
+    use newt_hub_protocol::wire::MAX_DEVICES;
+
+    let genesis = fixture("genesis");
+    let chain: Vec<_> = include_str!("fixtures/roster-maximal.txt")
+        .lines()
+        .map(hex)
+        .collect();
+    let codec = Codec::new(&V1Bounds, p256_point);
+    let body = signed_body(&chain[32]);
+    let body = codec.decode(Form::SignedBody, &body).unwrap();
+    let template = codec
+        .decode(Form::Core, body.field(0).unwrap().encoded())
+        .unwrap();
+    let devices: Vec<_> = template
+        .field(7)
+        .unwrap()
+        .items()
+        .unwrap()
+        .map(|device| device.unwrap().encoded())
+        .collect();
+    let recovery = template.field(8).unwrap().encoded();
+    let manifest = body.field(2).unwrap().encoded();
+    let mut parent = verify(&genesis, &chain[..25]);
+    let sizes: [usize; MAX_DEVICES] = [
+        19_235, 19_476, 19_717, 19_958, 20_199, 20_440, 20_681, 20_922,
+    ];
+    for (index, maximum) in sizes.into_iter().enumerate() {
+        let count = index + 1;
+        let checkpoint = parent.checkpoint();
+        let devices = &devices[..count];
+        let commitments: Vec<_> = devices
+            .iter()
+            .copied()
+            .map(|device| (Form::Device, device))
+            .chain([(Form::Recovery, recovery)])
+            .map(|(form, descriptor)| {
+                let descriptor = codec.decode(form, descriptor).unwrap();
+                let id = descriptor
+                    .field(0)
+                    .unwrap()
+                    .bytes()
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                (id, checkpoint.version + 1, [3; 32])
+            })
+            .collect();
+        // Both counters are already two bytes. The replacement keeps the
+        // roster size and carries a new wrap commitment for every recipient.
+        let core = core(&checkpoint, 5, devices, Some(recovery));
+        let successor = sign(&core, &commitments, Some(manifest), &Key::new(1));
+        parent.advance(&successor).unwrap();
+        assert_eq!(successor.len(), maximum, "{count} devices");
+        if count < MAX_DEVICES {
+            parent.advance_in_place(&chain[24 + count]).unwrap();
+        }
+    }
 }
 
 // Each head commits to its mutated wrap, so only the named header field differs
