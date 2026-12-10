@@ -34,7 +34,8 @@ them even when a change looks too small to need them.
 
 ## Check your work
 
-CI runs the full gate on every pull request. Locally, run focused checks:
+CI runs the full gate on every pull request. The gate builds offline, so
+run `cargo fetch --locked` once first. Locally, run focused checks:
 
 | What you changed | Run |
 |---|---|

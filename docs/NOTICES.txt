@@ -12,9 +12,9 @@ The list is the newt-hub binary's linked dependency graph for Linux x86_64:
   cargo tree --locked -p newt-hub-server -e normal,no-proc-macro \
     --target x86_64-unknown-linux-gnu
 
-checked against `cargo metadata --locked --format-version 1`. Build-time
-procedural macros, test-only crates and the protocol crate's optional
-firmware features add nothing to the binary and are not listed. Update
+checked against `cargo metadata --locked --format-version 1`. Build
+scripts, procedural macros, test-only crates and dependencies for other
+targets add nothing to the Linux x86_64 binary and are not listed. Update
 this file whenever Cargo.lock changes.
 
 Other components

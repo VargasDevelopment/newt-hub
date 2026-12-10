@@ -11,9 +11,13 @@ The image can run in two ways:
 - **Direct listener.** Compose starts `newt-hub` itself, which serves HTTPS
   with your certificate. This is the setup the README describes.
 - **Default entrypoint.** Without Compose's entrypoint override, the image runs
-  `deploy/start-hub.sh`, which places the Hub behind a Cloudflare Tunnel
-  connector (`deploy/tunnel/`) and uploads daily encrypted backups to a
+  `deploy/start-hub.sh`, which runs the Hub behind a separate Cloudflare
+  Tunnel connector (`deploy/tunnel/`) and uploads daily encrypted backups to a
   Cloudflare R2 bucket. See [Default entrypoint](#default-entrypoint).
+
+The default `compose.yaml` passes the server only its origin, TLS files and
+database, plus `HUB_LOG_DEVICE_KEY`. Operator controls, a record limit and
+file-free enrollment need the [Compose override](#compose-override) below.
 
 ## Origin and TLS
 
@@ -34,36 +38,20 @@ on a durable volume. Compose keeps `/data/hub.sqlite` and its WAL in the
 `hub-data` volume. Run one Hub per database. `docker compose down` keeps the
 volume; its `--volumes` option deletes it.
 
-## Operator controls
+## Compose override
 
-Operator controls need a control directory: an existing directory on the
-same volume that the server reads with `--control-dir`. It holds the Hub's
-mode:
-
-| Mode | Effect |
-|---|---|
-| `open` | Sync, setup files and enrollment all work. |
-| `sync-only` | Existing readers sync and reconcile. New setup and pairing are paused. |
-| `closed` | Every service request gets HTTP 503 and logs a `fenced` event. |
-
-A missing, unreadable or invalid mode reads as `closed`, so a new control
-directory starts closed. Commands wait for any operation already in progress
-to finish, and the mode survives restarts and image updates.
-
-To add a control directory to the Compose setup, create it and choose a mode
-while the Hub still runs without it:
-
-```sh
-docker compose exec hub install -d -m 0700 /data/control
-docker compose exec hub newt-hub control open /data/control
-```
-
-Then add `compose.override.yaml` next to `compose.yaml` (Compose reads it
-automatically) and run `docker compose up -d`:
+Compose reads `compose.override.yaml` next to `compose.yaml` automatically.
+Use it for every optional server setting, so updates to `compose.yaml` stay
+clean. This one enables [operator controls](#operator-controls), sets the
+record limit and turns on [file-free enrollment](#enrollment-and-capacity);
+keep only the lines you need. Its `command` replaces the one in
+`compose.yaml`, so it repeats the required flags.
 
 ```yaml
 services:
   hub:
+    environment:
+      - HUB_ENROLLMENT_CAPACITY=10
     command:
       - --origin
       - ${HUB_ORIGIN:?set the public HTTPS origin}
@@ -77,9 +65,41 @@ services:
       - /data/hub.sqlite
       - --control-dir
       - /data/control
+      - --max-records
+      - "4096"
 ```
 
-Change and check the mode with:
+Apply a change with `docker compose up -d`; `docker compose restart` doesn't
+read it.
+
+## Operator controls
+
+Operator controls need a control directory: an existing directory on the
+same volume that the server reads with `--control-dir`. It holds the Hub's
+mode:
+
+| Mode | Effect |
+|---|---|
+| `open` | Sync, setup files and enrollment all work. |
+| `sync-only` | Existing readers sync and reconcile. New setup and pairing are paused. |
+| `closed` | Service requests get HTTP 503 and log a `fenced` event. File-free enrollment gets its own paused answer (below). |
+
+A missing, unreadable or invalid mode reads as `closed`, so a new control
+directory starts closed. Commands wait for any operation already in progress
+to finish, and the mode survives restarts and image updates.
+
+To add a control directory to the Compose setup, create it and choose a mode
+while the Hub still runs without it:
+
+```sh
+docker compose exec hub install -d -m 0700 /data/control
+docker compose exec hub newt-hub control open /data/control
+```
+
+Then add `--control-dir /data/control` with the
+[Compose override](#compose-override) and run `docker compose up -d`. The
+retire, wipe and restore steps below need this. Change and check the mode
+with:
 
 ```sh
 docker compose exec hub newt-hub control status /data/control
@@ -105,14 +125,17 @@ replaces any earlier unused one, and the command refuses while a pairing is
 in progress.
 
 File-free enrollment is off by default. Set `HUB_ENROLLMENT_CAPACITY` in the
-server's environment to the number of collections the Hub may hold (`0`
-admits no new ones) and restart. Unset it to turn enrollment off again. The
-count includes retired collections. `pause-enrollment` also pauses file-free
-enrollment and pairing codes; a reader can still cancel its own pending
-pairing. Before you enable it on a Hub that anyone on the internet can reach,
+server's environment (with Compose, in the [override](#compose-override)) to
+the number of collections the Hub may hold (`0` admits no new ones) and
+restart. Remove it to turn enrollment off again. The count includes retired
+collections. While enrollment is off, full, paused or `closed`, the endpoint
+answers HTTP 503 with CBOR `[1]` (full) or `[2]` (off or paused).
+`pause-enrollment` also pauses pairing codes; a reader can still cancel its
+own pending pairing. Before you enable it on a Hub that anyone on the internet can reach,
 put a request rate limit in front of `/v1/`.
 
-`--max-records` (default 4,096) caps the live records in each collection.
+`--max-records` (default 4,096; with Compose, set it in the
+[override](#compose-override)) caps the live records in each collection.
 Lowering it only limits new records. Existing records stay readable and
 updatable.
 
@@ -122,12 +145,17 @@ its outstanding challenge stays valid. Budgets start full after a restart.
 
 ## Retire a lost or stolen device
 
+These steps need [operator controls](#operator-controls).
+
 Retire one device's grant without taking the Hub offline. First list the
-active grants to find the 64-hex collection ID and 32-hex device ID:
+devices that are not yet retired, to find the 64-hex collection ID and 32-hex
+device ID:
 
 ```sh
 docker compose exec -T hub sqlite3 -batch -bail -readonly /data/hub.sqlite \
-  'SELECT lower(hex(collection)), lower(hex(scope)) FROM grants WHERE expires IS NULL;'
+  'SELECT lower(hex(collection)), lower(hex(scope)) FROM grants g
+   WHERE expires IS NULL AND NOT EXISTS (SELECT 1 FROM retired_devices r
+   WHERE r.collection = g.collection AND r.device = g.scope);'
 docker compose exec hub newt-hub control retire <collection-hex> <device-hex> \
   /data/hub.sqlite /data/control
 ```
@@ -339,10 +367,29 @@ deploy/backup.sh drill backups/live/YYYY-MM-DD.sqlite.age \
 
 The drill refuses a digest mismatch, a wrong key, a wrong origin, a corrupt
 file or an existing output. For a `live` object it also writes
-`<output>.restored-closed`. To restore into this setup, enter offline
-maintenance, place the copy with step 3 of [Restore](#restore) at
-`/data/<dataset>/hub.sqlite`, and keep `/data/control/restored-closed` for
-live data.
+`<output>.restored-closed`, a reminder that the copy must stay closed.
+
+To restore a drilled copy into this setup, with the same limits as
+[Restore](#restore):
+
+1. Run `newt-hub control mark-restored-closed /data/control`. Do this for
+   every live restore, before the copy reaches `/data`.
+2. Enter [offline maintenance](#offline-maintenance).
+3. Transfer the drilled file to `/data/control/verified.sqlite` and check its
+   SHA-256 on both ends. Then, in the maintenance shell:
+
+   ```sh
+   sqlite3 -batch -bail /data/<dataset>/hub.sqlite '.backup /data/control/pre-restore.sqlite'
+   sqlite3 -batch -bail /data/<dataset>/hub.sqlite \
+     'PRAGMA synchronous=FULL;' '.restore /data/control/verified.sqlite' \
+     'PRAGMA integrity_check;'
+   rm /data/control/verified.sqlite
+   ```
+
+   Require `ok`.
+4. Leave offline maintenance. A `live` dataset stays in maintenance while
+   `/data/control/restored-closed` exists; a `synthetic` one starts
+   `closed`.
 
 ### Offline maintenance
 
