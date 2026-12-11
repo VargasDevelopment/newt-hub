@@ -14,6 +14,7 @@ newt-hub-protocol = { path = "../hub-protocol", features = ["client-crypto", "ho
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["net", "rt-multi-thread", "sync", "time"] }
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
+postgres = { version = "=0.19.15", default-features = false }
 getrandom = { version = "=0.4.3", default-features = false }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
 # Pin aws-lc-rs and prefer hybrid X25519MLKEM768 key exchange in TLS 1.3.

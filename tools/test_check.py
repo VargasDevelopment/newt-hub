@@ -60,6 +60,12 @@ class ProductionViolations(unittest.TestCase):
                 violations = check.production_violations(tree(PROTOCOL_LINE.format(f"client-crypto,{feature}")))
                 self.assertEqual(violations, [f"newt-hub-protocol feature {feature} is enabled in production"])
 
+    def test_a_server_feature_is_reported(self) -> None:
+        server = SERVER_LINE + "default,test-faults"
+        violations = check.production_violations(
+            "\n".join((server, PROTOCOL_LINE.format("client-crypto,default,host-verify"))))
+        self.assertEqual(violations, ["newt-hub-server feature test-faults is enabled in production"])
+
     def test_the_differential_hpke_crate_is_reported(self) -> None:
         violations = check.production_violations(tree(PROTOCOL_LINE.format("client-crypto"), "hpke v0.15.1|aes,x25519"))
         self.assertEqual(violations, ["test-only package hpke is in the production graph"])

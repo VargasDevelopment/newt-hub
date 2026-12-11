@@ -42,5 +42,8 @@ jobs:
         run: rustup toolchain install
       - name: Fetch locked dependencies
         run: cargo fetch --locked
+      # The storage controls run against the Dockerfile's pinned PostgreSQL 17.
+      - name: Export the pinned PostgreSQL 17 test binaries
+        run: tools/postgres.sh
       - name: Run every mutation control
         run: python3 tools/check.py --suite controls
