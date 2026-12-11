@@ -595,6 +595,7 @@ fn local_control_fences_setup_and_sync_on_a_running_hub() {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, expected);
+        output.stderr
     };
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     assert_eq!(post(&mut net, "challenge", &challenge), unavailable);
@@ -609,7 +610,18 @@ fn local_control_fences_setup_and_sync_on_a_running_hub() {
 
     command("pause-enrollment", b"sync-only\n");
     assert_eq!(post(&mut net, "setup/first", &[]), unavailable);
+    assert_eq!(post(&mut net, "setup/join", &[]), StatusCode::BAD_REQUEST);
+    command("pause-pairing", b"paused\n");
+    assert_eq!(
+        command("status", b"sync-only\n"),
+        b"pairing control: paused\n"
+    );
     assert_eq!(post(&mut net, "setup/join", &[]), unavailable);
+    command("resume-pairing", b"enabled\n");
+    assert_eq!(
+        command("status", b"sync-only\n"),
+        b"pairing control: enabled\n"
+    );
     assert!(newt_hub_server::add_a_newt(&config, &dir.0.join("second")).is_err());
     assert!(!dir.0.join("second").exists());
     assert_eq!(post(&mut net, "challenge", &challenge), StatusCode::OK);
@@ -674,6 +686,11 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     let control_path = control_dir.to_str().unwrap();
     let db_path = config.database.to_str().unwrap();
     assert!(run_control(&["resume-sync", control_path]).status.success());
+    assert!(
+        run_control(&["pause-pairing", control_path])
+            .status
+            .success()
+    );
 
     let a = Client::new(HUB_A.0, &trust, grant_a, collection, Key::new(2)).unwrap();
     assert_eq!(

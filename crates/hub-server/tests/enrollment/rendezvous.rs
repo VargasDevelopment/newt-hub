@@ -640,50 +640,90 @@ fn a_verified_proxy_addresses_each_client_bucket() {
 }
 
 #[test]
-fn pausing_enrollment_blocks_open_and_redeem_but_allows_cancel() {
-    use newt_hub_server::control;
+fn pairing_pause_is_independent_of_enrollment_and_sync() {
+    use std::{fs, os::unix::fs::symlink};
+
+    use newt_hub_server::{add_a_newt, control};
 
     let dir = Scratch::new();
     let mut config = https_config(&dir.0);
     let controls = dir.0.join("controls");
-    std::fs::create_dir(&controls).unwrap();
+    fs::create_dir(&controls).unwrap();
     control(&controls, "open").unwrap();
     config.control_directory = Some(controls.clone());
     let instance = Instance::start(&config).unwrap();
     let mut net = Https::new(instance.address(), HOST, &dir.0.join("ca.pem"));
     let main = enrollment(&mut net, MAIN, INDEX);
+    let file = dir.0.join("join.txt");
+    add_a_newt(&config, &file).unwrap();
+    let invite = fs::read_to_string(file).unwrap();
+    let token = hex(invite.lines().nth(4).unwrap()).try_into().unwrap();
+    let attempt = [23; 16];
+    let mut scratch = [0; 512];
+    let join = client::setup_request(&token, &attempt, &member(), &mut scratch).unwrap();
     let opened = open(&mut net, &main);
+
+    let assert_fenced = |net: &mut Https| {
+        for (operation, body) in [
+            (Operation::PairingOpen, &[0x80][..]),
+            (Operation::PairingRedeem, &redeem_request(opened.code)),
+            (Operation::SetupJoin, join),
+        ] {
+            assert_eq!(
+                net.send(operation.suffix(), &["application/cbor"], body.to_vec())
+                    .unwrap(),
+                (StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+                "{operation:?}"
+            );
+        }
+    };
+    let assert_sync_and_cutover = |net: &mut Https| {
+        assert_eq!(
+            main.call(net, Operation::RecordRead, &host::record_read(&[1; 16])),
+            Ok(vec![0xf6])
+        );
+        assert_eq!(
+            net.send(
+                Operation::CutoverBegin.suffix(),
+                &["application/cbor"],
+                Vec::new(),
+            )
+            .unwrap()
+            .0,
+            StatusCode::BAD_REQUEST,
+        );
+    };
+
+    control(&controls, "pause-pairing").unwrap();
+    assert_fenced(&mut net);
+    assert_sync_and_cutover(&mut net);
+
     control(&controls, "pause-enrollment").unwrap();
-    assert_eq!(
-        main.call(&mut net, Operation::PairingOpen, &[0x80]),
-        Err(host::Error::Pending)
-    );
-    assert_eq!(
-        net.send(
-            Operation::PairingRedeem.suffix(),
-            &["application/cbor"],
-            redeem_request(opened.code)
-        )
-        .unwrap(),
-        (StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
-    );
-    assert!(
-        main.call(
-            &mut net,
-            Operation::RecordRead,
-            &host::record_read(&[1; 16])
-        )
-        .is_ok()
-    );
+    assert_fenced(&mut net);
+    assert_sync_and_cutover(&mut net);
+    control(&controls, "resume-pairing").unwrap();
+
+    assert_eq!(redeem(&mut net, opened.code).attempt, opened.attempt);
     cancel(&mut net, &main, &opened);
+    let next = open(&mut net, &main);
+    assert_eq!(redeem(&mut net, next.code).attempt, next.attempt);
+    control(&controls, "pause-pairing").unwrap();
+    cancel(&mut net, &main, &next);
+    control(&controls, "resume-pairing").unwrap();
+    net.post(Operation::SetupJoin, join).unwrap();
+
+    // Even a dangling symlink counts as a pause. A following stat would miss it.
+    let latch = controls.join("pairing-paused");
+    symlink("absent", &latch).unwrap();
+    assert_fenced(&mut net);
+    assert_sync_and_cutover(&mut net);
+
+    control(&controls, "suspend-sync").unwrap();
+    control(&controls, "resume-pairing").unwrap();
+    assert_fenced(&mut net);
     control(&controls, "open").unwrap();
-    assert_eq!(
-        net.send(
-            Operation::PairingRedeem.suffix(),
-            &["application/cbor"],
-            redeem_request(opened.code)
-        )
-        .unwrap(),
-        (StatusCode::FORBIDDEN, Vec::new()),
-    );
+    control(&controls, "mark-restored-closed").unwrap();
+    fs::write(controls.join("mode"), b"open\n").unwrap();
+    control(&controls, "resume-pairing").unwrap();
+    assert_fenced(&mut net);
 }

@@ -312,15 +312,14 @@ fn worker(
     let mut rendezvous = rendezvous::Limits::default();
     start_worker(device_log, move |job, report| {
         let operation = job.operation;
-        let required = match operation {
-            Operation::SetupFirst
-            | Operation::SetupJoin
-            | Operation::SetupPublicFirst
-            | Operation::PairingOpen
-            | Operation::PairingRedeem => control::Mode::Open,
-            _ => control::Mode::SyncOnly,
+        let access = match operation {
+            Operation::SetupFirst | Operation::SetupPublicFirst => control::Access::Enroll,
+            Operation::SetupJoin | Operation::PairingOpen | Operation::PairingRedeem => {
+                control::Access::Pair
+            }
+            _ => control::Access::Sync,
         };
-        let result = control::guarded(control_directory.as_deref(), required, || {
+        let result = control::guarded(control_directory.as_deref(), access, || {
             let monotonic = Instant::now();
             if operation == Operation::PairingRedeem && !rendezvous.admit(job.client_ip, monotonic)
             {

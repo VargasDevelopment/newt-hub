@@ -11,6 +11,7 @@ SETUP = 'crates/hub-protocol/src/hub/setup.rs'
 RENDEZVOUS = 'crates/hub-protocol/src/hub/rendezvous.rs'
 LIMITS = 'crates/hub-server/src/serve/rendezvous.rs'
 HUB = 'crates/hub-protocol/src/hub.rs'
+CONTROL = 'crates/hub-server/src/control.rs'
 CARGO = ['cargo', 'test', '--locked', '--offline', '--all-features', '-p', 'newt-hub-server']
 ENROLLMENT = ['--test', 'enrollment']
 BUCKETS = ['--lib']
@@ -19,6 +20,11 @@ BASELINES = (ENROLLMENT, BUCKETS + ['serve::rendezvous::tests'])
 # Each mutation must reach a named test assertion, so a compilation or setup
 # failure cannot pass as evidence that the safeguard is enforced.
 CONTROLS = {
+    'pairing pause': (
+        CONTROL, 'mode >= Mode::SyncOnly && !is_latched(directory, PAIRING_PAUSED)',
+        'mode >= Mode::SyncOnly',
+        ENROLLMENT, 'rendezvous::pairing_pause_is_independent_of_enrollment_and_sync',
+    ),
     'possession': (
         SETUP, 'if !super::p256_prehash(&initial.service_key, &sha256(&proof), &signature)',
         'if false && !super::p256_prehash(&initial.service_key, &sha256(&proof), &signature)',

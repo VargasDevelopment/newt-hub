@@ -13,16 +13,23 @@ use newt_hub_protocol::hub::{Hash, Hub, Id, RetireError};
 use crate::{SystemEntropy, sqlite::SqliteStorage};
 
 const RESTORED_CLOSED: &str = "restored-closed";
+const PAIRING_PAUSED: &str = "pairing-paused";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Mode {
+enum Mode {
     Closed,
     SyncOnly,
     Open,
 }
 
-fn is_restored_closed(directory: &Path) -> bool {
-    match fs::symlink_metadata(directory.join(RESTORED_CLOSED)) {
+pub(crate) enum Access {
+    Sync,
+    Enroll,
+    Pair,
+}
+
+fn is_latched(directory: &Path, name: &str) -> bool {
+    match fs::symlink_metadata(directory.join(name)) {
         Ok(_) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         // Fail closed if the latch path cannot be inspected.
@@ -40,7 +47,7 @@ impl Mode {
     }
 
     fn read(directory: &Path) -> Self {
-        if is_restored_closed(directory) {
+        if is_latched(directory, RESTORED_CLOSED) {
             return Self::Closed;
         }
         let mut bytes = Vec::new();
@@ -60,7 +67,7 @@ impl Mode {
 
 pub(crate) fn guarded<T>(
     directory: Option<&Path>,
-    required: Mode,
+    access: Access,
     run: impl FnOnce() -> T,
 ) -> Option<T> {
     let Some(directory) = directory else {
@@ -68,7 +75,13 @@ pub(crate) fn guarded<T>(
     };
     let lock = File::open(directory).ok()?;
     lock.try_lock_shared().ok()?;
-    (Mode::read(directory) >= required).then(run)
+    let mode = Mode::read(directory);
+    let allowed = match access {
+        Access::Sync => mode >= Mode::SyncOnly,
+        Access::Enroll => mode == Mode::Open,
+        Access::Pair => mode >= Mode::SyncOnly && !is_latched(directory, PAIRING_PAUSED),
+    };
+    allowed.then(run)
 }
 
 fn open_directory(directory: &Path) -> io::Result<File> {
@@ -103,19 +116,29 @@ fn write_atomic(directory: &Path, lock: &File, name: &str, content: &str) -> io:
     Ok(())
 }
 
-/// The directory must already exist on durable local storage. Replacing
-/// the mode file leaves the directory's lock inode stable across commands.
-pub fn control(directory: &Path, command: &str) -> io::Result<&'static str> {
+/// Read the mode and the independent pairing latch under one lock.
+pub fn control_status(directory: &Path) -> io::Result<(&'static str, bool)> {
     let lock = open_directory(directory)?;
+    lock.lock_shared()?;
+    Ok((
+        Mode::read(directory).label(),
+        is_latched(directory, PAIRING_PAUSED),
+    ))
+}
+
+/// The directory must already exist on durable local storage. Replacing
+/// a control file leaves the directory's lock inode stable across commands.
+pub fn control(directory: &Path, command: &str) -> io::Result<&'static str> {
     if command == "status" {
-        return Ok(Mode::read(directory).label());
+        return control_status(directory).map(|(mode, _)| mode);
     }
+    let lock = open_directory(directory)?;
     lock.lock()?;
     let result = control_locked(directory, &lock, command);
     let unlock = lock.unlock();
-    let mode = result?;
+    let status = result?;
     unlock?;
-    Ok(mode)
+    Ok(status)
 }
 
 fn control_locked(directory: &Path, lock: &File, command: &str) -> io::Result<&'static str> {
@@ -125,9 +148,22 @@ fn control_locked(directory: &Path, lock: &File, command: &str) -> io::Result<&'
         write_atomic(directory, lock, "mode", Mode::Closed.label())?;
         return Ok(Mode::Closed.label());
     }
-    let latched = is_restored_closed(directory);
+    let latched = is_latched(directory, RESTORED_CLOSED);
     let current = Mode::read(directory);
     let next = match command {
+        "pause-pairing" => {
+            write_atomic(directory, lock, PAIRING_PAUSED, PAIRING_PAUSED)?;
+            return Ok("paused");
+        }
+        "resume-pairing" => {
+            match fs::remove_file(directory.join(PAIRING_PAUSED)) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+            lock.sync_all()?;
+            return Ok("enabled");
+        }
         "suspend-sync" => Mode::Closed,
         "pause-enrollment" if current == Mode::Closed => Mode::Closed,
         "pause-enrollment" => Mode::SyncOnly,
@@ -272,7 +308,7 @@ mod tests {
         thread::scope(|workers| {
             let directory = &path;
             let work = workers.spawn(move || {
-                guarded(Some(directory), Mode::SyncOnly, || {
+                guarded(Some(directory), Access::Sync, || {
                     entered.send(()).unwrap();
                     hold.recv().unwrap();
                 })
@@ -292,7 +328,7 @@ mod tests {
             assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
             assert_eq!(suspended.recv().unwrap(), "closed");
         });
-        assert_eq!(guarded(Some(&path), Mode::SyncOnly, || ()), None);
+        assert_eq!(guarded(Some(&path), Access::Sync, || ()), None);
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -312,7 +348,7 @@ mod tests {
             let directory = &path;
             let database = &db;
             let work = workers.spawn(move || {
-                guarded(Some(directory), Mode::SyncOnly, || {
+                guarded(Some(directory), Access::Sync, || {
                     entered.send(()).unwrap();
                     hold.recv().unwrap();
                 })
@@ -355,7 +391,7 @@ mod tests {
         thread::scope(|workers| {
             let directory = &path;
             let work = workers.spawn(move || {
-                guarded(Some(directory), Mode::SyncOnly, || {
+                guarded(Some(directory), Access::Sync, || {
                     entered.send(()).unwrap();
                     hold.recv().unwrap();
                 })
@@ -389,7 +425,7 @@ mod tests {
         // Even if the mode file is overwritten directly, the latch keeps the fence closed.
         fs::write(path.join("mode"), b"open\n").unwrap();
         assert_eq!(control(&path, "status").unwrap(), "closed");
-        assert_eq!(guarded(Some(&path), Mode::SyncOnly, || ()), None);
+        assert_eq!(guarded(Some(&path), Access::Sync, || ()), None);
         assert_eq!(
             control(&path, "resume-sync").unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
@@ -415,7 +451,7 @@ mod tests {
             let directory = &path;
             let database = &db;
             let work = workers.spawn(move || {
-                guarded(Some(directory), Mode::SyncOnly, || {
+                guarded(Some(directory), Access::Sync, || {
                     entered.send(()).unwrap();
                     hold.recv().unwrap();
                 })

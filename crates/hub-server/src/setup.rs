@@ -15,7 +15,7 @@ use crate::{Config, SystemEntropy, serve, sqlite::SqliteStorage};
 pub fn add_a_newt(config: &Config, destination: &Path) -> Result<(), String> {
     crate::control::guarded(
         config.control_directory.as_deref(),
-        crate::control::Mode::Open,
+        crate::control::Access::Enroll,
         || write_invite(config, destination),
     )
     .ok_or_else(|| "Setup is paused.".to_string())?
