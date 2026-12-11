@@ -59,8 +59,10 @@ STD_ERROR = "can't find crate for `std`"
 
 # The shipped server may resolve only these protocol features. Everything
 # else (test-faults, reviewed-ca-date-exception, crypto-vectors, ...) is
-# test-only, and so is the hpke differential-test crate.
+# test-only, and so is the hpke differential-test crate. The server itself
+# ships with no feature but its empty default.
 PRODUCTION_FEATURES = frozenset({"default", "client-crypto", "host-verify"})
+SERVER_FEATURES = frozenset({"default"})
 TEST_ONLY_PACKAGES = frozenset({"hpke"})
 SERVER_PROTOCOL_FEATURES = 'features = ["client-crypto", "host-verify"]'
 
@@ -271,6 +273,11 @@ def production_violations(tree: str) -> list[str]:
         name = package.split(" ", 1)[0]
         if name in TEST_ONLY_PACKAGES:
             violations.append(f"test-only package {name} is in the production graph")
+        if name == SERVER:
+            violations += [
+                f"{SERVER} feature {feature} is enabled in production"
+                for feature in sorted(set(filter(None, features.split(","))) - SERVER_FEATURES)
+            ]
         if name == PROTOCOL:
             protocol_seen = True
             enabled = set(filter(None, features.split(",")))
@@ -303,18 +310,22 @@ def check_production_features() -> None:
 
 
 def production_features_control() -> None:
-    """Prove the guard notices a test-only feature reaching the server."""
+    """Prove the guard notices a test-only feature reaching the server, from
+    the protocol or from a feature of the server's own."""
     with workspace_copy() as copy:
         manifest = copy / "crates/hub-server/Cargo.toml"
         text = manifest.read_text()
-        if text.count(SERVER_PROTOCOL_FEATURES) != 1:
+        if text.count(SERVER_PROTOCOL_FEATURES) != 1 or "[features]" in text:
             raise GateFailure(f"control no longer targets the server's {PROTOCOL} features")
-        manifest.write_text(text.replace(
-            SERVER_PROTOCOL_FEATURES, 'features = ["client-crypto", "host-verify", "test-faults"]'))
+        text = text.replace(
+            SERVER_PROTOCOL_FEATURES, 'features = ["client-crypto", "host-verify", "test-faults"]')
+        manifest.write_text(text + '\n[features]\ndefault = ["test-faults"]\ntest-faults = []\n')
         violations = production_violations(server_production_tree(copy))
-    if not any("test-faults" in violation for violation in violations):
+    expected = [f"{SERVER} feature test-faults is enabled in production",
+                f"{PROTOCOL} feature test-faults is enabled in production"]
+    if violations != expected:
         raise GateFailure(f"production feature guard missed an injected test-faults feature: {violations}")
-    print("PASS: production feature guard detected an injected test-faults feature", flush=True)
+    print("PASS: production feature guard detected injected server and protocol test-faults features", flush=True)
 
 
 # Embedded no_std / allocator-free build

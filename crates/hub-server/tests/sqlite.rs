@@ -15,12 +15,11 @@ use std::{
 use newt_hub_protocol::hub::{
     self, Hash,
     storage::{
-        Challenge, Collection, Cutover, Grant, MemoryStorage, Receipt, ReceiptKey, Record, Relay,
-        Scope, Storage, Transaction,
+        Collection, Cutover, MemoryStorage, Receipt, ReceiptKey, Record, Storage, Transaction,
     },
 };
 use newt_hub_server::sqlite::{OpenError, SqliteStorage};
-use support::Scratch;
+use support::{Scratch, script::script};
 
 const CHILD_DATABASE: &str = "NEWT_HUB_CRASH_DATABASE";
 const CHILD_STOP: &str = "NEWT_HUB_CRASH_STOP";
@@ -280,166 +279,18 @@ fn names_are_paths_and_create_refuses_existing_files() {
     assert_eq!(origin, ORIGIN);
 }
 
-/// One script of writes and reads, logged so two stores can be compared.
-fn script<S: Storage>(store: &mut S) -> Vec<String> {
-    let mut log = Vec::new();
-    let mut step = |result: hub::Result<String>| log.push(format!("{result:?}"));
-    let (c1, c2) = ([1; 32], [2; 32]);
-    let collection = |successors: usize, fenced| Collection {
-        genesis: vec![9; 40],
-        successors: (0..successors).map(|index| vec![index as u8; 8]).collect(),
-        fenced,
-    };
-    step(store.transaction(|tx| {
-        tx.save_collection(c1, collection(3, false))?;
-        tx.save_collection(c1, collection(1, true))?;
-        Ok(format!(
-            "{:?} {:?}",
-            tx.collection(&c1)?,
-            tx.collection(&c2)?
-        ))
-    }));
-
-    let device = Grant {
-        collection: c1,
-        service_key: [4; 65],
-        scope: Scope::Device([1; 16]),
-    };
-    let pairing = Grant {
-        scope: Scope::Pairing {
-            attempt: [2; 16],
-            expires: 600,
-        },
-        ..device
-    };
-    step(store.transaction(|tx| {
-        tx.save_grant([1; 16], device)?;
-        tx.save_grant([2; 16], pairing)?;
-        Ok(format!(
-            "{:?} {:?} {} {} {} {}",
-            tx.grant(&[1; 16])?,
-            tx.grant(&[2; 16])?,
-            tx.has_device_grant(&c1, &[1; 16], &[4; 65])?,
-            tx.has_device_grant(&c1, &[2; 16], &[4; 65])?,
-            tx.has_device_grant(&c1, &[1; 16], &[5; 65])?,
-            tx.has_device_grant(&c2, &[1; 16], &[4; 65])?,
-        ))
-    }));
-    step(store.transaction(|tx| tx.save_grant([1; 16], pairing).map(|()| String::new())));
-
-    let challenge = Challenge {
-        nonce: [5; 32],
-        expires: 60,
-    };
-    step(store.transaction(|tx| {
-        tx.save_challenge([1; 16], Some(challenge))?;
-        let saved = tx.challenge(&[1; 16])?;
-        tx.save_challenge([1; 16], None)?;
-        Ok(format!("{saved:?} {:?}", tx.challenge(&[1; 16])?))
-    }));
-
-    let relay = |attempt, steps: u8| Relay {
-        attempt,
-        expires: 600,
-        messages: (1..=steps).map(|step| vec![step; 4]).collect(),
-    };
-    step(store.transaction(|tx| {
-        tx.save_relay(c1, relay([1; 16], 3))?;
-        tx.save_relay(c1, relay([2; 16], 1))?;
-        Ok(format!("{:?} {:?}", tx.relay(&c1)?, tx.relay(&c2)?))
-    }));
-
-    let record = |revision| Record {
-        revision,
-        digest: [revision as u8; 32],
-        envelope: vec![revision as u8; 16],
-    };
-    step(store.transaction(|tx| {
-        tx.save_record(c1, [1; 16], record(1))?;
-        tx.save_record(c1, [1; 16], record(2))?;
-        tx.save_record(c1, [2; 16], record(1))?;
-        tx.save_record(c2, [1; 16], record(7))?;
-        Ok(format!(
-            "{:?} {:?} {} {}",
-            tx.record(&c1, &[1; 16])?,
-            tx.record(&c2, &[2; 16])?,
-            tx.record_count(&c1)?,
-            tx.record_count(&c2)?
-        ))
-    }));
-
-    let (h1, h2, r) = ([5; 32], [6; 32], [1; 16]);
-    step(store.transaction(|tx| {
-        tx.save_wrap(c1, h1, r, vec![1; 8])?;
-        tx.save_wrap(c1, h2, r, vec![2; 8])?;
-        tx.save_wrap(c2, h1, r, vec![3; 8])?;
-        tx.delete_wrap(&c1, &h1, &r)?;
-        Ok(format!(
-            "{:?} {:?} {:?}",
-            tx.wrap(&c1, &h1, &r)?,
-            tx.wrap(&c1, &h2, &r)?,
-            tx.wrap(&c2, &h1, &r)?
-        ))
-    }));
-
-    // 300 receipts with tied expiries in c1 and a few in c2, then a later
-    // save that expires the oldest: eviction order and scope must agree.
-    let key = |index: u16| ReceiptKey {
-        grant: [(index % 7) as u8; 16],
-        operation: 8,
-        request: sha(index),
-    };
-    let receipt = |collection, expires| Receipt {
-        collection,
-        epoch: 1,
-        outcome: 1,
-        identity: Some([1; 32]),
-        expires,
-    };
-    let all = |tx: &mut S::Tx<'_>| -> hub::Result<String> {
-        let mut present = Vec::new();
-        for index in 0..310 {
-            if tx.receipt(&key(index))?.is_some() {
-                present.push(index);
-            }
-        }
-        Ok(format!("{} {present:?}", present.len()))
-    };
-    step(store.transaction(|tx| {
-        for index in 0..300 {
-            tx.save_receipt(key(index), receipt(c1, 2000 + u64::from(index % 150)), 0)?;
-        }
-        for index in 300..310 {
-            tx.save_receipt(key(index), receipt(c2, 2000), 0)?;
-        }
-        tx.save_receipt(key(5), receipt(c1, 5000), 0)?;
-        all(tx)
-    }));
-    step(store.transaction(|tx| {
-        tx.save_receipt(key(400), receipt(c1, 9000), 2100)?;
-        all(tx)
-    }));
-    log
-}
-
-fn sha(index: u16) -> Hash {
-    let mut bytes = [0; 32];
-    bytes[..2].copy_from_slice(&index.to_be_bytes());
-    bytes[31] = (index % 3) as u8;
-    bytes
-}
-
 #[test]
 fn sqlite_and_memory_stores_agree() {
     let dir = Scratch::new();
     let mut sqlite = SqliteStorage::open(&dir.0.join("hub.sqlite"), ORIGIN).unwrap();
     let expected = script(&mut MemoryStorage::default());
-    // Only the reused grant ID fails, and the receipt bound held.
+    // Only the reused grant ID, the ambiguous setup collection and the
+    // device grant's activation fail, and the receipt bound held.
     let failed: Vec<_> = expected
         .iter()
         .filter(|line| line.starts_with("Err"))
         .collect();
-    assert_eq!(failed, ["Err(Entropy)"]);
+    assert_eq!(failed, ["Err(Entropy)", "Err(Refused)", "Err(Storage)"]);
     assert!(expected[7].starts_with("Ok(\"266 "), "{}", expected[7]);
     assert_eq!(script(&mut sqlite), expected);
 }

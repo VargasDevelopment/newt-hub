@@ -1,3 +1,29 @@
+# PostgreSQL 17 for the storage tests, from the official image pinned by
+# digest. The tree keeps Debian's layout so the binaries find their share and
+# library directories, carries their shared libraries (glibc excepted), and
+# bin/ holds wrappers that point the loader at them. The verify stage copies
+# it; tools/postgres.sh exports it for hosts without PostgreSQL 17.
+FROM postgres:17.11-bookworm@sha256:665dc7b37ac52a17e298511414c21d23ffa4e6a6ef6225b3e5d59c7afb35e994 AS postgres
+RUN set -eu; \
+    root=/opt/newt-postgres; pg=/usr/lib/postgresql/17; \
+    mkdir -p "$root/bin" "$root/lib" "$root$pg" "$root/usr/share/postgresql"; \
+    cp -RL "$pg/bin" "$pg/lib" "$root$pg/"; \
+    rm -rf "$root$pg/lib/llvmjit.so" "$root$pg/lib/llvmjit_types.bc" "$root$pg/lib/bitcode"; \
+    cp -RL /usr/share/postgresql/17 "$root/usr/share/postgresql/"; \
+    ldd "$root$pg"/bin/* "$root$pg"/lib/*.so \
+        | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u \
+        | grep -Ev '/(libc|libm|libdl|libpthread|librt|libresolv)\.so' \
+        | xargs -r cp -L -t "$root/lib/"; \
+    for tool in initdb pg_ctl postgres; do \
+        printf '#!/bin/sh\nhere=$(cd "$(dirname "$0")/.." && pwd)\nLD_LIBRARY_PATH="$here/lib" exec "$here%s/bin/%s" "$@"\n' \
+            "$pg" "$tool" > "$root/bin/$tool"; \
+        chmod 0755 "$root/bin/$tool"; \
+    done; \
+    "$root/bin/postgres" --version
+
+FROM scratch AS postgres-dist
+COPY --from=postgres /opt/newt-postgres /
+
 FROM rust:1.93.1-bookworm@sha256:1d33950f982ca6411f5e0ee4850be46e03f066f1a9efaeb41922a0e59497c9c2 AS build
 ARG TARGETARCH
 # Pin official FiloSottile/age release (>= v1.4.0 for mlkem768x25519 PQ hybrid
@@ -31,16 +57,24 @@ RUN cargo build --locked --release --bin newt-hub
 FROM build AS verify
 RUN rustup component add rustfmt clippy \
     && rustup target add riscv32imc-unknown-none-elf
+# PostgreSQL refuses to run as root, so the checks run as an unprivileged
+# user that owns the workspace and the Cargo home.
+RUN useradd --create-home verify && chown -R verify:verify /src "$CARGO_HOME"
+COPY --from=postgres /opt/newt-postgres /opt/newt-postgres
+ENV NEWT_HUB_PG_BIN=/opt/newt-postgres/bin
+USER verify
 # Fetch every locked dependency, including the embedded target's, so each
 # check below builds offline.
 RUN cargo fetch --locked
-COPY .cz.toml Dockerfile ./
-COPY tools/dev-tls.sh tools/check.py tools/test_check.py \
+COPY --chown=verify:verify .cz.toml Dockerfile ./
+COPY --chown=verify:verify tools/dev-tls.sh tools/check.py tools/test_check.py \
      tools/rust_source.py tools/rust_health.py tools/rust_health_test.py \
      tools/rust-health-baseline.json tools/
 RUN python3 tools/check.py --suite quick
 RUN python3 tools/check.py --suite tests
 RUN cargo build --locked --offline --release -p newt-hub-server --examples
+# tools/test-compose.sh runs the examples against the Compose volume as root.
+USER root
 
 FROM debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
 RUN apt-get update \

@@ -1,0 +1,250 @@
+column challenges.expires bigint t p
+column challenges.grant_id bytea t x
+column challenges.nonce bytea t x
+column collections.fenced boolean t p
+column collections.genesis bytea t x
+column collections.id bytea t x
+column cutovers.collection bytea t x
+column cutovers.core bytea t x
+column cutovers.fence bytea t x
+column cutovers.intent bytea t x
+column cutovers.inventory_root bytea f x
+column cutovers.source_count bigint f p
+column grants.collection bytea t x
+column grants.expires bigint f p
+column grants.id bytea t x
+column grants.scope bytea t x
+column grants.service_key bytea t x
+column hub.origin text t x
+column hub.singleton boolean t p true
+column manifest_rows.book bytea t x
+column manifest_rows.collection bytea t x
+column manifest_rows.idx bigint t p
+column manifest_rows.replacement_digest bytea t x
+column manifest_rows.source_digest bytea t x
+column manifest_rows.source_rev bigint t p
+column manifest_rows.version bigint t p
+column pairing_rendezvous.attempt bytea t x
+column pairing_rendezvous.code bigint t p
+column pairing_rendezvous.collection bytea t x
+column pairing_rendezvous.descriptor bytea f x
+column pairing_rendezvous.expires bigint t p
+column pairing_rendezvous.grant_id bytea f x
+column pending_join.collection bytea t x
+column pending_join.descriptor bytea t x
+column pending_join.expires bigint t p
+column pending_join.grant_id bytea t x
+column pending_join.slot bigint t p
+column receipts.collection bytea t x
+column receipts.epoch bigint t p
+column receipts.expires bigint t p
+column receipts.grant_id bytea t x
+column receipts.identity bytea f x
+column receipts.operation bigint t p
+column receipts.outcome bigint t p
+column receipts.request bytea t x
+column records.book bytea t x
+column records.collection bytea t x
+column records.digest bytea t x
+column records.envelope bytea t x
+column records.revision bigint t p
+column relay_messages.collection bytea t x
+column relay_messages.message bytea t x
+column relay_messages.step bigint t p
+column relays.attempt bytea t x
+column relays.collection bytea t x
+column relays.expires bigint t p
+column restore_latch.ciphertext_sha256 bytea t x
+column restore_latch.object text t x
+column restore_latch.singleton boolean t p true
+column retired_devices.collection bytea t x
+column retired_devices.device bytea t x
+column schema_migrations.sha256 bytea t x
+column schema_migrations.version bigint t p
+column setup_invite.collection bytea f x
+column setup_invite.digest bytea t x
+column setup_invite.expires bigint t p
+column setup_invite.slot bigint t p
+column setup_joins.collection bytea t x
+column setup_joins.descriptor bytea t x
+column setup_managed.collection bytea t x
+column staged_records.book bytea t x
+column staged_records.collection bytea t x
+column staged_records.digest bytea t x
+column staged_records.envelope bytea t x
+column staged_records.revision bigint t p
+column successors.bytes bytea t x
+column successors.collection bytea t x
+column successors.position bigint t p
+column wraps.bytes bytea t x
+column wraps.collection bytea t x
+column wraps.issuing bytea t x
+column wraps.recipient bytea t x
+constraint challenges.challenges_expires_check CHECK ((expires >= 0))
+constraint challenges.challenges_grant_id_check CHECK ((octet_length(grant_id) = 16))
+constraint challenges.challenges_nonce_check CHECK ((octet_length(nonce) = 32))
+constraint challenges.challenges_pkey PRIMARY KEY (grant_id)
+constraint collections.collections_id_check CHECK ((octet_length(id) = 32))
+constraint collections.collections_pkey PRIMARY KEY (id)
+constraint cutovers.cutovers_check CHECK (((inventory_root IS NULL) = (source_count IS NULL)))
+constraint cutovers.cutovers_collection_check CHECK ((octet_length(collection) = 32))
+constraint cutovers.cutovers_core_check CHECK ((octet_length(core) = 32))
+constraint cutovers.cutovers_fence_check CHECK ((octet_length(fence) = 32))
+constraint cutovers.cutovers_intent_check CHECK ((octet_length(intent) = 32))
+constraint cutovers.cutovers_inventory_root_check CHECK ((octet_length(inventory_root) = 32))
+constraint cutovers.cutovers_pkey PRIMARY KEY (collection)
+constraint cutovers.cutovers_source_count_check CHECK (((source_count >= 0) AND (source_count <= '4294967295'::bigint)))
+constraint grants.grants_collection_check CHECK ((octet_length(collection) = 32))
+constraint grants.grants_expires_check CHECK ((expires >= 0))
+constraint grants.grants_id_check CHECK ((octet_length(id) = 16))
+constraint grants.grants_pkey PRIMARY KEY (id)
+constraint grants.grants_scope_check CHECK ((octet_length(scope) = 16))
+constraint grants.grants_service_key_check CHECK ((octet_length(service_key) = 65))
+constraint hub.hub_pkey PRIMARY KEY (singleton)
+constraint hub.hub_singleton_check CHECK (singleton)
+constraint manifest_rows.manifest_rows_book_check CHECK ((octet_length(book) = 16))
+constraint manifest_rows.manifest_rows_collection_check CHECK ((octet_length(collection) = 32))
+constraint manifest_rows.manifest_rows_collection_version_book_key UNIQUE (collection, version, book)
+constraint manifest_rows.manifest_rows_idx_check CHECK (((idx >= 0) AND (idx <= '4294967295'::bigint)))
+constraint manifest_rows.manifest_rows_pkey PRIMARY KEY (collection, version, idx)
+constraint manifest_rows.manifest_rows_replacement_digest_check CHECK ((octet_length(replacement_digest) = 32))
+constraint manifest_rows.manifest_rows_source_digest_check CHECK ((octet_length(source_digest) = 32))
+constraint manifest_rows.manifest_rows_source_rev_check CHECK (((source_rev >= 0) AND (source_rev <= '4294967295'::bigint)))
+constraint manifest_rows.manifest_rows_version_check CHECK ((version >= 0))
+constraint pairing_rendezvous.pairing_rendezvous_attempt_check CHECK ((octet_length(attempt) = 16))
+constraint pairing_rendezvous.pairing_rendezvous_check CHECK (((grant_id IS NULL) = (descriptor IS NULL)))
+constraint pairing_rendezvous.pairing_rendezvous_code_check CHECK (((code >= 0) AND (code <= 999999)))
+constraint pairing_rendezvous.pairing_rendezvous_code_key UNIQUE (code)
+constraint pairing_rendezvous.pairing_rendezvous_collection_check CHECK ((octet_length(collection) = 32))
+constraint pairing_rendezvous.pairing_rendezvous_expires_check CHECK ((expires >= 0))
+constraint pairing_rendezvous.pairing_rendezvous_grant_id_check CHECK ((octet_length(grant_id) = 16))
+constraint pairing_rendezvous.pairing_rendezvous_pkey PRIMARY KEY (collection)
+constraint pending_join.pending_join_collection_check CHECK ((octet_length(collection) = 32))
+constraint pending_join.pending_join_expires_check CHECK ((expires >= 0))
+constraint pending_join.pending_join_grant_id_check CHECK ((octet_length(grant_id) = 16))
+constraint pending_join.pending_join_pkey PRIMARY KEY (slot)
+constraint pending_join.pending_join_slot_check CHECK ((slot = 0))
+constraint receipts.receipts_collection_check CHECK ((octet_length(collection) = 32))
+constraint receipts.receipts_epoch_check CHECK ((epoch >= 0))
+constraint receipts.receipts_expires_check CHECK ((expires >= 0))
+constraint receipts.receipts_grant_id_check CHECK ((octet_length(grant_id) = 16))
+constraint receipts.receipts_identity_check CHECK ((octet_length(identity) = 32))
+constraint receipts.receipts_operation_check CHECK ((operation >= 0))
+constraint receipts.receipts_outcome_check CHECK ((outcome >= 0))
+constraint receipts.receipts_pkey PRIMARY KEY (grant_id, operation, request)
+constraint receipts.receipts_request_check CHECK ((octet_length(request) = 32))
+constraint records.records_book_check CHECK ((octet_length(book) = 16))
+constraint records.records_collection_check CHECK ((octet_length(collection) = 32))
+constraint records.records_digest_check CHECK ((octet_length(digest) = 32))
+constraint records.records_pkey PRIMARY KEY (collection, book)
+constraint records.records_revision_check CHECK (((revision >= 0) AND (revision <= '4294967295'::bigint)))
+constraint relay_messages.relay_messages_collection_check CHECK ((octet_length(collection) = 32))
+constraint relay_messages.relay_messages_pkey PRIMARY KEY (collection, step)
+constraint relay_messages.relay_messages_step_check CHECK ((step >= 0))
+constraint relays.relays_attempt_check CHECK ((octet_length(attempt) = 16))
+constraint relays.relays_collection_check CHECK ((octet_length(collection) = 32))
+constraint relays.relays_expires_check CHECK ((expires >= 0))
+constraint relays.relays_pkey PRIMARY KEY (collection)
+constraint restore_latch.restore_latch_ciphertext_sha256_check CHECK ((octet_length(ciphertext_sha256) = 32))
+constraint restore_latch.restore_latch_pkey PRIMARY KEY (singleton)
+constraint restore_latch.restore_latch_singleton_check CHECK (singleton)
+constraint retired_devices.retired_devices_collection_check CHECK ((octet_length(collection) = 32))
+constraint retired_devices.retired_devices_device_check CHECK ((octet_length(device) = 16))
+constraint retired_devices.retired_devices_pkey PRIMARY KEY (collection, device)
+constraint schema_migrations.schema_migrations_pkey PRIMARY KEY (version)
+constraint schema_migrations.schema_migrations_sha256_check CHECK ((octet_length(sha256) = 32))
+constraint schema_migrations.schema_migrations_version_check CHECK ((version > 0))
+constraint setup_invite.setup_invite_collection_check CHECK ((octet_length(collection) = 32))
+constraint setup_invite.setup_invite_digest_check CHECK ((octet_length(digest) = 32))
+constraint setup_invite.setup_invite_expires_check CHECK ((expires >= 0))
+constraint setup_invite.setup_invite_pkey PRIMARY KEY (slot)
+constraint setup_invite.setup_invite_slot_check CHECK ((slot = 0))
+constraint setup_joins.setup_joins_collection_check CHECK ((octet_length(collection) = 32))
+constraint setup_joins.setup_joins_pkey PRIMARY KEY (collection, descriptor)
+constraint setup_managed.setup_managed_collection_check CHECK ((octet_length(collection) = 32))
+constraint setup_managed.setup_managed_pkey PRIMARY KEY (collection)
+constraint staged_records.staged_records_book_check CHECK ((octet_length(book) = 16))
+constraint staged_records.staged_records_collection_check CHECK ((octet_length(collection) = 32))
+constraint staged_records.staged_records_digest_check CHECK ((octet_length(digest) = 32))
+constraint staged_records.staged_records_pkey PRIMARY KEY (collection, book)
+constraint staged_records.staged_records_revision_check CHECK (((revision >= 0) AND (revision <= '4294967295'::bigint)))
+constraint successors.successors_collection_check CHECK ((octet_length(collection) = 32))
+constraint successors.successors_pkey PRIMARY KEY (collection, "position")
+constraint successors.successors_position_check CHECK (("position" >= 0))
+constraint wraps.wraps_collection_check CHECK ((octet_length(collection) = 32))
+constraint wraps.wraps_issuing_check CHECK ((octet_length(issuing) = 32))
+constraint wraps.wraps_pkey PRIMARY KEY (collection, issuing, recipient)
+constraint wraps.wraps_recipient_check CHECK ((octet_length(recipient) = 16))
+index CREATE INDEX receipts_by_collection ON public.receipts USING btree (collection, expires)
+index CREATE UNIQUE INDEX challenges_pkey ON public.challenges USING btree (grant_id)
+index CREATE UNIQUE INDEX collections_pkey ON public.collections USING btree (id)
+index CREATE UNIQUE INDEX cutovers_pkey ON public.cutovers USING btree (collection)
+index CREATE UNIQUE INDEX grants_pkey ON public.grants USING btree (id)
+index CREATE UNIQUE INDEX hub_pkey ON public.hub USING btree (singleton)
+index CREATE UNIQUE INDEX manifest_rows_collection_version_book_key ON public.manifest_rows USING btree (collection, version, book)
+index CREATE UNIQUE INDEX manifest_rows_pkey ON public.manifest_rows USING btree (collection, version, idx)
+index CREATE UNIQUE INDEX pairing_rendezvous_code_key ON public.pairing_rendezvous USING btree (code)
+index CREATE UNIQUE INDEX pairing_rendezvous_pkey ON public.pairing_rendezvous USING btree (collection)
+index CREATE UNIQUE INDEX pending_join_pkey ON public.pending_join USING btree (slot)
+index CREATE UNIQUE INDEX receipts_pkey ON public.receipts USING btree (grant_id, operation, request)
+index CREATE UNIQUE INDEX records_pkey ON public.records USING btree (collection, book)
+index CREATE UNIQUE INDEX relay_messages_pkey ON public.relay_messages USING btree (collection, step)
+index CREATE UNIQUE INDEX relays_pkey ON public.relays USING btree (collection)
+index CREATE UNIQUE INDEX restore_latch_pkey ON public.restore_latch USING btree (singleton)
+index CREATE UNIQUE INDEX retired_devices_pkey ON public.retired_devices USING btree (collection, device)
+index CREATE UNIQUE INDEX schema_migrations_pkey ON public.schema_migrations USING btree (version)
+index CREATE UNIQUE INDEX setup_invite_pkey ON public.setup_invite USING btree (slot)
+index CREATE UNIQUE INDEX setup_joins_pkey ON public.setup_joins USING btree (collection, descriptor)
+index CREATE UNIQUE INDEX setup_managed_pkey ON public.setup_managed USING btree (collection)
+index CREATE UNIQUE INDEX staged_records_pkey ON public.staged_records USING btree (collection, book)
+index CREATE UNIQUE INDEX successors_pkey ON public.successors USING btree (collection, "position")
+index CREATE UNIQUE INDEX wraps_pkey ON public.wraps USING btree (collection, issuing, recipient)
+relation challenges r p f f t
+relation challenges_pkey i p f f t
+relation collections r p f f t
+relation collections_pkey i p f f t
+relation cutovers r p f f t
+relation cutovers_pkey i p f f t
+relation grants r p f f t
+relation grants_pkey i p f f t
+relation hub r p f f t
+relation hub_pkey i p f f t
+relation manifest_rows r p f f t
+relation manifest_rows_collection_version_book_key i p f f t
+relation manifest_rows_pkey i p f f t
+relation pairing_rendezvous r p f f t
+relation pairing_rendezvous_code_key i p f f t
+relation pairing_rendezvous_pkey i p f f t
+relation pending_join r p f f t
+relation pending_join_pkey i p f f t
+relation receipts r p f f t
+relation receipts_by_collection i p f f t
+relation receipts_pkey i p f f t
+relation records r p f f t
+relation records_pkey i p f f t
+relation relay_messages r p f f t
+relation relay_messages_pkey i p f f t
+relation relays r p f f t
+relation relays_pkey i p f f t
+relation restore_latch r p f f t
+relation restore_latch_pkey i p f f t
+relation retired_devices r p f f t
+relation retired_devices_pkey i p f f t
+relation schema_migrations r p f f t
+relation schema_migrations_pkey i p f f t
+relation setup_invite r p f f t
+relation setup_invite_pkey i p f f t
+relation setup_joins r p f f t
+relation setup_joins_pkey i p f f t
+relation setup_managed r p f f t
+relation setup_managed_pkey i p f f t
+relation staged_records r p f f t
+relation staged_records_pkey i p f f t
+relation successors r p f f t
+relation successors_pkey i p f f t
+relation wraps r p f f t
+relation wraps_pkey i p f f t
+objects pg_attrdef 2
+objects pg_class 87
+objects pg_constraint 95
+objects pg_type 42

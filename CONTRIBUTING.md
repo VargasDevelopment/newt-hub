@@ -17,8 +17,11 @@ keep the Hub correct.
 
 The gate is `tools/check.py`. It uses the toolchain pinned in
 `rust-toolchain.toml`, runs on Linux x86_64, and builds offline, so run
-`cargo fetch --locked` once first. CI runs the full gate on every pull
-request, so run focused checks locally:
+`cargo fetch --locked` once first. The `tests` and `controls` suites also
+need the pinned PostgreSQL 17 binaries: run `tools/postgres.sh` (needs
+Docker) once, or point `NEWT_HUB_PG_BIN` at a PostgreSQL 17 `bin`
+directory. CI runs the full gate on every pull request, so run focused
+checks locally:
 
 | What you changed | Run |
 |---|---|

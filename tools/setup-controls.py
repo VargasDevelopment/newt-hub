@@ -215,6 +215,10 @@ CONTROLS = (
 MERKLE = "crates/hub-protocol/src/merkle.rs"
 BATCHES = "crates/hub-protocol/src/hub/merkle.rs"
 ATOMIC = "invalid_batch_and_root_leave_live_places_intact_and_abort_releases_staging"
+PG = "crates/hub-server/src/pg.rs"
+PG_SCHEMA = "crates/hub-server/src/pg/schema.rs"
+PG_TX = "crates/hub-server/src/pg/tx.rs"
+PG_REFUSED = "startup::foreign_newer_drifted_altered_rebound_or_latched_databases_are_refused_unchanged"
 MERKLE_CONTROLS = (
     ("merkle", MERKLE, "actual == Some(self.hash)", "actual.is_some()",
      "odd_tail_range_matches_independent_vectors"),
@@ -356,6 +360,54 @@ SERVER_CONTROLS = (
      "        provider\n"
      "    }))",
      "https_negotiates_x25519mlkem768_and_interoperates_with_classical_tls"),
+    ("--test=postgres", PG_TX,
+     "FROM pg_advisory_xact_lock($1)\",", "FROM (SELECT $1::bigint) unlocked\",",
+     "transactions_on_two_connections_run_one_at_a_time"),
+    ("--test=postgres", PG_TX, "isolation_level(IsolationLevel::ReadCommitted)",
+     "isolation_level(IsolationLevel::RepeatableRead)",
+     "transactions_on_two_connections_run_one_at_a_time"),
+    ("--test=postgres", PG, "-c synchronous_commit=on ", "",
+     "startup::role_defaults_do_not_change_the_hub_session"),
+    ("--test=postgres", PG, "-c default_transaction_read_only=off ", "",
+     "startup::role_defaults_do_not_change_the_hub_session"),
+    ("--test=postgres", PG, "-c quote_all_identifiers=off ", "",
+     "startup::role_defaults_do_not_change_the_hub_session"),
+    ("--test=postgres", PG, "-c lock_timeout={} ", "-c work_mem={} ",
+     "faults::a_held_write_lock_times_out_after_five_seconds"),
+    ("--test=postgres", PG_TX, "    if fault.is_some() {", "    if false {",
+     "a_failed_statement_poisons_the_transaction"),
+    ("--test=postgres", PG_TX, "i64::try_from(value).map_err(|_| self.refuse(Fault::Unavailable))",
+     "i64::try_from(value).map_err(|_| Error::Storage)",
+     "a_failed_statement_poisons_the_transaction"),
+    ("--test=postgres", PG_TX,
+     "-> Result<Option<Record>> {\n        self.live()?;\n        if self",
+     "-> Result<Option<Record>> {\n        if self",
+     "a_failed_statement_poisons_the_transaction"),
+    ("--test=postgres", PG_SCHEMA,
+     ") own WHERE oid >= 16384", ") own WHERE oid >= 16384 AND false", PG_REFUSED),
+    ("--test=postgres", PG_TX, "if durable != Some(true) {", "if false {",
+     "startup::a_server_without_durable_commits_is_refused"),
+    ("--test=postgres", PG_TX, "if inserted == 0 {", "if false {",
+     "postgres_and_memory_stores_agree"),
+    ("--test=postgres", PG_TX,
+     "-> Result<Option<Record>> {\n        self.save_records()?;",
+     "-> Result<Option<Record>> {", "postgres_and_memory_stores_agree"),
+    ("--test=postgres", PG, 'if row.try_get::<_, &str>(index)? != "on" {',
+     'if false && row.try_get::<_, &str>(index)? != "on" {',
+     "startup::a_server_without_durable_commits_is_refused"),
+    ("--test=postgres", PG, "if !held {", "if false && !held {",
+     "startup::a_second_instance_is_refused_while_the_first_serves"),
+    ("--test=postgres", PG, "if self.retry_at.is_some_and(|at| now < at) {", "if false {",
+     "faults::an_outage_fails_fast_and_recovers"),
+    ("--test=postgres", PG_SCHEMA,
+     "if version > LATEST || (!migrate && version != LATEST) {", "if false {", PG_REFUSED),
+    ("--test=postgres", PG_SCHEMA, "if sha256(file.as_bytes())[..] != recorded[..] {",
+     "if false {", PG_REFUSED),
+    ("--test=postgres", PG_SCHEMA, "if let Some(difference) = difference(EXPECTED, &actual) {",
+     "if let Some(difference) = None::<String> {", PG_REFUSED),
+    ("--test=postgres", PG_SCHEMA, "if restored {", "if false {", PG_REFUSED),
+    ("--test=postgres", PG_SCHEMA,
+     "if expected.is_some_and(|expected| expected != origin) {", "if false {", PG_REFUSED),
 )
 
 
@@ -364,6 +416,8 @@ def cargo_env():
     local_home = ROOT / ".cargo-home"
     if (local_home / "registry" / "src").exists() or (local_home / "registry" / "cache").exists():
         env["CARGO_HOME"] = str(local_home)
+    # The work copy is not the checkout, so point its tests at tools/postgres.sh output.
+    env.setdefault("NEWT_HUB_PG_BIN", str(ROOT / ".tools" / "postgres" / "bin"))
     return env
 
 
@@ -525,6 +579,14 @@ def check_backup_sha256_control(work):
 
 
 def main():
+    # A control passes when its test fails, so the PostgreSQL tests must pass
+    # unchanged first: a missing binary or broken fixture fails them all.
+    baseline = subprocess.run(
+        ["cargo", "test", "--offline", "--locked", "-p", "newt-hub-server", "--test", "postgres"],
+        cwd=ROOT, env=cargo_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if baseline.returncode != 0:
+        raise SystemExit(f"the PostgreSQL tests fail unchanged\n{baseline.stdout}")
     scratch = ROOT / ".tools"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="setup-controls-", dir=scratch) as name:

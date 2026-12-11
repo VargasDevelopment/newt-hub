@@ -18,7 +18,8 @@ them even when a change looks too small to need them.
   - `crates/hub-server`: the `newt-hub` binary, a thin HTTPS adapter around
     `hub` (axum, hyper and rustls with aws-lc-rs), SQLite storage and its
     migrations, the operator control fence and the setup CLI. Examples:
-    `dev-seed` and `synthetic-probe`.
+    `dev-seed` and `synthetic-probe`. `pg` is the PostgreSQL 17 storage
+    adapter and its migrations.
   - `deploy/`, `Dockerfile`, `compose.yaml`, `.railway/railway.ts`: the
     container image, its entrypoint and backups, the tunnel connector, the
     Compose setup and the official deployment's configuration.
@@ -39,7 +40,9 @@ them even when a change looks too small to need them.
 ## Check your work
 
 CI runs the full gate on every pull request. The gate builds offline, so
-run `cargo fetch --locked` once first. Locally, run focused checks:
+run `cargo fetch --locked` once first. The `tests` and `controls` suites
+also need the pinned PostgreSQL 17 binaries: run `tools/postgres.sh` (needs
+Docker) once. Locally, run focused checks:
 
 | What you changed | Run |
 |---|---|
