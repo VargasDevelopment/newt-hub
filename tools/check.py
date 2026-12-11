@@ -10,7 +10,8 @@ Suites:
   controls   every mutation control (tools/setup-controls.py and
              tools/test-enrollment-controls.py), timed
   container  the verify and runtime images, Compose persistence, the
-             entrypoint's offline latches and the managed tunnel image
+             entrypoint's offline latches and SIGTERM handling, and the
+             managed tunnel image
   all        every suite above (default; the landing and release gate)
 
 The gate never edits tracked files. Builds write only to ignored caches
@@ -241,6 +242,42 @@ def check_runtime_image(image: str) -> None:
     print(f"PASS: {image} version label, binary ({version}) and runtime hygiene verified", flush=True)
 
 
+def check_entrypoint_signals(image: str) -> None:
+    """As PID 1, the entrypoint must stop its Hub on SIGTERM and pass on its exit status.
+
+    A PID 1 without a handler ignores SIGTERM, so a stop would wait for the kill.
+    A stub with no handler stands in for the Hub, which also has none.
+    """
+    environment = [
+        f"--env={name}={value}" for name, value in (
+            ("HUB_DATASET", "synthetic"), ("HUB_DATABASE_URL", "unused"),
+            ("HUB_ORIGIN", "https://hub.example.com"), ("HUB_TUNNEL_HOST", "hub.example.com"),
+            ("HUB_TLS_CERT_PEM", "unused"), ("HUB_TLS_KEY_PEM", "unused"),
+        )
+    ]
+    with tempfile.TemporaryDirectory(prefix="newt-hub-stub-") as name:
+        stub = Path(name) / "newt-hub"
+        stub.write_text("#!/bin/sh\n[ -n \"$STUB_EXIT\" ] && exit \"$STUB_EXIT\"\nexec sleep infinity\n")
+        stub.chmod(0o755)
+        base = ["docker", "run", "--network", "none", "--tmpfs", "/data",
+                "-v", f"{stub}:/usr/local/bin/newt-hub:ro", *environment]
+        failed = capture(*base, "--rm", "--env=STUB_EXIT=3", image)
+        if failed.returncode != 3:
+            raise GateFailure(f"entrypoint exited {failed.returncode}, not the Hub's 3:\n{failed.stdout}")
+        container = capture(*base, "--detach", image).stdout.strip()
+        try:
+            time.sleep(2)
+            started = time.monotonic()
+            capture("docker", "stop", "--time", "20", container)
+            elapsed = time.monotonic() - started
+            status = capture("docker", "inspect", "--format", "{{.State.ExitCode}}", container).stdout.strip()
+        finally:
+            capture("docker", "rm", "--force", container)
+    if elapsed > 10 or status != "0":
+        raise GateFailure(f"entrypoint took {elapsed:.1f}s to stop and exited {status}")
+    print(f"PASS: {image} entrypoint stops its Hub on SIGTERM and passes on its exit status", flush=True)
+
+
 def check_tunnel_image(image: str) -> None:
     probe = capture(
         "docker", "run", "--rm", "--network", "none",
@@ -442,6 +479,7 @@ def container() -> None:
         "-v", f"{ROOT / 'tools/test-start-hub.sh'}:/test-start-hub.sh:ro",
         "--entrypoint", "/bin/bash", "newt-hub:runtime", "/test-start-hub.sh",
     )
+    check_entrypoint_signals("newt-hub:runtime")
     run("docker", "build", "--tag", "newt-hub-tunnel:ci", "deploy/tunnel")
     check_tunnel_image("newt-hub-tunnel:ci")
 

@@ -2,9 +2,10 @@
 
 This guide is for anyone running their own Hub. It covers the origin and TLS,
 storage, operator controls, enrollment, restore, updates and rollback, and
-health checks. Examples use the [Compose setup](../README.md#run-with-docker-compose)
-and `hub.example.com`. Run the `docker compose` commands from the repository
-root, with the same `.env` you started the Hub with.
+health checks. Examples use the
+[Compose setup](../README.md#run-with-docker-compose) and `hub.example.com`.
+Run the `docker compose` commands from the repository root, with the same
+`.env` you started the Hub with.
 
 The image can run in two ways:
 
@@ -23,8 +24,9 @@ file-free enrollment need the [Compose override](#compose-override) below.
 `HUB_ORIGIN` is the HTTPS origin that readers dial. Setup files, signatures
 and challenges are bound to it, and the first start binds the database to
 it. Later starts refuse a database for another origin, and any database that
-holds something other than the Hub's schema, without changing it. Keep the origin for the life of the
-database; changing it means a new database and new enrollments.
+holds something other than the Hub's schema, without changing it. Keep the
+origin for the life of the database; changing it means a new database and new
+enrollments.
 
 Serve the full chain, leaf first. A setup file pins the public key of the
 Hub's leaf certificate, so renew the certificate with the same key pair.
@@ -222,8 +224,9 @@ docker compose exec hub newt-hub control retire <collection-hex> <device-hex> \
 
 `retire` takes the control directory's lock, so in-flight work finishes
 first. It reads the database from `HUB_DATABASE_URL`, requires the current
-schema, and never creates or migrates the database. It refuses an unknown collection or device and the collection's
-main Newt (its authority), and changes nothing when it refuses. Running it
+schema, and never creates or migrates the database. It refuses an unknown
+collection or device and the collection's main Newt (its authority), and
+changes nothing when it refuses. Running it
 again for the same device is safe. Once it prints `retired`, the Hub refuses
 that device's grant with HTTP 403, including challenges issued earlier, and
 refuses to enroll the same device ID again. The rest of the collection keeps
@@ -298,8 +301,9 @@ If you build from source, check out the reviewed commit and run
 `docker compose up -d --build`. Builds that stored data in SQLite
 (`/data/hub.sqlite`) can't be updated in place: this build doesn't read
 SQLite and would start with an empty database. A newer build migrates the
-database forward when it starts; with [split roles](#storage), stop the old Hub and run
-`newt-hub migrate` as the owner first. The `schema_migrations` table lists the applied migrations.
+database forward when it starts; with [split roles](#storage), stop the old
+Hub and run `newt-hub migrate` as the owner first. The `schema_migrations`
+table lists the applied migrations.
 
 - **Same schema:** check out the previous known-good commit and run
   `docker compose up -d --build`.
