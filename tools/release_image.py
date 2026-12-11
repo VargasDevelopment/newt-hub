@@ -367,9 +367,15 @@ def extract_postgres_schema(workspace: Path) -> int:
     table = re.search(r"\bconst\s+MIGRATIONS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\]\s*;", source, re.DOTALL)
     if table is None:
         raise ReleaseError("cannot find MIGRATIONS in crates/hub-server/src/pg/schema.rs")
-    entries = re.findall(r"include_str!\(\s*\"migrations/([^\"]+)\"\s*\)", table.group(1))
-    if not entries or len(entries) != table.group(1).count("include_str!"):
+    entry = r"include_str!\(\s*\"migrations/([^\"]+)\"\s*\)"
+    if not re.fullmatch(rf"\s*(?:{entry}\s*,\s*)*(?:{entry}\s*,?\s*)?", table.group(1)):
         raise ReleaseError("MIGRATIONS must list only include_str!(\"migrations/...\") files")
+    entries = re.findall(entry, table.group(1))
+    if not entries:
+        raise ReleaseError("MIGRATIONS lists no migrations")
+    # The binary's schema version is LATEST, so it must be the list's length.
+    if not re.search(r"\bpub\s+const\s+LATEST\s*:\s*i64\s*=\s*MIGRATIONS\.len\(\)\s+as\s+i64\s*;", source):
+        raise ReleaseError("LATEST must be MIGRATIONS.len() as i64")
     for number, name in enumerate(entries, start=1):
         if not re.fullmatch(rf"{number:04d}_[a-z0-9_]+\.sql", name):
             raise ReleaseError(f"migration {number} is {name!r}, not {number:04d}_*.sql")

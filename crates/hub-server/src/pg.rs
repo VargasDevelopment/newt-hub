@@ -133,11 +133,14 @@ impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             // The driver's own text names only the error's kind, such as
-            // "db error"; the cause holds the server's message. Neither
-            // holds the connection string.
-            Self::Postgres(error) => match std::error::Error::source(error) {
-                Some(cause) => write!(f, "{error}: {cause}"),
-                None => write!(f, "{error}"),
+            // "db error". A server error adds its code and message but not
+            // its detail, which can quote row values; any other cause is
+            // local, such as a refused connection. None holds the
+            // connection string.
+            Self::Postgres(error) => match (error.as_db_error(), std::error::Error::source(error)) {
+                (Some(db), _) => write!(f, "{} {}: {}", db.severity(), db.code().code(), db.message()),
+                (None, Some(cause)) => write!(f, "{error}: {cause}"),
+                (None, None) => write!(f, "{error}"),
             },
             Self::Foreign => f.write_str("not an empty or Newt Hub database; left unchanged"),
             Self::SchemaVersion(version) => write!(
@@ -202,8 +205,10 @@ impl PgStorage {
         Self::open_for(database, origin, limits, true)
     }
 
-    /// [`serve`](Self::serve) without the instance lock, for a local tool
-    /// beside the serving Hub or a migration run by the owning role.
+    /// [`serve`](Self::serve) without the instance lock, for a database no
+    /// Hub serves, such as a test fixture. Beside a serving Hub it could
+    /// migrate the schema under it; tools there use
+    /// [`open_existing`](Self::open_existing).
     pub fn open(
         database: &Config,
         origin: &str,

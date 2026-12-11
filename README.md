@@ -33,10 +33,12 @@ and key for that origin. No managed Newt service is required.
 Compose mounts the TLS files read-only, runs PostgreSQL 17 as the `db` service
 with its data in the `db-data` volume, and keeps `/data` in the `hub-data`
 volume. Use one Hub per database. To update, check out the reviewed commit
-and rerun `docker compose up -d --build`. `docker compose down` retains the
-volumes. Avoid its `--volumes` option on an installation you want to keep.
-For rollback, return to a known-good commit with the same schema version and
-reuse the same volumes.
+and rerun `docker compose up -d --build`. A Hub that stored its data in
+SQLite (`/data/hub.sqlite`) can't be updated in place: this build doesn't
+read SQLite and would start with an empty database. `docker compose down`
+retains the volumes. Avoid its `--volumes` option on an installation you want
+to keep. For rollback, return to a known-good commit with the same schema
+version and reuse the same volumes.
 
 To enroll a reader, export the same `HUB_ORIGIN` in your shell and run:
 

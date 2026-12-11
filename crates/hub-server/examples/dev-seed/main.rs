@@ -65,10 +65,11 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     // Seed only an empty database, so real data is never mixed with the
-    // synthetic collection.
+    // synthetic collection. The instance lock keeps a Hub from starting on
+    // it while it is seeded.
     let seeded = match PgStorage::open_existing(&database, Limits::default()) {
         Ok(_) => Err("the database is not empty".to_owned()),
-        Err(_) => PgStorage::open(&database, &origin, Limits::default())
+        Err(_) => PgStorage::serve(&database, &origin, Limits::default())
             .map_err(|error| format!("database: {error}")),
     }
     .and_then(|storage| {

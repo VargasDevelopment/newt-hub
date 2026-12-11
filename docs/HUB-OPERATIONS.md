@@ -64,7 +64,9 @@ replacement can start while the old container drains, and then exits.
 The Hub can connect as the database's owner, as it does with Compose, or as
 a role that can only read and write rows. With that split, an owner role
 creates and migrates the schema before the Hub starts, on the first install
-and on every upgrade:
+and on every upgrade. Stop the old Hub first: `migrate` refuses while a Hub
+serves the database, because that Hub would run against a schema it doesn't
+know.
 
 ```sh
 HUB_DATABASE_URL=postgres://hub_owner:...@db.example.com/hub \
@@ -246,15 +248,18 @@ To wipe a Hub that holds one collection, for example after an incident:
 
    ```sh
    docker compose stop hub
-   docker compose exec -T db pg_dump --username=hub --dbname=hub > evidence.sql
-   docker compose exec -T db dropdb --username=hub --force hub
-   docker compose exec -T db createdb --username=hub hub
-   docker compose run --rm --no-deps --entrypoint rm hub -f \
-     /data/control/restored-closed
+   umask 077
+   evidence="evidence-$(date -u +%Y%m%dT%H%M%SZ).sql"
+   docker compose exec -T db pg_dump --username=hub --dbname=hub > "$evidence" &&
+     docker compose exec -T db dropdb --username=hub --force hub &&
+     docker compose exec -T db createdb --username=hub hub &&
+     docker compose run --rm --no-deps --entrypoint rm hub -f \
+       /data/control/restored-closed
    ```
 
-   The last path is the [restore](#restore) latch, if any, which belongs to
-   the database you removed. `evidence.sql` holds every row, so keep it
+   The database is dropped only after the dump to a new file succeeds. The
+   last path is the [restore](#restore) latch, if any, which belongs to the
+   database you removed. The evidence file holds every row, so keep it
    private and delete it when you are done with it.
 3. Run `docker compose up -d`. The Hub starts closed with an empty database.
 4. Run `open`, forget the old collection on each reader, enroll the main Newt
@@ -287,9 +292,11 @@ closed:
 
 Use the [release guide](RELEASING.md#upgrade-and-rollback) for tagged images.
 If you build from source, check out the reviewed commit and run
-`docker compose up -d --build`. A newer build migrates the database forward
-when it starts; with [split roles](#storage), run `newt-hub migrate` as the
-owner first. The `schema_migrations` table lists the applied migrations.
+`docker compose up -d --build`. Builds that stored data in SQLite
+(`/data/hub.sqlite`) can't be updated in place: this build doesn't read
+SQLite and would start with an empty database. A newer build migrates the
+database forward when it starts; with [split roles](#storage), stop the old Hub and run
+`newt-hub migrate` as the owner first. The `schema_migrations` table lists the applied migrations.
 
 - **Same schema:** check out the previous known-good commit and run
   `docker compose up -d --build`.

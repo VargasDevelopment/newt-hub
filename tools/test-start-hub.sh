@@ -5,17 +5,18 @@ set -euo pipefail
 workspace=$(mktemp -d)
 trap 'rm -rf -- "$workspace"' EXIT
 
-# Start the entrypoint, wait for its offline marker, and check its event.
+# Start the entrypoint, wait for its event, and check its offline marker,
+# which it writes first.
 expect_offline() {
     local event=$1 log="$workspace/start-hub.log"
     /usr/local/bin/start-hub.sh > "$log" 2>&1 &
     local pid=$!
     for _ in {1..100}; do
-        if [[ -f /run/hub/offline ]]; then break; fi
+        if grep -qx "$event" "$log"; then break; fi
         sleep 0.05
     done
-    [[ -f /run/hub/offline ]]
     grep -qx "$event" "$log"
+    [[ -f /run/hub/offline ]]
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
 }

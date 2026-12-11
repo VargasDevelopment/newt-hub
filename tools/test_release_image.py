@@ -302,19 +302,27 @@ class AncestryAndVersionNegativeControls(unittest.TestCase):
             repo = _create_fixture_repo(Path(tmp), version="0.2.0")
             head_sha = _git(repo, "rev-parse", "HEAD")
 
-            # The schema version must not count a reordered list or miss a file.
+            # The schema version must match the binary's: no reordered, extra,
+            # unlisted or uncounted migration.
             schema_path = repo / "crates/hub-server/src/pg/schema.rs"
             original_schema = schema_path.read_text(encoding="utf-8")
             unlisted = schema_path.parent / "migrations/0003_unlisted.sql"
-            for label, error in (("reordered", "migration 1 is"), ("unlisted", "disagree")):
+            edits = {
+                "reordered": original_schema.replace("0001_baseline", "0003_swap")
+                .replace("0002_next", "0001_baseline")
+                .replace("0003_swap", "0002_next"),
+                "extra": original_schema.replace("];", '    "CREATE TABLE extra ();",\n];'),
+                "latest": original_schema.replace("MIGRATIONS.len() as i64", "1"),
+            }
+            for label, error in (
+                ("reordered", "migration 1 is"),
+                ("unlisted", "disagree"),
+                ("extra", "list only"),
+                ("latest", "LATEST must be"),
+            ):
                 with self.subTest(case=label):
-                    if label == "reordered":
-                        schema_path.write_text(
-                            original_schema.replace("0001_baseline", "0003_swap")
-                            .replace("0002_next", "0001_baseline")
-                            .replace("0003_swap", "0002_next"),
-                            encoding="utf-8",
-                        )
+                    if label in edits:
+                        schema_path.write_text(edits[label], encoding="utf-8")
                     else:
                         unlisted.write_text("CREATE TABLE unlisted ();\n", encoding="utf-8")
                     try:

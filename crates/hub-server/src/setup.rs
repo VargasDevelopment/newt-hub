@@ -16,13 +16,14 @@ use crate::{
 
 /// Initialize an empty database for `origin` or migrate an older one to this
 /// build's schema without serving it. With separate database roles, the
-/// owning role runs this before the Hub's role serves. Returns the schema
-/// version.
+/// owning role runs this before the Hub's role serves. It takes the instance
+/// lock, so it refuses while a Hub serves the database: that Hub would run
+/// against a schema it doesn't know. Returns the schema version.
 pub fn migrate(database: &postgres::Config, origin: &str) -> Result<i64, String> {
     if !hub::valid_origin(origin) {
         return Err("Use a canonical HTTPS origin.".into());
     }
-    PgStorage::open(database, origin, Limits::default())
+    PgStorage::serve(database, origin, Limits::default())
         .map_err(|error| format!("database: {error}"))?;
     Ok(pg::SCHEMA_VERSION)
 }
@@ -49,8 +50,12 @@ fn write_invite(config: &Config, destination: &Path) -> Result<(), String> {
     } else {
         Some(serve::tls(config).map_err(|error| error.to_string())?.1)
     };
-    let store = PgStorage::open(&config.database, &config.origin, Limits::default())
+    // Beside a serving Hub, so never initialize or migrate.
+    let (store, origin) = PgStorage::open_existing(&config.database, Limits::default())
         .map_err(|error| format!("database: {error}"))?;
+    if origin != config.origin {
+        return Err(format!("database: {}", pg::OpenError::Origin(origin)));
+    }
     let mut hub =
         Hub::new(&config.origin, store, SystemEntropy).map_err(|_| "Could not open Hub setup.")?;
     let now = SystemTime::now()

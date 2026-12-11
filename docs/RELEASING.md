@@ -9,15 +9,15 @@ firmware it supports.
 |---|---|
 | Hub software | `newt-hub --version`, [`.cz.toml`](../.cz.toml), both crate manifests, the workspace crate entries in [`Cargo.lock`](../Cargo.lock), and `ARG HUB_VERSION` in the [Dockerfile](../Dockerfile). The image reports the same version in `org.opencontainers.image.version`. Git tags use `vX.Y.Z`. GHCR tags use the bare version `X.Y.Z`. |
 | Wire and cryptography | Wire `v1` with crypto suites `1` (classical `X25519` + `AES-128-GCM`) and `2` (hybrid `X-Wing 0x647a` + `AES-256-GCM`) in [`hub-protocol`](../crates/hub-protocol). Suite 1 encoding, unpaginated `roster/read`, and cryptographic behavior remain 100% backward-compatible for Suite 1 firmware. Suite 2 collections (and collections upgraded via atomic `kind = 8` rotation) require Suite 2-capable firmware with paginated `roster/read` support; monotonic `min_suite` prevents Suite 1 downgrades once raised. A breaking wire change requires a coordinated protocol version and Hub major-version decision with firmware. |
-| PostgreSQL schema | The [server](../crates/hub-server) records each applied migration in `schema_migrations`. Its schema version is the number of migrations it embeds, and it migrates any older Hub schema forward. An older build refuses a newer schema without changing it. |
+| PostgreSQL schema | The [server](../crates/hub-server) records each applied migration in `schema_migrations`. Its schema version is the number of migrations it embeds, and it migrates any older Hub schema forward. An older build refuses a newer schema without changing it. Earlier builds stored data in SQLite, which this build doesn't read; updating one in place starts with an empty database. |
 | Deployment | Keep the same `HUB_ORIGIN`, database and control volume across upgrades. The origin binds the database and reader proofs to the endpoint. |
 
 ## Upgrade and rollback
 
 1. Read the target release's wire version, crypto suite and schema version.
    Confirm the readers support the target before the new build migrates the
-   database. With [split roles](HUB-OPERATIONS.md#storage), run
-   `newt-hub migrate` as the owner first. Check the
+   database. With [split roles](HUB-OPERATIONS.md#storage), stop the old Hub
+   and run `newt-hub migrate` as the owner first. Check the
    [operator controls](HUB-OPERATIONS.md#operator-controls) before upgrading
    a Hub that relies on `sync-only` to keep pairing paused.
 2. Once tagged images are available, set `HUB_IMAGE` in your Compose
