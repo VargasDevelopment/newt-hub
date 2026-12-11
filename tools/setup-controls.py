@@ -321,7 +321,8 @@ SERVER_CONTROLS = (
      "a_second_instance_waits_for_the_first_to_release_the_database"),
     ("--test=https", "crates/hub-server/src/setup.rs",
      "PgStorage::open_existing(&config.database, Limits::default())",
-     "PgStorage::open(&config.database, &config.origin, Limits::default())",
+     "PgStorage::open(&config.database, &config.origin, Limits::default())"
+     ".map(|store| (store, config.origin.clone()))",
      "a_setup_file_needs_a_database_bound_to_its_origin"),
     ("--test=https", "crates/hub-server/src/setup.rs",
      "if origin != config.origin {", "if false {",
