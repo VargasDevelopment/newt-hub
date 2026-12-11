@@ -9,8 +9,8 @@ Suites:
              test suite
   controls   every mutation control (tools/setup-controls.py and
              tools/test-enrollment-controls.py), timed
-  container  the verify and runtime images, Compose persistence, encrypted
-             backup/restore and the managed tunnel image
+  container  the verify and runtime images, Compose persistence, the
+             entrypoint's offline latches and the managed tunnel image
   all        every suite above (default; the landing and release gate)
 
 The gate never edits tracked files. Builds write only to ignored caches
@@ -151,13 +151,6 @@ def check_version_consistency(workspace: Path) -> str:
 RUNTIME_IMAGE_CHECK = """\
 set -eu
 test "$(/usr/local/bin/newt-hub --version)" = "newt-hub $1"
-test "$(command -v age)" = /usr/local/bin/age
-test "$(command -v age-keygen)" = /usr/local/bin/age-keygen
-test ! -e /usr/bin/age
-test ! -e /usr/bin/age-keygen
-test "$(age --version)" = v1.4.0
-test "$(age-keygen --version)" = v1.4.0
-test -f /usr/local/share/doc/age/LICENSE
 for tool in cmake gcc g++ cc clang cargo rustc; do
     if command -v "$tool" >/dev/null 2>&1; then
         echo "unexpected build tool: $tool" >&2
@@ -245,7 +238,7 @@ def check_runtime_image(image: str) -> None:
     )
     if probe.returncode != 0:
         raise GateFailure(f"runtime image check failed on {image}:\n{probe.stdout}")
-    print(f"PASS: {image} version label, binary ({version}), age v1.4.0 and runtime hygiene verified", flush=True)
+    print(f"PASS: {image} version label, binary ({version}) and runtime hygiene verified", flush=True)
 
 
 def check_tunnel_image(image: str) -> None:
@@ -446,8 +439,8 @@ def container() -> None:
     check_runtime_image("newt-hub:runtime")
     run(
         "docker", "run", "--rm", "--network", "none", "--tmpfs", "/data",
-        "-v", f"{ROOT / 'tools/test-backup.sh'}:/test-backup.sh:ro",
-        "--entrypoint", "/bin/bash", "newt-hub:runtime", "/test-backup.sh",
+        "-v", f"{ROOT / 'tools/test-start-hub.sh'}:/test-start-hub.sh:ro",
+        "--entrypoint", "/bin/bash", "newt-hub:runtime", "/test-start-hub.sh",
     )
     run("docker", "build", "--tag", "newt-hub-tunnel:ci", "deploy/tunnel")
     check_tunnel_image("newt-hub-tunnel:ci")

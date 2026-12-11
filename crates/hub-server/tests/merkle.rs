@@ -1,7 +1,11 @@
 //! Full authenticated cutovers through the production loopback HTTPS routes.
 mod support;
 
-use std::{net::Ipv4Addr, path::Path};
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use newt_hub_protocol::{
     Encoder,
@@ -17,10 +21,14 @@ use newt_hub_protocol::{
     },
     roster::{P256, SignedSuccessor, VerifiedRoster},
 };
-use newt_hub_server::{Config, Deadlines, Instance, sqlite::SqliteStorage};
+use newt_hub_server::{
+    Config, Deadlines, Instance,
+    pg::{Limits, PgStorage},
+};
 use support::{
     Https, Key, Scratch, Unsent, ca_trust, certificates,
     cutover::{Attempt, C, ORIGIN, book, send, stage_all, third_device, three_devices},
+    pg::Database,
     provision, seal,
 };
 
@@ -30,20 +38,26 @@ const B: [u8; 16] = [2; 16];
 
 struct Local {
     config: Config,
-    instance: Instance,
+    ca: PathBuf,
+    // None only while restarting.
+    instance: Option<Instance>,
     parent: VerifiedRoster,
     grants: [[u8; 16]; 3],
+    // Last, so the instance stops before its database does.
+    database: Database,
 }
 
 impl Local {
     fn start(dir: &Path, records: u32, cap: u32) -> Self {
         certificates(dir, &[HOST]);
+        let database = Database::new();
         let config = Config {
             origin: ORIGIN.into(),
             bind: (Ipv4Addr::LOCALHOST, 0).into(),
             certificate: dir.join(format!("{HOST}.pem")),
             private_key: dir.join(format!("{HOST}.key")),
-            database: dir.join("hub.sqlite"),
+            database: database.url(),
+            instance_wait: Duration::from_secs(5),
             deadlines: Deadlines::default(),
             control_directory: None,
             trusted_proxy: None,
@@ -53,7 +67,7 @@ impl Local {
         };
         let (genesis, successors, parent) = three_devices();
         let collection = parent.checkpoint().collection;
-        let mut storage = SqliteStorage::open(&config.database, ORIGIN).unwrap();
+        let mut storage = PgStorage::open(&config.database, ORIGIN, Limits::default()).unwrap();
         storage
             .transaction(|tx| {
                 tx.save_collection(
@@ -83,21 +97,19 @@ impl Local {
         let grants = provision(&config.database, ORIGIN, |hub| {
             [A, B, C].map(|device| hub.issue_grant(collection, device).unwrap())
         });
-        let instance = Instance::start(&config).unwrap();
+        let instance = Some(Instance::start(&config).unwrap());
         Self {
             config,
+            ca: dir.join("ca.pem"),
             instance,
             parent,
             grants,
+            database,
         }
     }
 
     fn transport(&self) -> Https {
-        let mut transport = Https::new(
-            self.instance.address(),
-            HOST,
-            &self.config.database.with_file_name("ca.pem"),
-        );
+        let mut transport = Https::new(self.instance.as_ref().unwrap().address(), HOST, &self.ca);
         transport.keep = true;
         transport
     }
@@ -113,8 +125,14 @@ impl Local {
         .unwrap()
     }
 
-    fn store(&self) -> SqliteStorage {
-        SqliteStorage::open(&self.config.database, ORIGIN).unwrap()
+    fn store(&self) -> PgStorage {
+        PgStorage::open(&self.config.database, ORIGIN, Limits::default()).unwrap()
+    }
+
+    /// Stop the instance, so it releases the database, and start another.
+    fn restart(&mut self) {
+        drop(self.instance.take());
+        self.instance = Some(Instance::start(&self.config).unwrap());
     }
 }
 
@@ -238,7 +256,7 @@ fn full_4096_book_cutovers_fit_the_budget_and_retire_on_begin() {
         drop(net);
         if device == B {
             // Reopen the database before proving and carrying its first rotation.
-            local.instance = Instance::start(&local.config).unwrap();
+            local.restart();
         }
     }
 }
@@ -424,9 +442,11 @@ fn second_rotation_rejects_lost_replacement(merkle: bool) {
 
     // A synthetic storage fault loses a migrated record before the next fence.
     // The new inventory and its staged manifest still agree on every row.
-    let db = rusqlite::Connection::open(&local.config.database).unwrap();
     assert_eq!(
-        db.execute("DELETE FROM records WHERE book = ?1", [book(0)])
+        local
+            .database
+            .admin()
+            .execute("DELETE FROM records WHERE book = $1", &[&&book(0)[..]])
             .unwrap(),
         1
     );
@@ -491,8 +511,10 @@ fn merkle_begin_rejects_exhausted_revision_before_retirement() {
         .call(&mut net, Operation::PairingOpen, &[0x80])
         .unwrap();
     let code = Opened::decode(&opened).unwrap().code;
-    let db = rusqlite::Connection::open(&local.config.database).unwrap();
-    db.execute("UPDATE records SET revision = ?1", [u32::MAX])
+    local
+        .database
+        .admin()
+        .execute("UPDATE records SET revision = $1", &[&i64::from(u32::MAX)])
         .unwrap();
 
     let attempt = Attempt::new(&local.parent, B);

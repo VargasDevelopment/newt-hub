@@ -5,7 +5,7 @@ use std::{
 
 use newt_hub_protocol::hub::{Hub, Id, Operation, RequestReport, Result};
 
-use crate::{SystemEntropy, sqlite::SqliteStorage};
+use crate::{SystemEntropy, pg::PgStorage};
 
 // A 4,096-row removal uses up to 546 challenges including a prior manifest.
 pub(super) const BURST: u32 = 1_024;
@@ -21,7 +21,7 @@ pub(super) struct ChallengeLimits {
 impl ChallengeLimits {
     pub(super) fn handle(
         &mut self,
-        hub: &mut Hub<SqliteStorage, SystemEntropy>,
+        hub: &mut Hub<PgStorage, SystemEntropy>,
         operation: Operation,
         body: &[u8],
         wall_time: u64,
@@ -44,7 +44,7 @@ impl ChallengeLimits {
 
     pub(super) fn issue(
         &mut self,
-        hub: &mut Hub<SqliteStorage, SystemEntropy>,
+        hub: &mut Hub<PgStorage, SystemEntropy>,
         body: &[u8],
         wall_time: u64,
         now: Instant,

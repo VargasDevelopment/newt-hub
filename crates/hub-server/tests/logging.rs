@@ -17,8 +17,10 @@ use newt_hub_protocol::{
         client::{self, Client, Error, Outcome},
     },
 };
+use newt_hub_server::DATABASE_URL;
 use support::{
-    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, provision, seal, state,
+    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, pg::Database, provision, seal,
+    state,
 };
 
 const HOST: &str = "hub.example.com";
@@ -34,12 +36,11 @@ impl Drop for Server {
     }
 }
 
-fn server_command(dir: &Scratch, address: SocketAddr) -> Command {
+fn server_command(dir: &Scratch, database: &str, address: SocketAddr) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_newt-hub"));
     command
         .args(["--origin", ORIGIN, "--bind", &address.to_string()])
-        .arg("--db")
-        .arg(dir.0.join("logs.sqlite"))
+        .env(DATABASE_URL, database)
         .arg("--cert")
         .arg(dir.0.join("hub.example.com.pem"))
         .arg("--key")
@@ -54,10 +55,10 @@ fn server_command(dir: &Scratch, address: SocketAddr) -> Command {
     command
 }
 
-fn server(dir: &Scratch, key: Option<&str>) -> (Server, SocketAddr) {
+fn server(dir: &Scratch, database: &Database, key: Option<&str>) -> (Server, SocketAddr) {
     let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reservation.local_addr().unwrap();
-    let mut command = server_command(dir, address);
+    let mut command = server_command(dir, &database.url_text(), address);
     if let Some(key) = key {
         command.env("HUB_LOG_DEVICE_KEY", key);
     }
@@ -74,8 +75,9 @@ fn server(dir: &Scratch, key: Option<&str>) -> (Server, SocketAddr) {
 #[test]
 fn request_logs_keep_only_allowlisted_fields_from_verified_ingress() {
     let dir = Scratch::new();
+    let database = Database::new();
     certificates(&dir.0, &[HOST]);
-    let (_server, address) = server(&dir, None);
+    let (_server, address) = server(&dir, &database, None);
 
     for (peer, path, client_ip, status) in [
         ("127.0.0.1", "record/read", "192.0.2.78", "400"),
@@ -180,13 +182,13 @@ fn signed_record_requests_log_typed_outcomes_with_only_daily_device_attribution(
     certificates(&dir.0, &[HOST]);
     let genesis = fixture("genesis");
     let device = [1; 16];
-    let database = dir.0.join("logs.sqlite");
-    let (collection, grant) = provision(&database, ORIGIN, |hub| {
+    let database = Database::new();
+    let (collection, grant) = provision(&database.url(), ORIGIN, |hub| {
         let collection = hub.install_collection(&genesis).unwrap();
         (collection, hub.issue_grant(collection, device).unwrap())
     });
 
-    let (_server, address) = server(&dir, Some(TEST_KEY));
+    let (_server, address) = server(&dir, &database, Some(TEST_KEY));
     let mut net = Https::new(address, HOST, &dir.0.join("ca.pem"));
     let trust = ca_trust(HOST);
     let reader = Client::new(ORIGIN, &trust, grant, collection, Key::new(2)).unwrap();
@@ -221,11 +223,13 @@ fn signed_record_requests_log_typed_outcomes_with_only_daily_device_attribution(
         Err(Error::Refused),
     );
 
-    let observer = rusqlite::Connection::open(&database).unwrap();
-    observer
-        .execute_batch(
-            "CREATE TRIGGER fail_record BEFORE INSERT ON records
-             BEGIN SELECT RAISE(ABORT, 'canary-storage-detail'); END;",
+    database
+        .admin()
+        .batch_execute(
+            "CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN RAISE EXCEPTION 'canary-storage-detail'; END $$;
+             CREATE TRIGGER fail_record BEFORE INSERT ON records
+               FOR EACH ROW EXECUTE FUNCTION fail();",
         )
         .unwrap();
     let staged = seal(checkpoint, [0xa8; 16], 0x5c);
@@ -310,7 +314,7 @@ fn signed_record_requests_log_typed_outcomes_with_only_daily_device_attribution(
 #[test]
 fn malformed_device_log_keys_fail_startup_without_echoing_the_value() {
     let dir = Scratch::new();
-    let output = server_command(&dir, "127.0.0.1:0".parse().unwrap())
+    let output = server_command(&dir, UNREACHABLE, "127.0.0.1:0".parse().unwrap())
         .env("HUB_LOG_DEVICE_KEY", "canary-invalid-key")
         .output()
         .unwrap();
@@ -321,6 +325,56 @@ fn malformed_device_log_keys_fail_startup_without_echoing_the_value() {
         stderr,
         "newt-hub: HUB_LOG_DEVICE_KEY must be 64 hex characters\n",
     );
+}
+
+// A password-bearing URL for a port nothing listens on.
+const UNREACHABLE: &str = "postgres://hub:canary-db-password@127.0.0.1:1/hub";
+
+#[test]
+fn database_failures_never_echo_the_connection_string() {
+    let dir = Scratch::new();
+    certificates(&dir.0, &[HOST]);
+    let control = dir.0.join("control");
+    fs::create_dir(&control).unwrap();
+    let control = control.to_str().unwrap();
+    let (collection, device) = ("aa".repeat(32), "bb".repeat(16));
+    let cert = dir.0.join("hub.example.com.pem");
+    let key = dir.0.join("hub.example.com.key");
+    let tls = [
+        "--cert",
+        cert.to_str().unwrap(),
+        "--key",
+        key.to_str().unwrap(),
+    ];
+    // The first URL fails to connect; the second fails to parse.
+    for url in [UNREACHABLE, "canary-db-password=x host"] {
+        let serve = server_command(&dir, url, "127.0.0.1:0".parse().unwrap()).output();
+        let tool = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_newt-hub"))
+                .current_dir(&dir.0)
+                .env(DATABASE_URL, url)
+                .args(args)
+                .output()
+        };
+        let add = [&["add-a-newt", "--origin", ORIGIN][..], &tls].concat();
+        for output in [
+            serve,
+            tool(&["migrate", ORIGIN]),
+            tool(&add),
+            tool(&["control", "retire", &collection, &device, control]),
+            tool(&["control", "retire-collection", &collection, control]),
+        ] {
+            let output = output.unwrap();
+            let text =
+                String::from_utf8_lossy(&output.stderr) + String::from_utf8_lossy(&output.stdout);
+            assert!(!output.status.success(), "{text}");
+            assert!(
+                text.contains("database") || text.contains("DATABASE"),
+                "{text}"
+            );
+            assert!(!text.contains("canary-db-password"), "{text}");
+        }
+    }
 }
 
 fn field<'a>(line: &'a str, key: &str) -> &'a str {

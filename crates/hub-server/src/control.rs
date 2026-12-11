@@ -10,7 +10,10 @@ use std::{
 
 use newt_hub_protocol::hub::{Hash, Hub, Id, RetireError};
 
-use crate::{SystemEntropy, sqlite::SqliteStorage};
+use crate::{
+    SystemEntropy,
+    pg::{Limits, PgStorage},
+};
 
 const RESTORED_CLOSED: &str = "restored-closed";
 const PAIRING_PAUSED: &str = "pairing-paused";
@@ -190,7 +193,7 @@ fn control_locked(directory: &Path, lock: &File, command: &str) -> io::Result<&'
 /// without changing the control mode or starting a cutover fence.
 pub fn retire(
     directory: &Path,
-    database: &Path,
+    database: &postgres::Config,
     collection: &str,
     device: &str,
 ) -> io::Result<&'static str> {
@@ -210,7 +213,7 @@ pub fn retire(
 /// untouched.
 pub fn retire_collection(
     directory: &Path,
-    database: &Path,
+    database: &postgres::Config,
     collection: &str,
 ) -> io::Result<&'static str> {
     let collection = parse_hex::<32>(collection, "collection")?;
@@ -223,8 +226,11 @@ pub fn retire_collection(
     Ok(status)
 }
 
-fn retire_collection_locked(database: &Path, collection: Hash) -> io::Result<&'static str> {
-    let (store, origin) = SqliteStorage::open_existing(database)
+fn retire_collection_locked(
+    database: &postgres::Config,
+    collection: Hash,
+) -> io::Result<&'static str> {
+    let (store, origin) = PgStorage::open_existing(database, Limits::default())
         .map_err(|error| io::Error::other(format!("database: {error}")))?;
     let mut hub = Hub::new(&origin, store, SystemEntropy)
         .map_err(|_| io::Error::other("database origin is invalid"))?;
@@ -240,8 +246,12 @@ fn retire_collection_locked(database: &Path, collection: Hash) -> io::Result<&'s
     }
 }
 
-fn retire_locked(database: &Path, collection: Hash, device: Id) -> io::Result<&'static str> {
-    let (store, origin) = SqliteStorage::open_existing(database)
+fn retire_locked(
+    database: &postgres::Config,
+    collection: Hash,
+    device: Id,
+) -> io::Result<&'static str> {
+    let (store, origin) = PgStorage::open_existing(database, Limits::default())
         .map_err(|error| io::Error::other(format!("database: {error}")))?;
     let mut hub = Hub::new(&origin, store, SystemEntropy)
         .map_err(|_| io::Error::other("database origin is invalid"))?;
@@ -297,6 +307,15 @@ mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
 
+    /// A database the retire commands cannot reach: these tests show only
+    /// that retiring waits for active work, so it fails after the wait.
+    /// tests/retire_collection.rs retires against a real database.
+    fn unreachable() -> postgres::Config {
+        "host=/nonexistent/newt-hub user=hub dbname=hub"
+            .parse()
+            .unwrap()
+    }
+
     #[test]
     fn suspend_waits_for_the_active_operation() {
         let path = std::env::temp_dir().join(format!("newt-hub-fence-{}", std::process::id()));
@@ -338,8 +357,7 @@ mod tests {
             std::env::temp_dir().join(format!("newt-hub-retire-fence-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).unwrap();
-        let db = path.join("hub.sqlite");
-        drop(SqliteStorage::open(&db, "https://hub.example.com").unwrap());
+        let db = unreachable();
         control(&path, "open").unwrap();
         let (entered, active) = mpsc::channel();
         let (release, hold) = mpsc::channel();
@@ -357,14 +375,15 @@ mod tests {
             let operator = workers.spawn(move || {
                 let err =
                     retire(directory, database, &"11".repeat(32), &"22".repeat(16)).unwrap_err();
-                completed.send(err.kind()).unwrap();
+                completed.send(err.to_string()).unwrap();
             });
             let early = finished.recv_timeout(Duration::from_millis(50));
             release.send(()).unwrap();
             assert_eq!(work.join().unwrap(), Some(()));
             operator.join().unwrap();
             assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
-            assert_eq!(finished.recv().unwrap(), io::ErrorKind::NotFound);
+            let error = finished.recv().unwrap();
+            assert!(error.starts_with("database: "), "{error}");
         });
         assert_eq!(control(&path, "status").unwrap(), "open");
         fs::remove_dir_all(path).unwrap();
@@ -441,8 +460,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).unwrap();
-        let db = path.join("hub.sqlite");
-        drop(SqliteStorage::open(&db, "https://hub.example.com").unwrap());
+        let db = unreachable();
         control(&path, "open").unwrap();
         let (entered, active) = mpsc::channel();
         let (release, hold) = mpsc::channel();
@@ -459,14 +477,15 @@ mod tests {
             active.recv().unwrap();
             let operator = workers.spawn(move || {
                 let err = retire_collection(directory, database, &"11".repeat(32)).unwrap_err();
-                completed.send(err.kind()).unwrap();
+                completed.send(err.to_string()).unwrap();
             });
             let early = finished.recv_timeout(Duration::from_millis(50));
             release.send(()).unwrap();
             assert_eq!(work.join().unwrap(), Some(()));
             operator.join().unwrap();
             assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
-            assert_eq!(finished.recv().unwrap(), io::ErrorKind::NotFound);
+            let error = finished.recv().unwrap();
+            assert!(error.starts_with("database: "), "{error}");
         });
         assert_eq!(control(&path, "status").unwrap(), "open");
         fs::remove_dir_all(path).unwrap();

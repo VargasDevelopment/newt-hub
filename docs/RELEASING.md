@@ -9,36 +9,33 @@ firmware it supports.
 |---|---|
 | Hub software | `newt-hub --version`, [`.cz.toml`](../.cz.toml), both crate manifests, the workspace crate entries in [`Cargo.lock`](../Cargo.lock), and `ARG HUB_VERSION` in the [Dockerfile](../Dockerfile). The image reports the same version in `org.opencontainers.image.version`. Git tags use `vX.Y.Z`. GHCR tags use the bare version `X.Y.Z`. |
 | Wire and cryptography | Wire `v1` with crypto suites `1` (classical `X25519` + `AES-128-GCM`) and `2` (hybrid `X-Wing 0x647a` + `AES-256-GCM`) in [`hub-protocol`](../crates/hub-protocol). Suite 1 encoding, unpaginated `roster/read`, and cryptographic behavior remain 100% backward-compatible for Suite 1 firmware. Suite 2 collections (and collections upgraded via atomic `kind = 8` rotation) require Suite 2-capable firmware with paginated `roster/read` support; monotonic `min_suite` prevents Suite 1 downgrades once raised. A breaking wire change requires a coordinated protocol version and Hub major-version decision with firmware. |
-| SQLite schema | The [server](../crates/hub-server) uses `PRAGMA user_version = 8` and migrates databases from versions `2` through `7` to `8`. The conditional offline rollback floor is schema `6`. |
-| Deployment | Keep the same `HUB_ORIGIN` and persistent volume across upgrades. The origin binds the database and reader proofs to the endpoint. The volume holds the database and its durable state. |
+| PostgreSQL schema | The [server](../crates/hub-server) records each applied migration in `schema_migrations`. Its schema version is the number of migrations it embeds, and it migrates any older Hub schema forward. An older build refuses a newer schema without changing it. |
+| Deployment | Keep the same `HUB_ORIGIN`, database and control volume across upgrades. The origin binds the database and reader proofs to the endpoint. |
 
 ## Upgrade and rollback
 
-1. Take and verify an [encrypted backup](HUB-OPERATIONS.md#backups).
-2. Read the target release's wire version, crypto suite, schema version and
-   rollback floor. Confirm the readers support the target and plan the rollback
-   before the new build migrates the database. Check the
+1. Read the target release's wire version, crypto suite and schema version.
+   Confirm the readers support the target before the new build migrates the
+   database. With [split roles](HUB-OPERATIONS.md#storage), run
+   `newt-hub migrate` as the owner first. Check the
    [operator controls](HUB-OPERATIONS.md#operator-controls) before upgrading
    a Hub that relies on `sync-only` to keep pairing paused.
-3. Once tagged images are available, set `HUB_IMAGE` in your Compose
+2. Once tagged images are available, set `HUB_IMAGE` in your Compose
    `.env` to the versioned tag or pinned digest from the GitHub Release.
    With the [Compose setup](../README.md#run-with-docker-compose), run
    `docker compose pull hub`, then
    `docker compose up -d --no-build --pull never hub`. Reuse the existing
-   volume and origin. Keep `HUB_IMAGE` set in `.env` and use
+   volumes and origin. Keep `HUB_IMAGE` set in `.env` and use
    `--no-build --pull never` when recreating the container.
-4. Run `docker compose exec hub newt-hub --version` and check that it matches
+3. Run `docker compose exec hub newt-hub --version` and check that it matches
    the release. Verify the intended operator mode and endpoint using the
    [health checks](HUB-OPERATIONS.md#health-checks-and-logs).
 
-Roll back only to a build that supports the on-disk schema. For schema `8`
-to `6`, follow the [offline rollback procedure](../deploy/ROLLBACK.md),
-which checks whether the current data can be downgraded. If a downgrade is
-unavailable, fix forward. Use a compatible encrypted backup for supervised
-[restore](HUB-OPERATIONS.md#restore) for inspection or rehearsal. This release
-cannot reopen a restored live snapshot. If you cannot fix forward, the
-restore guide explains how to return to service with a fresh database and
-new enrollments.
+Roll back only to a build with the same schema version. After a migration,
+fix forward: an older build refuses the newer schema without changing it.
+This release cannot reopen a restored live snapshot. If you cannot fix
+forward, the [restore guide](HUB-OPERATIONS.md#restore) explains how to
+return to service with a fresh database and new enrollments.
 
 ## Prepare and publish a release
 
@@ -60,8 +57,8 @@ new enrollments.
    - `verify` runs `tools/test_release_image.py` and
      `python3 tools/check.py --suite container`. It builds the exact tagged
      image once, checks the binary version and OCI version, revision and
-     source labels, runs `tools/test-backup.sh` in the image, and exports the
-     tested image as an artifact.
+     source labels, runs `tools/test-start-hub.sh` in the image, and exports
+     the tested image as an artifact.
    - `controls` runs the full mutation suite.
    - `publish` is the sole job with `packages: write`. It verifies the
      artifact SHA-256 and loaded image identity, then checks that the GHCR tag
@@ -80,7 +77,7 @@ new enrollments.
    | Container | Immutable version tag and registry `sha256:…` manifest digest |
    | Dependencies | SHA-256 of the release's `Cargo.lock` |
    | Reader compatibility | Wire protocol and crypto suite versions, supported firmware, and any upgrade notes |
-   | Data compatibility | SQLite schema version, migration range, rollback floor, and any rollback or restore limits |
+   | Data compatibility | PostgreSQL schema version, whether split roles must run `newt-hub migrate`, and any rollback or restore limits |
 
 ## Dependency and security policy
 

@@ -46,7 +46,7 @@ fn snapshot(client: &mut Client) -> Vec<String> {
 /// Whether an open refused a database for the expected reason.
 type Refusal = fn(&OpenError) -> bool;
 
-fn refused(url: &str) -> OpenError {
+fn refused(url: &postgres::Config) -> OpenError {
     open(url).err().unwrap()
 }
 
@@ -325,4 +325,39 @@ fn role_defaults_do_not_change_the_hub_session() {
         .unwrap();
     let saved = store.transaction(|tx| tx.save_record(COLLECTION, [5; 16], record(1)));
     assert_eq!((saved, store.take_fault()), (Ok(()), None));
+}
+
+// The documented role split: the owner migrates, and a role with only
+// table privileges serves. Without them that role is refused and changes
+// nothing.
+#[test]
+fn an_app_role_serves_only_an_owner_migrated_database_it_was_granted() {
+    let cluster = Cluster::start();
+    let name = cluster.database();
+    cluster
+        .admin("postgres")
+        .batch_execute("CREATE ROLE hub_app LOGIN")
+        .unwrap();
+    let app: postgres::Config = cluster.url_as("hub_app", &name).parse().unwrap();
+
+    assert!(matches!(open(&app), Err(OpenError::Postgres(_))));
+    assert_eq!(cluster.tables(&name), 0);
+
+    drop(PgStorage::open(&cluster.url(&name), ORIGIN, Limits::default()).unwrap());
+    let migrated = snapshot(&mut cluster.admin(&name));
+    let refused = open(&app).err().unwrap().to_string();
+    assert!(refused.contains("permission denied for table"), "{refused}");
+    assert_eq!(snapshot(&mut cluster.admin(&name)), migrated);
+
+    cluster
+        .admin(&name)
+        .batch_execute(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO hub_app",
+        )
+        .unwrap();
+    let mut store = serve(&app);
+    store
+        .transaction(|tx| tx.save_record(COLLECTION, [5; 16], record(1)))
+        .unwrap();
+    assert_eq!(store.transaction(|tx| tx.record_count(&COLLECTION)), Ok(1));
 }

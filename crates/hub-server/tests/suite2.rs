@@ -1,11 +1,11 @@
-//! End-to-end HTTPS + SQLite integration tests for Suite 2 (`X-Wing 0x647a` +
+//! End-to-end HTTPS + PostgreSQL integration tests for Suite 2 (`X-Wing 0x647a` +
 //! `AES-256-GCM`), paginated `RosterRead`, large Suite 2 8-device+recovery
 //! cutover removal, atomic `kind = 8` Suite 1 -> Suite 2 upgrade rotation, and
 //! server-side `min_suite` downgrade refusals.
 
 mod support;
 
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, time::Duration};
 
 use hyper::header::HeaderName;
 use newt_hub_protocol::{
@@ -40,7 +40,7 @@ use p256::{
     ecdsa::{Signature, SigningKey, signature::hazmat::PrehashSigner},
     elliptic_curve::sec1::ToSec1Point,
 };
-use support::{Https, Scratch, ca_trust, certificates};
+use support::{Https, Scratch, ca_trust, certificates, pg::Database};
 
 /// Maximum firmware `hub_loan::REPLY` buffer size (`24 KiB`).
 const FIRMWARE_REPLY_LIMIT: usize = 24_576;
@@ -264,6 +264,8 @@ struct LiveHub {
     trust: Vec<u8>,
     instance: Instance,
     ca: std::path::PathBuf,
+    // Last, so the instance stops before its database does.
+    _database: Database,
 }
 
 impl LiveHub {
@@ -271,14 +273,15 @@ impl LiveHub {
         let dir = Scratch::new();
         let certs = dir.0.join("certs");
         certificates(&certs, &["localhost"]);
-        let database = dir.0.join("hub.sqlite");
+        let database = Database::new();
         let config = Config {
             origin: "https://localhost".into(),
             enrollment_capacity: capacity,
             bind: "127.0.0.1:0".parse().unwrap(),
             certificate: certs.join("localhost.pem"),
             private_key: certs.join("localhost.key"),
-            database,
+            database: database.url(),
+            instance_wait: Duration::ZERO,
             deadlines: Deadlines::default(),
             max_records: NonZeroU32::new(MAX_RECORDS).unwrap(),
             control_directory: None,
@@ -295,6 +298,7 @@ impl LiveHub {
             ca: certs.join("ca.pem"),
             instance,
             _dir: dir,
+            _database: database,
         }
     }
 

@@ -27,7 +27,7 @@ jobs:
         run: python3 -B tools/test_release_image.py -v
       - name: Validate release tag, origin/main ancestry, and compatibility manifest
         run: python3 -B tools/release_image.py verify --github-env "$GITHUB_ENV"
-      - name: Run canonical container gate (verify stage, Compose persistence, backup, tunnel)
+      - name: Run canonical container gate (verify stage, Compose persistence, entrypoint, tunnel)
         run: python3 tools/check.py --suite container
       - name: Build the exact tagged release image once
         run: |
@@ -36,16 +36,16 @@ jobs:
             --build-arg "HUB_REVISION=${HUB_REVISION}" \
             --tag "$HUB_IMAGE_REF" \
             .
-      - name: Verify runtime binary version, OCI labels, and backup/restore on the release image
+      - name: Verify runtime binary version, OCI labels, and entrypoint latches on the release image
         run: |
           python3 -B tools/release_image.py verify-image \
             --image "$HUB_IMAGE_REF" \
             --version "$HUB_VERSION" \
             --revision "$HUB_REVISION"
           docker run --rm --network none --tmpfs /data \
-            -v "$PWD/tools/test-backup.sh:/test-backup.sh:ro" \
+            -v "$PWD/tools/test-start-hub.sh:/test-start-hub.sh:ro" \
             --entrypoint /bin/bash \
-            "$HUB_IMAGE_REF" /test-backup.sh
+            "$HUB_IMAGE_REF" /test-start-hub.sh
       - name: Export tested release image for publish
         id: export
         run: |

@@ -187,8 +187,6 @@ Use a separate Hub Management grant for service denial/rotation, bounded scoped 
 
 ### SPEC-REF-1 · Storage and supervised restore
 
-This storage takes effect when the reference Hub moves to PostgreSQL; until then it uses one SQLite WAL database at synchronous FULL on a durable volume, under the restore rules below.
-
 The reference Hub MUST store its state in one PostgreSQL 17 database with `fsync` and `full_page_writes` on, and refuse to serve while either is off: it checks them at startup and when each transaction starts. Every Hub session commits with `synchronous_commit` on. It uses configurable TLS. Hub transactions MUST run one at a time: each runs at `READ COMMITTED` and first takes one transaction-scoped write lock, so a transaction that waited reads every earlier commit. One Hub process serves a database, with one worker, and a second is refused. A failed storage statement fails its whole transaction, which is never committed. Schema migrations run forward only, inside the startup transaction, and are recorded with their checksums. The Hub refuses a database with a newer schema, an altered schema or applied migration, or another origin, and leaves it unchanged.
 
 An acknowledged write survives a crash of the Hub or of the database server. During a database outage the Hub fails requests fast and reconnects once the database is back. Backups are logical copies of live rows. They serve forensics, drills and a fresh start; they set no recovery point for reopening service, because a restored snapshot stays closed without the evidence below. Database volume snapshots, physical backups and point-in-time recovery are not used. They are reassessed once a PostgreSQL database exists that has only ever held Suite 2 data. Deleting a row removes it from live reads only. PostgreSQL can keep the old bytes in table files, write-ahead log and copies until they are overwritten, so deletion does not guarantee physical erasure.
@@ -363,7 +361,7 @@ Use HTTPS POST with `application/cbor` on `/v1/<suffix>`. A served request retur
 
 The single-collection setup command issues one file at a time, valid for 10 minutes, with an origin, a leaf SPKI pin and an invite. `newt-hub add-a-newt` takes the same options as the listener and writes `newt-sync.txt` in the current directory. Deliver the first file directly to the intended reader. Its bearer can claim the empty collection once. Join files only admit a proposed device to a bounded relay. `add-a-newt` does not issue another file while a pairing is in progress.
 
-The two setup-file routes take the bare arrays above, only over authenticated HTTPS using an independently supplied pin or the official CA profile. The reader chooses a fresh grant ID and saves its identity before bootstrap redemption. Both routes reply with the collection hash as b32. If a response is lost, a signed setup reconciliation with the saved grant and service key returns that same hash. This proof uses null for the collection. It leaves the invite consumed. SQLite consumes the invite in the same transaction that installs the first collection and grant or reserves the join relay and temporary grant. The joiner's grant ID doubles as the attempt ID. The main Newt uses the signed pending route to read that ID or null. Either participant can cancel its attempt with a signed request. Only the main Newt may write the existing reader's steps. For collections enrolled through this command, the exact signed addition and verified wrap commit with the join grant's promotion, after step 11 binds the exact enrollment. If a setup join expires, is cancelled or is replaced after the main Newt signs the addition, retrying that exact commit for that joined device descriptor still stores the signed successor without activating the join grant, keeping each roster version single-use while still refusing adds for devices that never paired. The joiner then uses its grant to recover the signed result, verify the chain and open its wrap. It can recover that committed result after the relay expires.
+The two setup-file routes take the bare arrays above, only over authenticated HTTPS using an independently supplied pin or the official CA profile. The reader chooses a fresh grant ID and saves its identity before bootstrap redemption. Both routes reply with the collection hash as b32. If a response is lost, a signed setup reconciliation with the saved grant and service key returns that same hash. This proof uses null for the collection. It leaves the invite consumed. The Hub consumes the invite in the same transaction that installs the first collection and grant or reserves the join relay and temporary grant. The joiner's grant ID doubles as the attempt ID. The main Newt uses the signed pending route to read that ID or null. Either participant can cancel its attempt with a signed request. Only the main Newt may write the existing reader's steps. For collections enrolled through this command, the exact signed addition and verified wrap commit with the join grant's promotion, after step 11 binds the exact enrollment. If a setup join expires, is cancelled or is replaced after the main Newt signs the addition, retrying that exact commit for that joined device descriptor still stores the signed successor without activating the join grant, keeping each roster version single-use while still refusing adds for devices that never paired. The joiner then uses its grant to recover the signed result, verify the chain and open its wrap. It can recover that committed result after the relay expires.
 
 Pairing relay steps 1–11 are hello A, hello B, start, commitment, share A, share B, confirmation A, confirmation B, possession A, possession B and enrollment approval evidence. Hello and start carry their tagged arrays. Commitment, shares and confirmations carry the corresponding b32. Each possession message is [signing proof, service proof]. The nonauthority peer relays [enroll approval, peer signature] for the exact proposed core. The enroll approval contains the complete enrollment attestation. The authority verifies the attestation before committing that core. The enrolled peer writes odd steps and opens the attempt with step 1; the joiner writes even steps. Each step is written once and in order, an identical rewrite is accepted, and reading an unwritten step returns null. A writer polls the previous step until it is present before writing its own, so the joiner reads step 7 before writing step 8 and step 9 before step 10. A cutover fence refuses relay reads and writes and pairing grants. A pairing grant expires with the relay it was issued for, even if a later relay reuses the attempt ID.
 
@@ -510,7 +508,7 @@ The Joining Newt sends the unsigned canonical CBOR array
 existing independently trusted HTTPS endpoint with `application/cbor`.
 The code is a number in 0 through 999999. The descriptor uses the existing
 ordinary-device form. The reply is `[collection b32, attempt b16, grant b16]`.
-SQLite consumes the code and issues the grant together. A successful attempt
+The Hub consumes the code and issues the grant together. A successful attempt
 has one redemption. When the reply is lost, open a fresh code. Attempt IDs
 and grant IDs are distinct. The grant proves possession of the descriptor's
 service key using the existing challenge and signed requests, and expires
@@ -539,18 +537,3 @@ of 3 per client IP (IPv6 /64) and 8 globally, with one attempt restored every
 Use the verified proxy's client address when available, otherwise the TCP
 peer. Open, redeem and setup join honor the Hub's independent
 [pairing pause](HUB-OPERATIONS.md#operator-controls).
-
-SQLite v8 combines the rendezvous table with Merkle inventory and manifest
-storage. Startup migrates production v6 and pairing-only v7 in one transaction,
-preserving collections, grants, records and setup state. The offline
-`newt-hub downgrade-v6 DATABASE` command checks the schema and integrity before
-removing the new storage in one transaction. Active file-free pairing, a pending
-or committed Merkle cutover, a pending non-removal or Suite 2 inline cutover
-(such as a pending `kind = 8` upgrade), a collection above the v6 inline
-cutover limit, or any Suite `≥ 2` or agile record (Suite 2 genesis, successor
-including a `kind = 8` upgrade, wrap, agile or Suite 2 relay message—including
-`≤ 2,048 B` Suite 2 `PairingHello` or agile 17-element `PairStart`/`Evidence`
-as well as messages over 2,048 B—or Suite 2 join descriptor) blocks downgrade
-fail-closed without modifying the database. Expired codes are
-discarded. Unpromoted grants retain their original attempt scope and expiry.
-See the [offline rollback procedure](../deploy/ROLLBACK.md).

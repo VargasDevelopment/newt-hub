@@ -46,7 +46,7 @@ CONTROLS = {
     ),
     'single use': (
         RENDEZVOUS, 'row.expires > now && row.joiner.is_none()', 'row.expires > now',
-        ENROLLMENT, 'rendezvous::exactly_one_joiner_can_redeem_across_two_sqlite_connections',
+        ENROLLMENT, 'rendezvous::exactly_one_joiner_can_redeem_across_two_connections',
     ),
     'cancel code': (
         SETUP, 'tx.delete_rendezvous(&collection)?;', '// synthetic control: code stays live',
@@ -68,7 +68,7 @@ CONTROLS = {
     ),
     'promotion challenge': (
         SETUP, 'if Some(grant) != promoted {', 'if Some(grant) != promoted || true {',
-        ENROLLMENT, 'rendezvous::two_public_collections_pair_independently_over_https_after_v6_migration',
+        ENROLLMENT, 'rendezvous::two_public_collections_pair_independently_over_https_after_a_restart',
     ),
     'pre-commit record isolation': (
         HUB, '        (Access::Pairing(_), _) => Err(Error::Refused),',
@@ -79,13 +79,15 @@ CONTROLS = {
             }
         }
         (Access::Pairing(_), _) => Err(Error::Refused),''',
-        ENROLLMENT, 'rendezvous::two_public_collections_pair_independently_over_https_after_v6_migration',
+        ENROLLMENT, 'rendezvous::two_public_collections_pair_independently_over_https_after_a_restart',
     ),
 }
 
 
 def check(work):
     environment = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / '.tools/enrollment-controls-target'))
+    # The work copy is not the checkout, so point its tests at tools/postgres.sh output.
+    environment.setdefault('NEWT_HUB_PG_BIN', str(ROOT / '.tools/postgres/bin'))
     local_home = ROOT / '.cargo-home'
     if 'CARGO_HOME' not in environment and (local_home / 'registry').is_dir():
         environment['CARGO_HOME'] = str(local_home)

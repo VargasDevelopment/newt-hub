@@ -19,17 +19,10 @@ this file whenever Cargo.lock changes.
 
 Other components
 
-- SQLite 3.54.1, compiled into the binary by libsqlite3-sys's `bundled`
-  feature, is in the public domain (https://sqlite.org/copyright.html).
 - The container image built from Dockerfile is based on Debian
-  bookworm-slim and adds the Debian packages ca-certificates, curl, sqlite3
-  and util-linux. Each package's license is in the image at
+  bookworm-slim and adds the Debian packages ca-certificates and
+  util-linux. Each package's license is in the image at
   /usr/share/doc/<package>/copyright.
-- The container image also includes age and age-keygen v1.4.0 (BSD-3-Clause,
-  https://github.com/FiloSottile/age/releases/tag/v1.4.0), installed from the
-  official SHA-256-pinned Linux release archives (amd64 and arm64). Its
-  license text is in the image at /usr/local/share/doc/age/LICENSE and
-  reproduced at the end of this file.
 - The tunnel connector image built from deploy/tunnel/Dockerfile contains
   cloudflared (Apache-2.0) and its CA certificate bundle, copied from the
   pinned cloudflare/cloudflared image.
@@ -51,7 +44,6 @@ Crates linked into newt-hub (name, version, declared license)
   axum-core 0.5.6                    MIT
   base16ct 1.0.0                     Apache-2.0 OR MIT
   base64 0.23.1                      MIT OR Apache-2.0
-  bitflags 2.13.2                    MIT OR Apache-2.0
   block-buffer 0.12.1                MIT OR Apache-2.0
   byteorder 1.5.1                    Unlicense OR MIT
   bytes 1.12.2                       MIT
@@ -71,11 +63,8 @@ Crates linked into newt-hub (name, version, declared license)
   digest 0.11.3                      MIT OR Apache-2.0
   ecdsa 0.17.0                       Apache-2.0 OR MIT
   elliptic-curve 0.14.3              Apache-2.0 OR MIT
-  fallible-iterator 0.3.0            MIT/Apache-2.0
   fallible-iterator 0.2.0            MIT OR Apache-2.0
-  fallible-streaming-iterator 0.1.9  MIT/Apache-2.0
   ff 0.14.0                          MIT/Apache-2.0
-  foldhash 0.2.0                     Zlib
   futures-channel 0.3.34             MIT OR Apache-2.0
   futures-core 0.3.34                MIT OR Apache-2.0
   futures-sink 0.3.34                MIT OR Apache-2.0
@@ -84,8 +73,6 @@ Crates linked into newt-hub (name, version, declared license)
   getrandom 0.4.3                    MIT OR Apache-2.0
   ghash 0.6.0                        Apache-2.0 OR MIT
   group 0.14.0                       MIT/Apache-2.0
-  hashbrown 0.17.2                   MIT OR Apache-2.0
-  hashlink 0.12.2                    MIT OR Apache-2.0
   hkdf 0.13.0                        MIT OR Apache-2.0
   hmac 0.13.0                        MIT OR Apache-2.0
   http 1.5.0                         MIT OR Apache-2.0
@@ -101,7 +88,6 @@ Crates linked into newt-hub (name, version, declared license)
   keccak 0.2.2                       Apache-2.0 OR MIT
   kem 0.3.0                          Apache-2.0 OR MIT
   libc 0.2.191                       MIT OR Apache-2.0
-  libsqlite3-sys 0.39.1              MIT
   lock_api 0.4.14                    MIT OR Apache-2.0
   log 0.4.35                         MIT OR Apache-2.0
   matchit 0.8.4                      MIT AND BSD-3-Clause
@@ -129,7 +115,6 @@ Crates linked into newt-hub (name, version, declared license)
   rand 0.10.5                        MIT OR Apache-2.0
   rand_core 0.10.1                   MIT OR Apache-2.0
   rfc6979 0.6.0                      Apache-2.0 OR MIT
-  rusqlite 0.41.1                    MIT
   rustls 0.23.46                     Apache-2.0 OR ISC OR MIT
   rustls-pki-types 1.16.0            MIT OR Apache-2.0
   rustls-webpki 0.103.17             ISC
@@ -1028,7 +1013,6 @@ THE SOFTWARE.
 
 ==============================================================================
 
-bitflags 2.13.2 (LICENSE-MIT)
 log 0.4.35 (LICENSE-MIT)
 num-traits 0.2.19 (LICENSE-MIT)
 
@@ -1574,38 +1558,10 @@ DEALINGS IN THE SOFTWARE.
 ==============================================================================
 
 fallible-iterator 0.2.0 (LICENSE-MIT)
-fallible-iterator 0.3.0 (LICENSE-MIT)
 
 ------------------------------------------------------------------------------
 
 Copyright (c) 2015 The rust-openssl-verify Developers
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-==============================================================================
-
-fallible-streaming-iterator 0.1.9 (LICENSE-MIT)
-
-------------------------------------------------------------------------------
-
-Copyright (c) 2016 The fallible-streaming-iterator Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -1657,33 +1613,6 @@ THE SOFTWARE.
 
 ==============================================================================
 
-foldhash 0.2.0 (LICENSE)
-
-------------------------------------------------------------------------------
-
-Copyright (c) 2024 Orson Peters
-
-This software is provided 'as-is', without any express or implied warranty. In
-no event will the authors be held liable for any damages arising from the use of
-this software.
-
-Permission is granted to anyone to use this software for any purpose, including
-commercial applications, and to alter it and redistribute it freely, subject to
-the following restrictions:
-
-1. The origin of this software must not be misrepresented; you must not claim
-    that you wrote the original software. If you use this software in a product,
-    an acknowledgment in the product documentation would be appreciated but is
-    not required.
-
-2. Altered source versions must be plainly marked as such, and must not be
-    misrepresented as being the original software.
-
-3. This notice may not be removed or altered from any source distribution.
-
-
-==============================================================================
-
 futures-channel 0.3.34 (LICENSE-MIT)
 futures-core 0.3.34 (LICENSE-MIT)
 futures-sink 0.3.34 (LICENSE-MIT)
@@ -1728,73 +1657,6 @@ getrandom 0.4.3 (LICENSE-MIT)
 
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-==============================================================================
-
-hashbrown 0.17.2 (LICENSE-MIT)
-
-------------------------------------------------------------------------------
-
-Copyright (c) 2016 Amanieu d'Antras
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-==============================================================================
-
-hashlink 0.12.2 (LICENSE-MIT)
-
-------------------------------------------------------------------------------
-
-This work is derived in part from the `linked-hash-map` crate, Copyright (c)
-2015 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2128,34 +1990,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-
-==============================================================================
-
-libsqlite3-sys 0.39.1 (LICENSE)
-rusqlite 0.41.1 (LICENSE)
-
-------------------------------------------------------------------------------
-
-Copyright (c) 2014 The rusqlite developers
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 
 
 ==============================================================================
@@ -3625,70 +3459,3 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-
-==============================================================================
-
-age v1.4.0 (LICENSE)
-
-------------------------------------------------------------------------------
-
-Copyright 2019 The age Authors
-Copyright 2019 Google LLC
-Copyright 2022 Filippo Valsorda
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-   * Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-   * Redistributions in binary form must reproduce the above
-copyright notice, this list of conditions and the following disclaimer
-in the documentation and/or other materials provided with the
-distribution.
-   * Neither the name of the age project nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
----
-
-Copyright 2009 The Go Authors.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-   * Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-   * Redistributions in binary form must reproduce the above
-copyright notice, this list of conditions and the following disclaimer
-in the documentation and/or other materials provided with the
-distribution.
-   * Neither the name of Google LLC nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

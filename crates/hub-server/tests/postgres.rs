@@ -35,7 +35,7 @@ const BOOK: Id = [5; 16];
 
 /// Open for serving. A dropped store's backend ends after its client closed,
 /// so an open waits for it to release the instance lock.
-fn open(url: &str) -> Result<PgStorage, OpenError> {
+fn open(url: &postgres::Config) -> Result<PgStorage, OpenError> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match PgStorage::serve(url, ORIGIN, Limits::default()) {
@@ -47,7 +47,7 @@ fn open(url: &str) -> Result<PgStorage, OpenError> {
     }
 }
 
-fn serve(url: &str) -> PgStorage {
+fn serve(url: &postgres::Config) -> PgStorage {
     open(url).unwrap()
 }
 

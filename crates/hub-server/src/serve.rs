@@ -54,7 +54,7 @@ use tokio_rustls::{
 use crate::{
     Config, Deadlines, LogDeviceKey, SystemEntropy, control,
     operational_log::{self, DevicePseudonym, Event, Observation, RequestId, RequestMetrics},
-    sqlite::{OpenError, SqliteStorage},
+    pg::{Limits, OpenError, PgStorage},
 };
 
 use challenges::ChallengeLimits;
@@ -63,9 +63,11 @@ const CBOR: HeaderValue = HeaderValue::from_static("application/cbor");
 const MAX_CONNECTIONS: usize = 64;
 // A kept connection carries a device's whole pass; the last reply closes it.
 const MAX_REQUESTS: u32 = 2 * challenges::BURST;
-// Requests waiting for the single SQLite worker; more get 503 at once.
+// Requests waiting for the single storage worker; more get 503 at once.
 const MAX_QUEUED: usize = 32;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+// How often a start retries while another instance holds the database.
+const INSTANCE_RETRY: Duration = Duration::from_millis(500);
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
 #[derive(Debug)]
@@ -158,7 +160,7 @@ fn observe(report: RequestReport, log_day: LogDay, device_log: Option<&DeviceLog
 }
 
 /// A running Hub: an HTTPS accept loop on its own runtime and one thread that
-/// owns the SQLite connection and runs each request's transaction in turn.
+/// owns the database connection and runs each request's transaction in turn.
 pub struct Instance {
     address: SocketAddr,
     runtime: Option<Runtime>,
@@ -169,7 +171,7 @@ pub struct Instance {
 
 impl Instance {
     /// Every check that can fail runs before the database is opened, so a
-    /// bad origin, certificate or address never creates or changes a file.
+    /// bad origin, certificate or address never initializes or changes it.
     pub fn start(config: &Config) -> Result<Self, StartError> {
         if !valid_origin(&config.origin) {
             return Err(StartError::Origin);
@@ -183,8 +185,7 @@ impl Instance {
         let listener = runtime
             .block_on(TcpListener::bind(config.bind))
             .map_err(StartError::Io)?;
-        let storage =
-            SqliteStorage::open(&config.database, &config.origin).map_err(StartError::Database)?;
+        let storage = open(config).map_err(StartError::Database)?;
         let mut hub = Hub::new(&config.origin, storage, SystemEntropy)
             .map_err(|_| StartError::Origin)?
             .with_max_records(config.max_records);
@@ -243,7 +244,7 @@ impl Instance {
         self.address
     }
 
-    /// Serve until the process stops. Returns if the accept loop or SQLite
+    /// Serve until the process stops. Returns if the accept loop or storage
     /// worker stops so the supervisor can restart the service.
     pub fn wait(mut self) {
         if let (Some(runtime), Some(mut accept), Some(mut worker_stopped)) = (
@@ -275,6 +276,26 @@ impl Drop for Instance {
     }
 }
 
+/// Open the database to serve it. A deployment starts the new instance
+/// before the old one has released the database, so wait for that, up to
+/// `config.instance_wait`.
+fn open(config: &Config) -> Result<PgStorage, OpenError> {
+    let deadline = Instant::now() + config.instance_wait;
+    let mut waiting = false;
+    loop {
+        match PgStorage::serve(&config.database, &config.origin, Limits::default()) {
+            Err(OpenError::InstanceHeld) if Instant::now() < deadline => {
+                if !waiting {
+                    waiting = true;
+                    eprintln!("newt-hub: waiting for another instance to release the database");
+                }
+                thread::sleep(INSTANCE_RETRY);
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn tls(config: &Config) -> Result<(ServerConfig, hub::Hash), StartError> {
     let failed = |path: &Path, error: &dyn fmt::Display| {
         StartError::Tls(format!("{}: {error}", path.display()))
@@ -300,7 +321,7 @@ pub(crate) fn tls(config: &Config) -> Result<(ServerConfig, hub::Hash), StartErr
 }
 
 fn worker(
-    mut hub: Hub<SqliteStorage, SystemEntropy>,
+    mut hub: Hub<PgStorage, SystemEntropy>,
     control_directory: Option<PathBuf>,
     device_log: Option<DeviceLog>,
 ) -> io::Result<(
@@ -358,7 +379,7 @@ where
     let (queue, mut jobs) = mpsc::channel::<Job>(MAX_QUEUED);
     let (alive, stopped) = oneshot::channel::<()>();
     let worker = thread::Builder::new()
-        .name("newt-hub-sqlite".into())
+        .name("newt-hub-storage".into())
         .spawn(move || {
             let _alive = alive;
             while let Some(job) = jobs.blocking_recv() {

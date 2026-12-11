@@ -1,5 +1,5 @@
 use std::{
-    fmt,
+    env, fmt,
     net::{Ipv4Addr, SocketAddr},
     num::NonZeroU32,
     path::PathBuf,
@@ -18,7 +18,11 @@ pub struct Config {
     pub bind: SocketAddr,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
-    pub database: PathBuf,
+    /// Its `Debug` form redacts the password.
+    pub database: postgres::Config,
+    /// How long a start waits for a previous instance, such as the one a
+    /// deployment replaces, to release the database.
+    pub instance_wait: Duration,
     pub deadlines: Deadlines,
     pub max_records: NonZeroU32,
     pub control_directory: Option<PathBuf>,
@@ -76,19 +80,38 @@ impl Default for Deadlines {
 
 pub const USAGE: &str =
     "usage: newt-hub [add-a-newt] --origin https://HOST[:PORT] --cert CHAIN.pem \
---key KEY.pem --db HUB.sqlite [--bind ADDRESS:PORT] [--control-dir DIR] \
+--key KEY.pem [--bind ADDRESS:PORT] [--control-dir DIR] \
 [--proxy-host HOST --proxy-ip-header HEADER] [--max-records COUNT]
-       newt-hub downgrade-v6 DATABASE
+       newt-hub migrate https://HOST[:PORT]
 
+HUB_DATABASE_URL names the PostgreSQL 17 database, as
+postgres://USER:PASSWORD@HOST:PORT/DATABASE or key=value pairs.
 The default bind address is 127.0.0.1:8443. Pass a LAN address explicitly.";
+
+/// The environment variable that names the database. A connection string
+/// holds a password, so it never comes from the command line, which other
+/// local users can read, and no message repeats it.
+pub const DATABASE_URL: &str = "HUB_DATABASE_URL";
+
+/// The database named by [`DATABASE_URL`].
+pub fn database_from_env() -> Result<postgres::Config, String> {
+    let value = env::var_os(DATABASE_URL).ok_or_else(|| format!("{DATABASE_URL} is required"))?;
+    value
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| format!("{DATABASE_URL} is not a PostgreSQL connection string"))
+}
 
 impl Config {
     /// Parse `--name value` pairs. Maintenance and proxy trust are opt-in.
-    pub fn from_args(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
+    pub fn from_args(
+        mut args: impl Iterator<Item = String>,
+        database: postgres::Config,
+    ) -> Result<Self, String> {
         let mut origin = None;
         let mut max_records = NonZeroU32::new(newt_hub_protocol::hub::MAX_RECORDS).unwrap();
         let mut bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 8443));
-        let (mut certificate, mut private_key, mut database) = (None, None, None);
+        let (mut certificate, mut private_key) = (None, None);
         let (mut control_directory, mut proxy_host, mut proxy_ip_header) = (None, None, None);
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -101,7 +124,6 @@ impl Config {
                 }
                 "--cert" => certificate = Some(value.into()),
                 "--key" => private_key = Some(value.into()),
-                "--db" => database = Some(value.into()),
                 "--max-records" => {
                     max_records = value
                         .parse()
@@ -128,12 +150,37 @@ impl Config {
             enrollment_capacity: None,
             certificate: certificate.ok_or_else(|| missing("--cert"))?,
             private_key: private_key.ok_or_else(|| missing("--key"))?,
-            database: database.ok_or_else(|| missing("--db"))?,
+            database,
+            instance_wait: Duration::from_secs(60),
             deadlines: Deadlines::default(),
             max_records,
             control_directory,
             trusted_proxy,
             log_device_key: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_database_password_never_reaches_debug_output() {
+        let database = "postgres://hub:synthetic-secret@db.example.com/hub"
+            .parse()
+            .unwrap();
+        let args = [
+            "--origin",
+            "https://hub.example.com",
+            "--cert",
+            "c",
+            "--key",
+            "k",
+        ];
+        let config = Config::from_args(args.into_iter().map(String::from), database).unwrap();
+        let debug = format!("{config:?}");
+        assert!(debug.contains("db.example.com"), "{debug}");
+        assert!(!debug.contains("synthetic-secret"), "{debug}");
     }
 }

@@ -17,10 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use newt_hub_server::pg::INSTANCE_KEY;
-use postgres::{Client, NoTls};
+use postgres::{Client, Config, NoTls};
 
-use super::Scratch;
+// Both from the including module, so the server's own unit tests can include
+// this file too.
+use super::{INSTANCE_KEY, Scratch};
 
 pub fn binaries() -> PathBuf {
     let bin = env::var_os("NEWT_HUB_PG_BIN").map_or_else(
@@ -118,9 +119,20 @@ impl Cluster {
 
     /// The Hub connects as `hub`, an ordinary role that owns its database,
     /// as a hosted database's owner would.
-    pub fn url(&self, database: &str) -> String {
+    pub fn url(&self, database: &str) -> Config {
+        self.url_text(database).parse().unwrap()
+    }
+
+    /// [`url`](Self::url) as text, for `HUB_DATABASE_URL`.
+    pub fn url_text(&self, database: &str) -> String {
+        self.url_as("hub", database)
+    }
+
+    /// A connection string for `role`, which trust authentication admits
+    /// without a password.
+    pub fn url_as(&self, role: &str, database: &str) -> String {
         format!(
-            "host={} port=5432 user=hub dbname={database}",
+            "host={} port=5432 user={role} dbname={database}",
             self.dir.0.display()
         )
     }
@@ -139,6 +151,17 @@ impl Cluster {
         settle(&self.socket());
     }
 
+    /// Tables in a database's schema: none until a start or tool initializes it.
+    pub fn tables(&self, database: &str) -> i64 {
+        self.admin(database)
+            .query_one(
+                "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    }
+
     /// A new empty database owned by `hub`; returns its name.
     pub fn database(&self) -> String {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -147,6 +170,38 @@ impl Cluster {
             .batch_execute(&format!("CREATE DATABASE {name} OWNER hub"))
             .unwrap();
         name
+    }
+}
+
+/// A private cluster with one empty Hub database.
+pub struct Database {
+    pub cluster: Cluster,
+    pub name: String,
+}
+
+impl Database {
+    pub fn new() -> Self {
+        let cluster = Cluster::start();
+        let name = cluster.database();
+        Self { cluster, name }
+    }
+
+    pub fn url(&self) -> Config {
+        self.cluster.url(&self.name)
+    }
+
+    /// A superuser session on this database.
+    pub fn admin(&self) -> Client {
+        self.cluster.admin(&self.name)
+    }
+
+    /// [`url`](Self::url) as text, for `HUB_DATABASE_URL`.
+    pub fn url_text(&self) -> String {
+        self.cluster.url_text(&self.name)
+    }
+
+    pub fn tables(&self) -> i64 {
+        self.cluster.tables(&self.name)
     }
 }
 
@@ -241,11 +296,13 @@ impl Proxy {
         self.accepted.load(Ordering::SeqCst)
     }
 
-    pub fn url(&self, database: &str) -> String {
+    pub fn url(&self, database: &str) -> Config {
         format!(
             "host=127.0.0.1 port={} user=hub dbname={database}",
             self.port
         )
+        .parse()
+        .unwrap()
     }
 
     pub fn arm(&self, cut: Cut) {

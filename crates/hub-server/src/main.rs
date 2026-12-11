@@ -35,118 +35,40 @@ fn main() -> ExitCode {
     }
     if args.peek().is_some_and(|arg| arg == "control") {
         args.next();
-        let Some(command) = args.next() else {
-            eprintln!(
-                "usage: newt-hub control COMMAND DIRECTORY\n       \
-                 newt-hub control retire COLLECTION DEVICE DATABASE DIRECTORY\n       \
-                 newt-hub control retire-collection COLLECTION DATABASE DIRECTORY"
-            );
+        return control(args);
+    }
+    let command = args.next_if(|arg| arg == "add-a-newt" || arg == "migrate");
+    let database = match newt_hub_server::database_from_env() {
+        Ok(database) => database,
+        Err(message) => {
+            eprintln!("newt-hub: {message}\n\n{}", newt_hub_server::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    if command.as_deref() == Some("migrate") {
+        let (Some(origin), None) = (args.next(), args.next()) else {
+            eprintln!("{}", newt_hub_server::USAGE);
             return ExitCode::from(2);
         };
-        if command == "retire" {
-            let (Some(collection), Some(device), Some(database), Some(directory), None) = (
-                args.next(),
-                args.next(),
-                args.next(),
-                args.next(),
-                args.next(),
-            ) else {
-                eprintln!("usage: newt-hub control retire COLLECTION DEVICE DATABASE DIRECTORY");
-                return ExitCode::from(2);
-            };
-            return match newt_hub_server::retire(
-                directory.as_ref(),
-                database.as_ref(),
-                &collection,
-                &device,
-            ) {
-                Ok(status) => {
-                    println!("{status}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("newt-hub control: {error}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        if command == "retire-collection" {
-            let (Some(collection), Some(database), Some(directory), None) =
-                (args.next(), args.next(), args.next(), args.next())
-            else {
-                eprintln!(
-                    "usage: newt-hub control retire-collection COLLECTION DATABASE DIRECTORY"
-                );
-                return ExitCode::from(2);
-            };
-            return match newt_hub_server::retire_collection(
-                directory.as_ref(),
-                database.as_ref(),
-                &collection,
-            ) {
-                Ok(status) => {
-                    println!("{status}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("newt-hub control: {error}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        let (Some(directory), None) = (args.next(), args.next()) else {
-            eprintln!("usage: newt-hub control COMMAND DIRECTORY");
-            return ExitCode::from(2);
-        };
-        let status = if command == "status" {
-            newt_hub_server::control_status(directory.as_ref()).map(|(mode, pairing_paused)| {
-                let pairing = if pairing_paused { "paused" } else { "enabled" };
-                eprintln!("pairing control: {pairing}");
-                mode
-            })
-        } else {
-            newt_hub_server::control(directory.as_ref(), &command)
-        };
-        return match status {
-            Ok(status) => {
-                println!("{status}");
+        return match newt_hub_server::migrate(&database, &origin) {
+            Ok(version) => {
+                println!("Newt Hub database is at schema version {version}.");
                 ExitCode::SUCCESS
             }
             Err(error) => {
-                eprintln!("newt-hub control: {error}");
+                eprintln!("newt-hub migrate: {error}");
                 ExitCode::FAILURE
             }
         };
     }
-    if args.peek().is_some_and(|arg| arg == "downgrade-v6") {
-        args.next();
-        let (Some(database), None) = (args.next(), args.next()) else {
-            eprintln!("usage: newt-hub downgrade-v6 DATABASE");
-            return ExitCode::from(2);
-        };
-        return match newt_hub_server::sqlite::downgrade_v6(database.as_ref()) {
-            Ok(()) => {
-                println!("Newt Hub database downgraded to schema v6.");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("newt-hub downgrade-v6: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    let add = args.peek().is_some_and(|arg| arg == "add-a-newt");
-    if add {
-        args.next();
-    }
-    let mut config = match Config::from_args(args) {
+    let mut config = match Config::from_args(args, database) {
         Ok(config) => config,
         Err(message) => {
             eprintln!("{message}\n\n{}", newt_hub_server::USAGE);
             return ExitCode::from(2);
         }
     };
-    if add {
+    if command.is_some() {
         return match newt_hub_server::add_a_newt(&config, std::path::Path::new("newt-sync.txt")) {
             Ok(()) => {
                 println!(
@@ -192,6 +114,54 @@ fn main() -> ExitCode {
     instance.wait();
     eprintln!("newt-hub: service loop stopped");
     ExitCode::FAILURE
+}
+
+const CONTROL_USAGE: &str = "usage: newt-hub control COMMAND DIRECTORY
+       newt-hub control retire COLLECTION DEVICE DIRECTORY
+       newt-hub control retire-collection COLLECTION DIRECTORY
+The retire commands open the database named by HUB_DATABASE_URL.";
+
+fn control(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let command = args.next();
+    let operands: Vec<String> = args.collect();
+    let status = match (command.as_deref(), &operands[..]) {
+        (Some("retire"), [collection, device, directory]) => newt_hub_server::database_from_env()
+            .map_err(std::io::Error::other)
+            .and_then(|database| {
+                newt_hub_server::retire(directory.as_ref(), &database, collection, device)
+            }),
+        (Some("retire-collection"), [collection, directory]) => {
+            newt_hub_server::database_from_env()
+                .map_err(std::io::Error::other)
+                .and_then(|database| {
+                    newt_hub_server::retire_collection(directory.as_ref(), &database, collection)
+                })
+        }
+        (Some("status"), [directory]) => {
+            newt_hub_server::control_status(directory.as_ref()).map(|(mode, pairing_paused)| {
+                let pairing = if pairing_paused { "paused" } else { "enabled" };
+                eprintln!("pairing control: {pairing}");
+                mode
+            })
+        }
+        (Some(command), [directory]) if command != "retire" && command != "retire-collection" => {
+            newt_hub_server::control(directory.as_ref(), command)
+        }
+        _ => {
+            eprintln!("{CONTROL_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match status {
+        Ok(status) => {
+            println!("{status}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("newt-hub control: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

@@ -47,21 +47,14 @@ impl Form {
 }
 """
 
-FIXTURE_SQLITE_SCHEMA = """\
-const MIGRATIONS: [(i64, &str); 7] = [
-    (2, SCHEMA),
-    (3, SETUP_SCHEMA),
-    (4, CUTOVER_SCHEMA),
-    (5, SETUP_JOIN_HISTORY_SCHEMA),
-    (6, FENCE_SCHEMA),
-    (7, RENDEZVOUS_SCHEMA),
-    (8, MERKLE_SCHEMA),
+FIXTURE_PG_SCHEMA = """\
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/0001_baseline.sql"),
+    // A comment between entries is not a migration.
+    include_str!("migrations/0002_next.sql"),
 ];
-pub(super) const VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
+pub const LATEST: i64 = MIGRATIONS.len() as i64;
 """
-
-FIXTURE_SQLITE_RS = "pub use downgrade::downgrade_v6;\n"
-FIXTURE_DOWNGRADE_RS = 'tx.execute_batch("PRAGMA user_version = 6;")?;\n'
 FIXTURE_DOCKERFILE = (
     "FROM rust:1.93.1-bookworm@sha256:" + ("1" * 64) + " AS build\n"
     "FROM build AS verify\n"
@@ -100,9 +93,9 @@ def _create_fixture_repo(directory: Path, version: str = "0.2.0") -> Path:
         "crates/hub-protocol/Cargo.toml": f'[package]\nname = "p"\nversion = "{version}"\n',
         "crates/hub-server/Cargo.toml": f'[package]\nname = "s"\nversion = "{version}"\n',
         "crates/hub-protocol/src/wire/schema.rs": FIXTURE_WIRE_SCHEMA,
-        "crates/hub-server/src/sqlite.rs": FIXTURE_SQLITE_RS,
-        "crates/hub-server/src/sqlite/schema.rs": FIXTURE_SQLITE_SCHEMA,
-        "crates/hub-server/src/sqlite/downgrade.rs": FIXTURE_DOWNGRADE_RS,
+        "crates/hub-server/src/pg/schema.rs": FIXTURE_PG_SCHEMA,
+        "crates/hub-server/src/pg/migrations/0001_baseline.sql": "CREATE TABLE hub ();\n",
+        "crates/hub-server/src/pg/migrations/0002_next.sql": "CREATE TABLE next ();\n",
         "Cargo.lock": 'version = 4\n[[package]]\nname = "fixture"\n',
         "Dockerfile": FIXTURE_DOCKERFILE.format(version=version),
     }
@@ -183,9 +176,7 @@ class CompatibilityAndPinTests(unittest.TestCase):
         self.assertEqual(manifest.version, repo_version)
         self.assertGreaterEqual(manifest.wire_version, 1)
         self.assertGreaterEqual(manifest.wire_suite, 1)
-        self.assertGreaterEqual(manifest.schema_min, 1)
-        self.assertLessEqual(manifest.schema_min, manifest.downgrade_floor)
-        self.assertLess(manifest.downgrade_floor, manifest.schema_version)
+        self.assertGreaterEqual(manifest.schema_version, 1)
         expected_lock = hashlib.sha256((release_image.ROOT / "Cargo.lock").read_bytes()).hexdigest()
         self.assertEqual(manifest.cargo_lock_sha256, expected_lock)
         self.assertGreaterEqual(len(manifest.base_images), 1)
@@ -249,13 +240,13 @@ class AncestryAndVersionNegativeControls(unittest.TestCase):
             self.assertEqual(resolved, head_sha)
             manifest = release_image.build_manifest(repo, tag="v0.2.0", commit=resolved)
             self.assertEqual((manifest.wire_version, manifest.wire_suite), (1, 1))
-            self.assertEqual((manifest.schema_min, manifest.schema_version, manifest.downgrade_floor), (2, 8, 6))
+            self.assertEqual(manifest.schema_version, 2)
             self.assertEqual(len(manifest.base_images), 2)
 
             summary = manifest.format_summary(DUMMY_DIGEST)
             self.assertIn(f"`ghcr.io/vargasdevelopment/newt-hub:0.2.0@{DUMMY_DIGEST}`", summary)
             self.assertIn("`v1` / suite `1`", summary)
-            self.assertIn("`v8` (migrates from `v2`, rollback floor `v6`)", summary)
+            self.assertIn("**PostgreSQL schema:** `v2`", summary)
             self.assertIn(manifest.cargo_lock_sha256, summary)
 
     def test_rejects_tag_not_on_origin_main(self) -> None:
@@ -306,23 +297,32 @@ class AncestryAndVersionNegativeControls(unittest.TestCase):
                 second_sha,
             )
 
-    def test_rejects_invalid_schema_version_expression_and_wire_shadowing(self) -> None:
+    def test_rejects_inconsistent_migrations_and_wire_shadowing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _create_fixture_repo(Path(tmp), version="0.2.0")
             head_sha = _git(repo, "rev-parse", "HEAD")
 
-            # Wrong MIGRATIONS index must fail closed rather than reporting versions[-1].
-            schema_path = repo / "crates/hub-server/src/sqlite/schema.rs"
+            # The schema version must not count a reordered list or miss a file.
+            schema_path = repo / "crates/hub-server/src/pg/schema.rs"
             original_schema = schema_path.read_text(encoding="utf-8")
-            try:
-                schema_path.write_text(
-                    original_schema.replace("MIGRATIONS[MIGRATIONS.len() - 1].0", "MIGRATIONS[0].0"),
-                    encoding="utf-8",
-                )
-                with self.assertRaisesRegex(release_image.ReleaseError, "unsupported schema::VERSION"):
-                    release_image.build_manifest(repo, tag="v0.2.0", commit=head_sha)
-            finally:
-                schema_path.write_text(original_schema, encoding="utf-8")
+            unlisted = schema_path.parent / "migrations/0003_unlisted.sql"
+            for label, error in (("reordered", "migration 1 is"), ("unlisted", "disagree")):
+                with self.subTest(case=label):
+                    if label == "reordered":
+                        schema_path.write_text(
+                            original_schema.replace("0001_baseline", "0003_swap")
+                            .replace("0002_next", "0001_baseline")
+                            .replace("0003_swap", "0002_next"),
+                            encoding="utf-8",
+                        )
+                    else:
+                        unlisted.write_text("CREATE TABLE unlisted ();\n", encoding="utf-8")
+                    try:
+                        with self.assertRaisesRegex(release_image.ReleaseError, error):
+                            release_image.build_manifest(repo, tag="v0.2.0", commit=head_sha)
+                    finally:
+                        schema_path.write_text(original_schema, encoding="utf-8")
+                        unlisted.unlink(missing_ok=True)
 
             # A suffixed form like SealedReceipt must not match Receipt.
             wire_path = repo / "crates/hub-protocol/src/wire/schema.rs"

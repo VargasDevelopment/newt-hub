@@ -16,12 +16,11 @@ them even when a change looks too small to need them.
     machine with every authentication, scope and transaction rule; it builds
     only on the host (`client-crypto` plus `host-verify`).
   - `crates/hub-server`: the `newt-hub` binary, a thin HTTPS adapter around
-    `hub` (axum, hyper and rustls with aws-lc-rs), SQLite storage and its
-    migrations, the operator control fence and the setup CLI. Examples:
-    `dev-seed` and `synthetic-probe`. `pg` is the PostgreSQL 17 storage
-    adapter and its migrations.
+    `hub` (axum, hyper and rustls with aws-lc-rs), `pg` (PostgreSQL 17
+    storage and its migrations), the operator control fence and the setup
+    CLI. Examples: `dev-seed` and `synthetic-probe`.
   - `deploy/`, `Dockerfile`, `compose.yaml`, `.railway/railway.ts`: the
-    container image, its entrypoint and backups, the tunnel connector, the
+    container image, its entrypoint, the tunnel connector, the
     Compose setup and the official deployment's configuration.
   - `tools/check.py`: the gate. `tools/rust_health.py` with
     `tools/rust-health-baseline.json`: the code-health ratchet (unsafe,
@@ -62,7 +61,7 @@ control harnesses where one fits. Other tests don't need one.
 ## Rules that keep the Hub correct
 
 1. **Protocol rules live in `hub-protocol`.** The server adapts HTTP and
-   SQLite to the core and adds no authentication, scope or transaction rules
+   PostgreSQL to the core and adds no authentication, scope or transaction rules
    of its own.
 2. **The core stays embedded-safe.** No `std` or allocator in the default and
    `client-crypto` builds; `--suite quick` builds them for the embedded

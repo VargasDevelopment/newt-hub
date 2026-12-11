@@ -1,5 +1,5 @@
 //! Thin HTTPS adapter around the transport-independent Hub core, with its
-//! SQLite and PostgreSQL storage. Authentication, scope and transaction rules
+//! PostgreSQL storage. Authentication, scope and transaction rules
 //! stay in the core; this crate only routes bodies, bounds work and maps
 //! outcomes to status codes.
 #![forbid(unsafe_code)]
@@ -10,12 +10,11 @@ mod operational_log;
 pub mod pg;
 mod serve;
 mod setup;
-pub mod sqlite;
 
-pub use config::{Config, Deadlines, LogDeviceKey, USAGE};
+pub use config::{Config, DATABASE_URL, Deadlines, LogDeviceKey, USAGE, database_from_env};
 pub use control::{control, control_status, retire, retire_collection};
 pub use serve::{Instance, StartError};
-pub use setup::add_a_newt;
+pub use setup::{add_a_newt, migrate};
 
 use newt_hub_protocol::hub::{self, Entropy};
 

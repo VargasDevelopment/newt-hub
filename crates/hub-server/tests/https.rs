@@ -8,6 +8,7 @@ use std::{
     path::Path,
     sync::{Arc, Barrier},
     thread,
+    time::Duration,
 };
 
 use hyper::StatusCode;
@@ -18,9 +19,10 @@ use newt_hub_protocol::{
         client::{self, Client, Outcome},
     },
 };
-use newt_hub_server::{Config, Deadlines, Instance, StartError};
+use newt_hub_server::{Config, DATABASE_URL, Deadlines, Instance, StartError, pg::OpenError};
 use support::{
-    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, provision, seal, state,
+    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, pg::Database, provision, seal,
+    state,
 };
 
 const A: Id = [1; 16];
@@ -31,7 +33,7 @@ const HUB_B: (&str, &str) = ("https://hub-b.example.com:8443", "hub-b.example.co
 
 struct Provisioned {
     instance: Instance,
-    database: std::path::PathBuf,
+    database: postgres::Config,
     collection: Hash,
     other: Hash,
     a: Id,
@@ -40,7 +42,7 @@ struct Provisioned {
 
 /// Install the genesis collection with A's grant and a second collection
 /// with its own device grant, then start the instance on loopback.
-fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
+fn config(dir: &Path, database: &Database, (origin, host): (&str, &str)) -> Config {
     Config {
         control_directory: None,
         trusted_proxy: None,
@@ -50,14 +52,15 @@ fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.join(format!("{host}.pem")),
         private_key: dir.join(format!("{host}.key")),
-        database: dir.join(format!("{host}.sqlite")),
+        database: database.url(),
+        instance_wait: Duration::from_secs(5),
         deadlines: Deadlines::default(),
         max_records: newt_hub_protocol::hub::MAX_RECORDS.try_into().unwrap(),
     }
 }
 
-fn start(dir: &Path, hub: (&str, &str)) -> Provisioned {
-    let config = config(dir, hub);
+fn start(dir: &Path, database: &Database, hub: (&str, &str)) -> Provisioned {
+    let config = config(dir, database, hub);
     let database = config.database.clone();
     let (collection, other, a, o) = provision(&database, hub.0, |hub| {
         let collection = hub.install_collection(&fixture("genesis")).unwrap();
@@ -80,13 +83,14 @@ fn start(dir: &Path, hub: (&str, &str)) -> Provisioned {
 #[test]
 fn an_expired_pairing_grant_gets_403_at_challenge() {
     use newt_hub_protocol::hub::storage::{Collection, Grant, Scope, Storage, Transaction};
-    use newt_hub_server::sqlite::SqliteStorage;
+    use newt_hub_server::pg::{Limits, PgStorage};
 
     let dir = Scratch::new();
+    let database = Database::new();
     let (origin, host) = HUB_A;
     certificates(&dir.0, &[host]);
-    let config = config(&dir.0, HUB_A);
-    let mut store = SqliteStorage::open(&config.database, origin).unwrap();
+    let config = config(&dir.0, &database, HUB_A);
+    let mut store = PgStorage::open(&config.database, origin, Limits::default()).unwrap();
     let grant = [0x35; 16];
     store
         .transaction(|tx| {
@@ -124,7 +128,7 @@ fn an_expired_pairing_grant_gets_403_at_challenge() {
 }
 
 // TEST-S4-01. The same client and transport code serves two independent
-// Hubs: A adds B with B's wrap, which B reads back from SQLite, writes a
+// Hubs: A adds B with B's wrap, which B reads back from storage, writes a
 // position B reads back, and a grant for another
 // collection sees an absent book and the same refusal as for an unknown head.
 #[test]
@@ -135,7 +139,8 @@ fn one_client_reaches_two_independent_https_hubs() {
     let added = state(&genesis, &["first-add"]);
     for hub in [HUB_A, HUB_B] {
         let (origin, host) = hub;
-        let served = start(&dir.0, hub);
+        let database = Database::new();
+        let served = start(&dir.0, &database, hub);
         let mut net = Https::new(served.instance.address(), host, &dir.0.join("ca.pem"));
         let trust = ca_trust(host);
         let client = |grant, collection, scalar| {
@@ -200,7 +205,8 @@ fn https_trust_and_refusals_fail_closed() {
     let other_ca = Scratch::new();
     certificates(&other_ca.0, &[HUB_B.1]);
     let (origin, host) = HUB_B;
-    let served = start(&dir.0, HUB_B);
+    let database = Database::new();
+    let served = start(&dir.0, &database, HUB_B);
     let address = served.instance.address();
     let trust = ca_trust(host);
     let a = Client::new(origin, &trust, served.a, served.collection, Key::new(2)).unwrap();
@@ -314,7 +320,8 @@ fn a_kept_connection_authorizes_each_request() {
     let dir = Scratch::new();
     certificates(&dir.0, &[HUB_A.1]);
     let (origin, host) = HUB_A;
-    let served = start(&dir.0, HUB_A);
+    let database = Database::new();
+    let served = start(&dir.0, &database, HUB_A);
     let trust = ca_trust(host);
     let client = |grant, collection, scalar| {
         Client::new(origin, &trust, grant, collection, Key::new(scalar)).unwrap()
@@ -364,7 +371,8 @@ fn racing_requests_commit_exactly_once() {
     let dir = Scratch::new();
     certificates(&dir.0, &[HUB_A.1]);
     let (origin, host) = HUB_A;
-    let served = start(&dir.0, HUB_A);
+    let database = Database::new();
+    let served = start(&dir.0, &database, HUB_A);
     let trust = ca_trust(host);
     let a = Client::new(origin, &trust, served.a, served.collection, Key::new(2)).unwrap();
     let https = || Https::new(served.instance.address(), host, &dir.0.join("ca.pem"));
@@ -446,13 +454,14 @@ fn racing_requests_commit_exactly_once() {
 }
 
 // A bad origin, certificate or address fails before the database is
-// created, so a failed start never leaves or changes a file.
+// opened, so a failed start never initializes or changes it.
 #[test]
-fn failed_starts_leave_no_database() {
+fn failed_starts_leave_the_database_untouched() {
     let dir = Scratch::new();
+    let database = Database::new();
     certificates(&dir.0, &[HUB_B.1]);
     let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let good = config(&dir.0, HUB_B);
+    let good = config(&dir.0, &database, HUB_B);
     let cases = [
         Config {
             origin: "https://Hub-B.example.com".into(),
@@ -482,17 +491,44 @@ fn failed_starts_leave_no_database() {
             ),
             "{error}"
         );
-        assert!(!good.database.exists(), "{error}");
+        assert_eq!(database.tables(), 0, "{error}");
     }
     assert!(Instance::start(&good).is_ok());
-    assert!(good.database.exists());
+    assert_ne!(database.tables(), 0);
+}
+
+// A replacement started while the old instance still drains waits for its
+// database, up to `instance_wait`, instead of failing the deployment.
+#[test]
+fn a_second_instance_waits_for_the_first_to_release_the_database() {
+    let dir = Scratch::new();
+    let database = Database::new();
+    certificates(&dir.0, &[HUB_B.1]);
+    let good = config(&dir.0, &database, HUB_B);
+    let first = Instance::start(&good).unwrap();
+    let impatient = Config {
+        instance_wait: Duration::ZERO,
+        ..good.clone()
+    };
+    assert!(matches!(
+        Instance::start(&impatient),
+        Err(StartError::Database(OpenError::InstanceHeld))
+    ));
+    let patient = thread::spawn(move || Instance::start(&good).map(drop));
+    thread::sleep(Duration::from_secs(1));
+    drop(first);
+    patient.join().unwrap().unwrap();
 }
 
 #[test]
 fn official_setup_file_names_the_ca_profile_instead_of_the_private_listener_pin() {
     let dir = Scratch::new();
-    let config = config(&dir.0, ("https://hub.readnewt.com", "hub.readnewt.com"));
-    drop(newt_hub_server::sqlite::SqliteStorage::create(&config.database, &config.origin).unwrap());
+    let database = Database::new();
+    let config = config(
+        &dir.0,
+        &database,
+        ("https://hub.readnewt.com", "hub.readnewt.com"),
+    );
     let setup = dir.0.join("newt-sync.txt");
     newt_hub_server::add_a_newt(&config, &setup).unwrap();
     let text = std::fs::read_to_string(setup).unwrap();
@@ -507,8 +543,9 @@ fn official_setup_file_names_the_ca_profile_instead_of_the_private_listener_pin(
 #[test]
 fn a_first_file_claims_one_empty_collection_across_concurrent_https_requests() {
     let dir = Scratch::new();
+    let database = Database::new();
     certificates(&dir.0, &[HUB_A.1]);
-    let config = config(&dir.0, HUB_A);
+    let config = config(&dir.0, &database, HUB_A);
     let instance = Instance::start(&config).unwrap();
     let address = instance.address();
     let setup = dir.0.join("newt-sync.txt");
@@ -570,8 +607,9 @@ fn local_control_fences_setup_and_sync_on_a_running_hub() {
     use std::{fs, process::Command};
 
     let dir = Scratch::new();
+    let database = Database::new();
     certificates(&dir.0, &[HUB_A.1]);
-    let mut config = config(&dir.0, HUB_A);
+    let mut config = config(&dir.0, &database, HUB_A);
     let control_dir = dir.0.join("control");
     fs::create_dir(&control_dir).unwrap();
     config.control_directory = Some(control_dir.clone());
@@ -661,8 +699,9 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
 
     let dir = Scratch::new();
+    let database = Database::new();
     certificates(&dir.0, &[HUB_A.1]);
-    let mut config = config(&dir.0, HUB_A);
+    let mut config = config(&dir.0, &database, HUB_A);
     let control_dir = dir.0.join("control");
     fs::create_dir(&control_dir).unwrap();
     config.control_directory = Some(control_dir.clone());
@@ -676,15 +715,17 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     let instance = Instance::start(&config).unwrap();
     let mut net = Https::new(instance.address(), HUB_A.1, &dir.0.join("ca.pem"));
     let trust = ca_trust(HUB_A.1);
-    let run_control = |args: &[&str]| {
+    let run_control_on = |url: &str, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_newt-hub"))
+            .env(DATABASE_URL, url)
             .arg("control")
             .args(args)
             .output()
             .unwrap()
     };
+    let url = database.url_text();
+    let run_control = |args: &[&str]| run_control_on(&url, args);
     let control_path = control_dir.to_str().unwrap();
-    let db_path = config.database.to_str().unwrap();
     assert!(run_control(&["resume-sync", control_path]).status.success());
     assert!(
         run_control(&["pause-pairing", control_path])
@@ -720,39 +761,34 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
 
     let collection_hex = hex(&collection);
     let b_hex = hex(&B);
-    let missing_db = dir.0.join("missing.sqlite");
     assert_eq!(
         run_control(&["retire", &collection_hex]).status.code(),
         Some(2)
     );
     assert!(
-        !run_control(&["retire", "not-hex", &b_hex, db_path, control_path])
+        !run_control(&["retire", "not-hex", &b_hex, control_path])
             .status
             .success()
     );
-    let missing = run_control(&[
-        "retire",
-        &collection_hex,
-        &b_hex,
-        missing_db.to_str().unwrap(),
-        control_path,
-    ]);
+    let empty = database.cluster.database();
+    let missing = run_control_on(
+        &database.cluster.url_text(&empty),
+        &["retire", &collection_hex, &b_hex, control_path],
+    );
     assert!(!missing.status.success());
-    assert!(!missing_db.exists(), "retire must never create a new DB");
-    let bad_collection = run_control(&["retire", &"aa".repeat(32), &b_hex, db_path, control_path]);
+    assert_eq!(
+        database.cluster.tables(&empty),
+        0,
+        "retire must never initialize a database"
+    );
+    let bad_collection = run_control(&["retire", &"aa".repeat(32), &b_hex, control_path]);
     assert!(!bad_collection.status.success());
     assert!(String::from_utf8_lossy(&bad_collection.stderr).contains("unknown collection"));
-    let bad_device = run_control(&[
-        "retire",
-        &collection_hex,
-        &"bb".repeat(16),
-        db_path,
-        control_path,
-    ]);
+    let bad_device = run_control(&["retire", &collection_hex, &"bb".repeat(16), control_path]);
     assert!(!bad_device.status.success());
     assert!(String::from_utf8_lossy(&bad_device.stderr).contains("unknown device"));
     let a_hex = hex(&A);
-    let authority = run_control(&["retire", &collection_hex, &a_hex, db_path, control_path]);
+    let authority = run_control(&["retire", &collection_hex, &a_hex, control_path]);
     assert!(!authority.status.success());
     assert!(
         String::from_utf8_lossy(&authority.stderr)
@@ -760,7 +796,7 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     );
 
     // Retire B inside the control fence; second run (uppercase hex) is idempotent.
-    let first = run_control(&["retire", &collection_hex, &b_hex, db_path, control_path]);
+    let first = run_control(&["retire", &collection_hex, &b_hex, control_path]);
     assert!(
         first.status.success(),
         "{}",
@@ -771,7 +807,6 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
         "retire",
         &collection_hex.to_uppercase(),
         &b_hex.to_uppercase(),
-        db_path,
         control_path,
     ]);
     assert!(
@@ -814,8 +849,11 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     );
     assert_eq!(a.call(&mut net, Operation::RecordRead, &read), Ok(sealed));
 
-    let (mut store, _) =
-        newt_hub_server::sqlite::SqliteStorage::open_existing(&config.database).unwrap();
+    let (mut store, _) = newt_hub_server::pg::PgStorage::open_existing(
+        &config.database,
+        newt_hub_server::pg::Limits::default(),
+    )
+    .unwrap();
     store
         .transaction(|tx| {
             assert!(tx.retired(&collection, &B)?);
@@ -844,9 +882,10 @@ fn https_negotiates_x25519mlkem768_and_interoperates_with_classical_tls() {
     );
 
     let dir = Scratch::new();
+    let database = Database::new();
     let (_, host) = HUB_A;
     certificates(&dir.0, &[host]);
-    let instance = Instance::start(&config(&dir.0, HUB_A)).unwrap();
+    let instance = Instance::start(&config(&dir.0, &database, HUB_A)).unwrap();
     let address = instance.address();
     let ca = dir.0.join("ca.pem");
 

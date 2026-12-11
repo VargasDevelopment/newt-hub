@@ -14,6 +14,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
     process::Command,
+    time::Duration,
 };
 
 use hyper::StatusCode;
@@ -31,9 +32,13 @@ use newt_hub_protocol::{
     verify::p256_point,
     wire::{Codec, Form, Name, V1Bounds},
 };
-use newt_hub_server::{Config, Deadlines, Instance, sqlite::SqliteStorage};
+use newt_hub_server::{
+    Config, DATABASE_URL, Deadlines, Instance,
+    pg::{Limits, PgStorage},
+};
 use support::{
-    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, provision, seal, state,
+    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, pg::Database, provision, seal,
+    state,
 };
 
 const A: Id = [1; 16];
@@ -45,7 +50,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
+fn config(dir: &Path, database: &Database, (origin, host): (&str, &str)) -> Config {
     Config {
         control_directory: None,
         trusted_proxy: None,
@@ -55,14 +60,16 @@ fn config(dir: &Path, (origin, host): (&str, &str)) -> Config {
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.join(format!("{host}.pem")),
         private_key: dir.join(format!("{host}.key")),
-        database: dir.join(format!("{host}.sqlite")),
+        database: database.url(),
+        instance_wait: Duration::from_secs(5),
         deadlines: Deadlines::default(),
         max_records: newt_hub_protocol::hub::MAX_RECORDS.try_into().unwrap(),
     }
 }
 
-fn run_control(args: &[&str]) -> std::process::Output {
+fn control_on(database: &str, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_newt-hub"))
+        .env(DATABASE_URL, database)
         .arg("control")
         .args(args)
         .output()
@@ -124,8 +131,9 @@ fn open_pairing(net: &mut impl Transport, authority: &Client<Key>) -> Opened {
 #[test]
 fn retire_collection_contains_stolen_main_without_interrupting_other_collections() {
     let dir = Scratch::new();
+    let database = Database::new();
     certificates(&dir.0, &[HUB_A.1]);
-    let mut cfg = config(&dir.0, HUB_A);
+    let mut cfg = config(&dir.0, &database, HUB_A);
     let control_dir = dir.0.join("control");
     fs::create_dir(&control_dir).unwrap();
     cfg.control_directory = Some(control_dir.clone());
@@ -148,7 +156,8 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
     let mut net = Https::new(instance.address(), HUB_A.1, &dir.0.join("ca.pem"));
     let trust = ca_trust(HUB_A.1);
     let control_path = control_dir.to_str().unwrap();
-    let db_path = cfg.database.to_str().unwrap();
+    let url = database.url_text();
+    let run_control = |args: &[&str]| control_on(&url, args);
     assert!(run_control(&["open", control_path]).status.success());
 
     // Collection 1: add secondary B, commit a record, and open + redeem a live pairing.
@@ -230,48 +239,40 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
 
     // Input validation & no-op refusal checks.
     let c1_hex = hex(&c1);
-    let missing_db = dir.0.join("missing.sqlite");
+    let empty = database.cluster.database();
+    let empty_url = database.cluster.url_text(&empty);
     assert_eq!(
         run_control(&["retire-collection", &c1_hex]).status.code(),
         Some(2)
     );
     assert!(
-        !run_control(&["retire-collection", "not-hex", db_path, control_path])
+        !run_control(&["retire-collection", "not-hex", control_path])
             .status
             .success()
     );
     assert!(
-        !run_control(&[
-            "retire-collection",
-            &c1_hex,
-            missing_db.to_str().unwrap(),
-            control_path,
-        ])
-        .status
-        .success()
+        !control_on(&empty_url, &["retire-collection", &c1_hex, control_path])
+            .status
+            .success()
     );
-    assert!(
-        !missing_db.exists(),
-        "retire-collection must never create a DB"
+    assert_eq!(
+        database.cluster.tables(&empty),
+        0,
+        "retire-collection must never initialize a database"
     );
-    let unknown = run_control(&["retire-collection", &"aa".repeat(32), db_path, control_path]);
+    let unknown = run_control(&["retire-collection", &"aa".repeat(32), control_path]);
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown collection"));
 
     // Retire Collection 1 (and verify idempotent uppercase repeat).
-    let first = run_control(&["retire-collection", &c1_hex, db_path, control_path]);
+    let first = run_control(&["retire-collection", &c1_hex, control_path]);
     assert!(
         first.status.success(),
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
     assert_eq!(first.stdout, b"retired\n");
-    let second = run_control(&[
-        "retire-collection",
-        &c1_hex.to_uppercase(),
-        db_path,
-        control_path,
-    ]);
+    let second = run_control(&["retire-collection", &c1_hex.to_uppercase(), control_path]);
     assert!(
         second.status.success(),
         "{}",
@@ -362,7 +363,7 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
     );
 
     // Durable DB state: C1 fenced + A & B retired + rendezvous/cutover cleared; C2 unfenced.
-    let (mut store, _) = SqliteStorage::open_existing(&cfg.database).unwrap();
+    let (mut store, _) = PgStorage::open_existing(&cfg.database, Limits::default()).unwrap();
     store
         .transaction(|tx| {
             assert!(tx.collection(&c1)?.unwrap().fenced);

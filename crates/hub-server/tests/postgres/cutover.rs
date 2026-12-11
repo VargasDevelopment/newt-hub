@@ -41,7 +41,12 @@ struct Setup<'a> {
 
 /// A three-device collection with `records` places, seeded over the
 /// cluster's socket, and a Hub that serves it at `url`.
-fn setup<'a>(cluster: &Cluster, name: &str, url: &str, proxy: Option<&'a Proxy>) -> Setup<'a> {
+fn setup<'a>(
+    cluster: &Cluster,
+    name: &str,
+    url: &postgres::Config,
+    proxy: Option<&'a Proxy>,
+) -> Setup<'a> {
     let (genesis, successors, parent) = three_devices();
     let collection = parent.checkpoint().collection;
     serve(&cluster.url(name))
