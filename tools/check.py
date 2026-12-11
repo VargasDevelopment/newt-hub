@@ -9,7 +9,7 @@ Suites:
              test suite
   controls   every mutation control (tools/setup-controls.py and
              tools/test-enrollment-controls.py), timed
-  container  the verify and runtime images, Compose persistence, the
+  container  the verify, runtime and backup images, Compose persistence, the
              entrypoint's offline latches and SIGTERM handling, and the
              managed tunnel image
   all        every suite above (default; the landing and release gate)
@@ -68,6 +68,7 @@ TEST_ONLY_PACKAGES = frozenset({"hpke"})
 SERVER_PROTOCOL_FEATURES = 'features = ["client-crypto", "host-verify"]'
 
 CONTROL_SCRIPTS = ("tools/setup-controls.py", "tools/test-enrollment-controls.py")
+BACKUP_IMAGE = "newt-hub-backup:ci"
 
 
 class GateFailure(Exception):
@@ -152,9 +153,9 @@ def check_version_consistency(workspace: Path) -> str:
 RUNTIME_IMAGE_CHECK = """\
 set -eu
 test "$(/usr/local/bin/newt-hub --version)" = "newt-hub $1"
-for tool in cmake gcc g++ cc clang cargo rustc; do
+for tool in cmake gcc g++ cc clang cargo rustc age age-keygen curl pg_dump pg_restore backup.sh backup-pg; do
     if command -v "$tool" >/dev/null 2>&1; then
-        echo "unexpected build tool: $tool" >&2
+        echo "unexpected runtime tool: $tool" >&2
         exit 1
     fi
 done
@@ -164,6 +165,10 @@ for path in /src /tools /.github /usr/local/tools; do
         exit 1
     fi
 done
+if env | cut -d= -f1 | grep -qE '^HUB_(R2_|BACKUP_)'; then
+    echo "unexpected backup configuration in the runtime image" >&2
+    exit 1
+fi
 """
 
 TUNNEL_IMAGE_CHECK = """\
@@ -476,6 +481,24 @@ def controls() -> None:
     print(f"mutation controls: full suite took {time.monotonic() - started:.0f}s", flush=True)
 
 
+def build_backup_image() -> None:
+    run("docker", "build", "--target", "backup", "--tag", BACKUP_IMAGE, ".")
+
+
+def backup_test_command(case: str = "all", script: Path | None = None) -> tuple[str, ...]:
+    mounts = [
+        f"{ROOT / 'tools/test-backup.sh'}:/test-backup.sh:ro",
+        f"{ROOT / 'tools/dev-tls.sh'}:/dev-tls.sh:ro",
+    ]
+    if script is not None:
+        mounts.append(f"{script}:/usr/local/bin/backup.sh:ro")
+    return (
+        "docker", "run", "--rm", "--network", "none", "--user", "postgres",
+        *(arg for mount in mounts for arg in ("-v", mount)),
+        "--entrypoint", "/bin/bash", BACKUP_IMAGE, "/test-backup.sh", case,
+    )
+
+
 def container() -> None:
     run("docker", "build", "--target", "verify", "--tag", "newt-hub:verify", ".")
     # test-compose.sh seeds and probes through the newt-hub:verify image.
@@ -488,6 +511,8 @@ def container() -> None:
         "--entrypoint", "/bin/bash", "newt-hub:runtime", "/test-start-hub.sh",
     )
     check_entrypoint_signals("newt-hub:runtime")
+    build_backup_image()
+    run(*backup_test_command())
     run("docker", "build", "--tag", "newt-hub-tunnel:ci", "deploy/tunnel")
     check_tunnel_image("newt-hub-tunnel:ci")
 

@@ -9,7 +9,7 @@
 use newt_hub_protocol::crypto::sha256;
 use postgres::Client;
 
-use super::{OpenError, WRITE_KEY};
+use super::{OpenError, RestoreLatch, WRITE_KEY};
 
 /// Migration `n` is `MIGRATIONS[n - 1]`. Applied migrations are never
 /// edited: each database records the SHA-256 of every file it applied.
@@ -78,17 +78,33 @@ SELECT line FROM (
 ) lines ORDER BY line COLLATE "C"
 "#;
 
-/// Check the database and, when `migrate` is set, initialize an empty one or
-/// apply the missing migrations. With `expected`, refuse another origin's
-/// database. Returns the stored origin.
+#[derive(Clone, Copy)]
+pub(super) enum Startup {
+    /// Initialize or migrate, then require a clear latch.
+    Migrate,
+    /// Require the current schema and a clear latch.
+    Existing,
+    /// Verify the current schema read-only and report the latch.
+    Inspect,
+}
+
+pub(super) struct Inspection {
+    pub origin: String,
+    pub latch: RestoreLatch,
+}
+
+/// Check the database under the writer lock and verify `expected` when the
+/// caller knows its origin. Report the stored origin and latch on success.
 pub(super) fn startup(
     client: &mut Client,
     expected: Option<&str>,
-    migrate: bool,
-) -> Result<String, OpenError> {
+    mode: Startup,
+) -> Result<Inspection, OpenError> {
+    let migrate = matches!(mode, Startup::Migrate);
     let mut tx = client
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::ReadCommitted)
+        .read_only(matches!(mode, Startup::Inspect))
         .start()?;
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&WRITE_KEY])?;
     let applied = applied(&mut tx)?;
@@ -98,7 +114,7 @@ pub(super) fn startup(
         };
         apply(&mut tx, 0)?;
         tx.execute("INSERT INTO hub (origin) VALUES ($1)", &[&origin])?;
-        return finish(tx, expected);
+        return finish(tx, expected, mode);
     };
     let version = applied.len() as i64;
     if version > LATEST || (!migrate && version != LATEST) {
@@ -110,7 +126,7 @@ pub(super) fn startup(
         }
     }
     apply(&mut tx, applied.len())?;
-    finish(tx, expected)
+    finish(tx, expected, mode)
 }
 
 /// A query for every object (`catalog`, `oid`) this database gained after
@@ -192,7 +208,11 @@ fn apply(tx: &mut postgres::Transaction<'_>, from: usize) -> Result<(), OpenErro
 }
 
 /// The checks that need the current schema, then commit.
-fn finish(mut tx: postgres::Transaction<'_>, expected: Option<&str>) -> Result<String, OpenError> {
+fn finish(
+    mut tx: postgres::Transaction<'_>,
+    expected: Option<&str>,
+    mode: Startup,
+) -> Result<Inspection, OpenError> {
     let actual = catalog(&mut tx)?;
     if let Some(difference) = difference(EXPECTED, &actual) {
         return Err(OpenError::Fingerprint(difference));
@@ -200,7 +220,7 @@ fn finish(mut tx: postgres::Transaction<'_>, expected: Option<&str>) -> Result<S
     let restored: bool = tx
         .query_one("SELECT EXISTS (SELECT 1 FROM restore_latch)", &[])?
         .try_get(0)?;
-    if restored {
+    if restored && !matches!(mode, Startup::Inspect) {
         return Err(OpenError::Restored);
     }
     let origin: String = tx.query_one("SELECT origin FROM hub", &[])?.try_get(0)?;
@@ -208,7 +228,12 @@ fn finish(mut tx: postgres::Transaction<'_>, expected: Option<&str>) -> Result<S
         return Err(OpenError::Origin(origin));
     }
     tx.commit()?;
-    Ok(origin)
+    let latch = if restored {
+        RestoreLatch::Closed
+    } else {
+        RestoreLatch::Clear
+    };
+    Ok(Inspection { origin, latch })
 }
 
 /// The schema's description, and how many objects of each kind the database

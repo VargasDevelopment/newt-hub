@@ -83,6 +83,7 @@ pub const USAGE: &str =
 --key KEY.pem [--bind ADDRESS:PORT] [--control-dir DIR] \
 [--proxy-host HOST --proxy-ip-header HEADER] [--max-records COUNT]
        newt-hub migrate https://HOST[:PORT]
+       newt-hub db-check [--origin https://HOST[:PORT]] (defaults to HUB_ORIGIN)
 
 HUB_DATABASE_URL names the PostgreSQL 17 database, as
 postgres://USER:PASSWORD@HOST:PORT/DATABASE or key=value pairs.

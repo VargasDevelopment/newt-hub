@@ -37,6 +37,9 @@ fn main() -> ExitCode {
         args.next();
         return control(args);
     }
+    if args.next_if(|arg| arg == "db-check").is_some() {
+        return db_check(args);
+    }
     let command = args.next_if(|arg| arg == "add-a-newt" || arg == "migrate");
     let database = match newt_hub_server::database_from_env() {
         Ok(database) => database,
@@ -114,6 +117,35 @@ fn main() -> ExitCode {
     instance.wait();
     eprintln!("newt-hub: service loop stopped");
     ExitCode::FAILURE
+}
+
+fn db_check(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let origin = match (args.next().as_deref(), args.next(), args.next()) {
+        (None, None, None) => std::env::var("HUB_ORIGIN").ok(),
+        (Some("--origin"), origin, None) => origin,
+        _ => None,
+    };
+    let Some(origin) = origin else {
+        eprintln!("newt-hub db-check: set a canonical HTTPS origin with --origin or HUB_ORIGIN");
+        return ExitCode::from(2);
+    };
+    let database = match newt_hub_server::database_from_env() {
+        Ok(database) => database,
+        Err(message) => {
+            eprintln!("newt-hub db-check: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    match newt_hub_server::db_check(&database, &origin) {
+        Ok((version, latch)) => {
+            println!("schema_version={version} restore_latch={latch}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("newt-hub db-check: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 const CONTROL_USAGE: &str = "usage: newt-hub control COMMAND DIRECTORY

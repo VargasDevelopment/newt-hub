@@ -3,7 +3,8 @@
 # library directories, carries their shared libraries (glibc excepted), and
 # bin/ holds wrappers that point the loader at them. The verify stage copies
 # it; tools/postgres.sh exports it for hosts without PostgreSQL 17.
-FROM postgres:17.11-bookworm@sha256:665dc7b37ac52a17e298511414c21d23ffa4e6a6ef6225b3e5d59c7afb35e994 AS postgres
+FROM postgres:17.11-bookworm@sha256:665dc7b37ac52a17e298511414c21d23ffa4e6a6ef6225b3e5d59c7afb35e994 AS postgres-base
+FROM postgres-base AS postgres
 RUN set -eu; \
     root=/opt/newt-postgres; pg=/usr/lib/postgresql/17; \
     mkdir -p "$root/bin" "$root/lib" "$root$pg" "$root/usr/share/postgresql"; \
@@ -58,6 +59,42 @@ RUN cargo build --locked --offline --release -p newt-hub-server --examples
 # tools/test-compose.sh runs the examples as root, so they can read the TLS
 # files it mounts from the host.
 USER root
+
+# The backup image uses the same PostgreSQL 17 base as the test tools.
+FROM build AS backup-build
+RUN cargo build --locked --release --bin backup-pg
+
+FROM postgres-base AS backup
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl util-linux \
+    && rm -rf /var/lib/apt/lists/*
+ARG TARGETARCH
+RUN set -eu; \
+    age_version="v1.4.0"; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in \
+        amd64) age_sha256="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd" ;; \
+        arm64) age_sha256="2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436" ;; \
+        *) echo "unsupported architecture for age: $arch" >&2; exit 1 ;; \
+    esac; \
+    archive="age-${age_version}-linux-${arch}.tar.gz"; \
+    curl --proto '=https' --tlsv1.2 --retry 3 -fsSL -o "/tmp/${archive}" \
+        "https://github.com/FiloSottile/age/releases/download/${age_version}/${archive}"; \
+    printf '%s  %s\n' "$age_sha256" "/tmp/${archive}" | sha256sum --check --strict; \
+    tar --no-same-owner -xzf "/tmp/${archive}" -C /tmp age/age age/age-keygen age/LICENSE; \
+    install -m 0755 /tmp/age/age /tmp/age/age-keygen /usr/local/bin/; \
+    install -D -m 0644 /tmp/age/LICENSE /usr/local/share/doc/age/LICENSE; \
+    test "$(/usr/local/bin/age --version)" = "$age_version"; \
+    test "$(/usr/local/bin/age-keygen --version)" = "$age_version"; \
+    rm -rf "/tmp/${archive}" /tmp/age
+COPY --from=backup-build /src/target/release/backup-pg /usr/local/bin/
+COPY --from=build /src/target/release/newt-hub /usr/local/bin/
+COPY crates/hub-server/src/pg/catalog.txt /usr/local/share/newt-hub/catalog.txt
+COPY deploy/backup.sh /usr/local/bin/
+RUN install -d -m 0700 -o postgres -g postgres /data /backups
+USER postgres
+ENTRYPOINT ["/usr/local/bin/backup.sh"]
+CMD ["schedule"]
 
 FROM debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
 RUN apt-get update \
