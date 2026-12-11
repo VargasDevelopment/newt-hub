@@ -62,6 +62,10 @@ RUN rustup component add rustfmt clippy \
 RUN useradd --create-home verify && chown -R verify:verify /src "$CARGO_HOME"
 COPY --from=postgres /opt/newt-postgres /opt/newt-postgres
 ENV NEWT_HUB_PG_BIN=/opt/newt-postgres/bin
+# A one-shot build never reuses incremental state, and full debug info in
+# every test binary would outgrow a CI runner's disk; line tables keep panic
+# locations and backtraces.
+ENV CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only
 USER verify
 # Fetch every locked dependency, including the embedded target's, so each
 # check below builds offline.
