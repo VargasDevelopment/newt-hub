@@ -1,5 +1,6 @@
 //! Release benchmark for challenge issuance and a challenge followed by a signed read.
 //! cargo test --offline --locked --release -p newt-hub-server --test challenge_cost -- --ignored --nocapture
+//! The cluster lives in the OS temp dir: on tmpfs, a commit costs no disk flush.
 mod support;
 
 use std::time::Instant;
@@ -14,18 +15,18 @@ use newt_hub_protocol::{
     },
     roster::{P256, SignedSuccessor},
 };
-use newt_hub_server::{SystemEntropy, sqlite::SqliteStorage};
-use support::{Key, Scratch, fixture, hex};
+use newt_hub_server::{
+    SystemEntropy,
+    pg::{Limits, PgStorage},
+};
+use support::{Key, fixture, hex, pg::Cluster};
 
 #[test]
 #[ignore = "timing benchmark"]
-fn sqlite_challenge_cost_at_zero_and_sixty_four_successors() {
+fn challenge_cost_at_zero_and_sixty_four_successors() {
     const ORIGIN: &str = "https://hub.example.com";
     const SAMPLES: u32 = 256;
-    // Keep SQLite on the build filesystem even when the OS temp dir is tmpfs.
-    let binary = std::env::current_exe().unwrap();
-    let target = binary.parent().unwrap().parent().unwrap().parent().unwrap();
-    let scratch = Scratch::under(target);
+    let cluster = Cluster::start();
     let genesis = fixture("genesis");
     let id = sha256(&genesis);
     let chain: Vec<_> = include_str!("../../hub-protocol/tests/fixtures/roster-limit.txt")
@@ -36,11 +37,8 @@ fn sqlite_challenge_cost_at_zero_and_sixty_four_successors() {
     assert_eq!(chain.len(), 64);
 
     for (successors, device, scalar) in [(&chain[..0], [1; 16], 2), (&chain[..], [2; 16], 4)] {
-        let mut storage = SqliteStorage::open(
-            &scratch.0.join(format!("{}.sqlite", successors.len())),
-            ORIGIN,
-        )
-        .unwrap();
+        let mut storage =
+            PgStorage::serve(&cluster.url(&cluster.database()), ORIGIN, Limits::default()).unwrap();
         storage
             .transaction(|tx| {
                 tx.save_collection(

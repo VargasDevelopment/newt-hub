@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Barrier};
+use std::{path::Path, sync::Barrier, time::Duration};
 
 use newt_hub_protocol::{
     client::pairing::{Opened, PairingRequest, Redeemed, redeem_code},
@@ -112,7 +112,7 @@ fn relay(
     )
 }
 
-fn https_config(dir: &Path) -> Config {
+fn https_config(dir: &Path, database: &Database) -> Config {
     certificates(dir, &[HOST]);
     Config {
         origin: ORIGIN.into(),
@@ -120,7 +120,8 @@ fn https_config(dir: &Path) -> Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         certificate: dir.join(format!("{HOST}.pem")),
         private_key: dir.join(format!("{HOST}.key")),
-        database: dir.join("hub.sqlite"),
+        database: database.url(),
+        instance_wait: Duration::from_secs(5),
         deadlines: Deadlines::default(),
         control_directory: None,
         trusted_proxy: None,
@@ -130,9 +131,10 @@ fn https_config(dir: &Path) -> Config {
 }
 
 #[test]
-fn two_public_collections_pair_independently_over_https_after_v6_migration() {
+fn two_public_collections_pair_independently_over_https_after_a_restart() {
     let dir = Scratch::new();
-    let config = https_config(&dir.0);
+    let database = Database::new();
+    let config = https_config(&dir.0, &database);
     let instance = Instance::start(&config).unwrap();
     let mut net = Https::new(instance.address(), HOST, &dir.0.join("ca.pem"));
     let a = enrollment(&mut net, 42, 10);
@@ -151,7 +153,6 @@ fn two_public_collections_pair_independently_over_https_after_v6_migration() {
     write(&mut net, &a, 42);
     drop((net, instance));
 
-    newt_hub_server::sqlite::downgrade_v6(&config.database).unwrap();
     let instance = Instance::start(&config).unwrap();
     let mut net = Https::new(instance.address(), HOST, &dir.0.join("ca.pem"));
     let b = enrollment(&mut net, 43, 11);
@@ -360,14 +361,14 @@ fn pair_and_sync(net: &mut Https, main: &Client<Key>, id: u8, opened: &Opened, b
 }
 
 struct Direct {
-    hub: Hub<SqliteStorage, SystemEntropy>,
+    hub: Hub<PgStorage, SystemEntropy>,
     now: u64,
 }
 
 impl Direct {
-    fn new(path: &Path) -> Self {
+    fn new(database: &Database) -> Self {
         Self {
-            hub: hub(path, Some(2)),
+            hub: hub(database, Some(2)),
             now: 1_000,
         }
     }
@@ -394,8 +395,8 @@ impl Transport for Direct {
 
 #[test]
 fn expired_and_unknown_codes_have_the_same_refusal() {
-    let dir = Scratch::new();
-    let mut net = Direct::new(&dir.0.join("hub.sqlite"));
+    let database = Database::new();
+    let mut net = Direct::new(&database);
     let main = enrollment(&mut net, MAIN, INDEX);
     let opened = open(&mut net, &main);
     assert_eq!(opened.expires_at, net.now + RELAY_TTL);
@@ -405,7 +406,7 @@ fn expired_and_unknown_codes_have_the_same_refusal() {
     assert_eq!(net.redeem_raw(opened.code), Err(Error::Refused));
     let other_main = enrollment(&mut net, MAIN + 1, INDEX + 1);
     open(&mut net, &other_main);
-    let mut store = SqliteStorage::open(&dir.0.join("hub.sqlite"), ORIGIN).unwrap();
+    let mut store = store(&database);
     store
         .transaction(|tx| {
             assert!(tx.rendezvous(&sha256(&genesis(MAIN)))?.is_none());
@@ -415,11 +416,10 @@ fn expired_and_unknown_codes_have_the_same_refusal() {
 }
 
 #[test]
-fn exactly_one_joiner_can_redeem_across_two_sqlite_connections() {
-    let dir = Scratch::new();
-    let path = dir.0.join("hub.sqlite");
-    let mut first = Direct::new(&path);
-    let mut second = Direct::new(&path);
+fn exactly_one_joiner_can_redeem_across_two_connections() {
+    let database = Database::new();
+    let mut first = Direct::new(&database);
+    let mut second = Direct::new(&database);
     let main = enrollment(&mut first, MAIN, INDEX);
     let code = open(&mut first, &main).code;
     let barrier = Barrier::new(2);
@@ -446,8 +446,8 @@ fn exactly_one_joiner_can_redeem_across_two_sqlite_connections() {
 
 #[test]
 fn main_cancels_an_unredeemed_code_and_its_relay() {
-    let dir = Scratch::new();
-    let mut net = Direct::new(&dir.0.join("hub.sqlite"));
+    let database = Database::new();
+    let mut net = Direct::new(&database);
     let main = enrollment(&mut net, MAIN, INDEX);
     let opened = open(&mut net, &main);
     cancel(&mut net, &main, &opened);
@@ -460,8 +460,8 @@ fn main_cancels_an_unredeemed_code_and_its_relay() {
 
 #[test]
 fn joining_newt_cancels_its_attempt_and_main_can_try_again() {
-    let dir = Scratch::new();
-    let mut net = Direct::new(&dir.0.join("hub.sqlite"));
+    let database = Database::new();
+    let mut net = Direct::new(&database);
     let main = enrollment(&mut net, MAIN, INDEX);
     let opened = open(&mut net, &main);
     let joining = joining(&redeem(&mut net, opened.code));
@@ -481,8 +481,8 @@ fn joining_newt_cancels_its_attempt_and_main_can_try_again() {
 
 #[test]
 fn opening_again_revokes_the_previous_code_and_attempt() {
-    let dir = Scratch::new();
-    let mut net = Direct::new(&dir.0.join("hub.sqlite"));
+    let database = Database::new();
+    let mut net = Direct::new(&database);
     let main = enrollment(&mut net, MAIN, INDEX);
     let first = open(&mut net, &main);
     let second = open(&mut net, &main);
@@ -503,8 +503,8 @@ fn opening_again_revokes_the_previous_code_and_attempt() {
 
 #[test]
 fn file_and_code_enrollment_cannot_reserve_the_same_relay() {
-    let dir = Scratch::new();
-    let mut net = Direct::new(&dir.0.join("hub.sqlite"));
+    let database = Database::new();
+    let mut net = Direct::new(&database);
     let main = enrollment(&mut net, MAIN, INDEX);
     let mut invite = [0; 32];
     assert_eq!(net.hub.new_invite(&mut invite, net.now), Ok(false));
@@ -538,8 +538,8 @@ fn file_and_code_enrollment_cannot_reserve_the_same_relay() {
 #[test]
 fn a_signed_add_can_reconcile_after_closure_without_activating_the_grant() {
     for cancel_attempt in [false, true] {
-        let dir = Scratch::new();
-        let mut net = Direct::new(&dir.0.join("hub.sqlite"));
+        let database = Database::new();
+        let mut net = Direct::new(&database);
         let main = enrollment(&mut net, 1, INDEX);
         let commit = host::roster_commit(&fixture("first-add"), &[fixture("first-wrap")]).unwrap();
         assert_eq!(
@@ -576,7 +576,8 @@ fn a_signed_add_can_reconcile_after_closure_without_activating_the_grant() {
 #[test]
 fn https_limits_guesses_before_testing_the_code() {
     let dir = Scratch::new();
-    let config = https_config(&dir.0);
+    let database = Database::new();
+    let config = https_config(&dir.0, &database);
     let instance = Instance::start(&config).unwrap();
     let mut net = Https::new(instance.address(), HOST, &dir.0.join("ca.pem"));
     let main = enrollment(&mut net, MAIN, INDEX);
@@ -613,7 +614,8 @@ fn https_limits_guesses_before_testing_the_code() {
 #[test]
 fn a_verified_proxy_addresses_each_client_bucket() {
     let dir = Scratch::new();
-    let mut config = https_config(&dir.0);
+    let database = Database::new();
+    let mut config = https_config(&dir.0, &database);
     config.trusted_proxy = Some((
         "127.0.0.1".into(),
         hyper::header::HeaderName::from_static("cf-connecting-ip"),
@@ -646,7 +648,8 @@ fn pairing_pause_is_independent_of_enrollment_and_sync() {
     use newt_hub_server::{add_a_newt, control};
 
     let dir = Scratch::new();
-    let mut config = https_config(&dir.0);
+    let database = Database::new();
+    let mut config = https_config(&dir.0, &database);
     let controls = dir.0.join("controls");
     fs::create_dir(&controls).unwrap();
     control(&controls, "open").unwrap();

@@ -24,7 +24,10 @@ use newt_hub_protocol::{
     },
     roster::{Checkpoint, P256, VerifiedRoster},
 };
-use newt_hub_server::{SystemEntropy, sqlite::SqliteStorage};
+use newt_hub_server::{
+    SystemEntropy,
+    pg::{INSTANCE_KEY, Limits, PgStorage},
+};
 use p256::ecdsa::{Signature, SigningKey, signature::hazmat::PrehashSigner};
 use tokio::{net::TcpStream, runtime::Runtime};
 use tokio_rustls::{
@@ -199,12 +202,8 @@ pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new() -> Self {
-        Self::under(&std::env::temp_dir())
-    }
-
-    pub fn under(directory: &Path) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = directory.join(format!(
+        let path = std::env::temp_dir().join(format!(
             "newt-hub-server-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -234,11 +233,11 @@ pub fn certificates(dir: &Path, hosts: &[&str]) {
 
 /// Local provisioning through a second connection to the Hub's database.
 pub fn provision<T>(
-    database: &Path,
+    database: &postgres::Config,
     origin: &str,
-    run: impl FnOnce(&mut Hub<SqliteStorage, SystemEntropy>) -> T,
+    run: impl FnOnce(&mut Hub<PgStorage, SystemEntropy>) -> T,
 ) -> T {
-    let storage = SqliteStorage::open(database, origin).unwrap();
+    let storage = PgStorage::open(database, origin, Limits::default()).unwrap();
     run(&mut Hub::new(origin, storage, SystemEntropy).unwrap())
 }
 

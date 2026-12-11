@@ -1,10 +1,11 @@
 # Hub operations
 
 This guide is for anyone running their own Hub. It covers the origin and TLS,
-storage, operator controls, enrollment, backups and restore, updates and
-rollback, and health checks. Examples use the [Compose setup](../README.md#run-with-docker-compose)
-and `hub.example.com`. Run the `docker compose` commands from the repository
-root, with the same `.env` you started the Hub with.
+storage, operator controls, enrollment, restore, updates and rollback, and
+health checks. Examples use the
+[Compose setup](../README.md#run-with-docker-compose) and `hub.example.com`.
+Run the `docker compose` commands from the repository root, with the same
+`.env` you started the Hub with.
 
 The image can run in two ways:
 
@@ -12,8 +13,7 @@ The image can run in two ways:
   with your certificate. This is the setup the README describes.
 - **Default entrypoint.** Without Compose's entrypoint override, the image runs
   `deploy/start-hub.sh`, which runs the Hub behind a separate Cloudflare
-  Tunnel connector (`deploy/tunnel/`) and uploads daily encrypted backups to a
-  Cloudflare R2 bucket. See [Default entrypoint](#default-entrypoint).
+  Tunnel connector (`deploy/tunnel/`). See [Default entrypoint](#default-entrypoint).
 
 The default `compose.yaml` passes the server only its origin, TLS files and
 database, plus `HUB_LOG_DEVICE_KEY`. Operator controls, a record limit and
@@ -23,9 +23,10 @@ file-free enrollment need the [Compose override](#compose-override) below.
 
 `HUB_ORIGIN` is the HTTPS origin that readers dial. Setup files, signatures
 and challenges are bound to it, and the first start binds the database to
-it. Later starts refuse a database for another origin, and any file that is
-not a Hub database, without changing it. Keep the origin for the life of the
-database; changing it means a new database and new enrollments.
+it. Later starts refuse a database for another origin, and any database that
+holds something other than the Hub's schema, without changing it. Keep the
+origin for the life of the database; changing it means a new database and new
+enrollments.
 
 Serve the full chain, leaf first. A setup file pins the public key of the
 Hub's leaf certificate, so renew the certificate with the same key pair.
@@ -45,10 +46,41 @@ application-layer wraps remain classical.
 
 ## Storage
 
-The Hub keeps everything in one SQLite database (WAL, `synchronous=FULL`)
-on a durable volume. Compose keeps `/data/hub.sqlite` and its WAL in the
-`hub-data` volume. Run one Hub per database. `docker compose down` keeps the
-volume; its `--volumes` option deletes it.
+The Hub keeps its state in one PostgreSQL 17 database and refuses to start
+unless `fsync` and `full_page_writes` are on. Compose runs the database as the
+`db` service on an internal network with no published port, and keeps it in
+the `db-data` volume. Set its password as `HUB_DB_PASSWORD` in `.env`. Compose
+puts the password in a URL, so use letters and digits only, for example from
+`openssl rand -hex 32`. `docker compose down` keeps the volumes; its
+`--volumes` option deletes them.
+
+The server and its tools read the database from `HUB_DATABASE_URL`, as
+`postgres://USER:PASSWORD@HOST:PORT/DATABASE` or `key=value` pairs. Never pass
+it as an argument, which other local users can read. No message repeats it.
+
+The Hub connects without TLS, so reach the database only over a private
+network, such as Compose's internal `db` network.
+
+The first start creates the schema in an empty database and binds it to the
+origin. A newer build migrates the schema forward when it starts. One Hub
+serves a database: another start waits up to 60 seconds for it to stop, so a
+replacement can start while the old container drains, and then exits.
+
+The Hub can connect as the database's owner, as it does with Compose, or as
+a role that can only read and write rows. With that split, an owner role
+creates and migrates the schema before the Hub starts, on the first install
+and on every upgrade. Stop the old Hub first: `migrate` refuses while a Hub
+serves the database, because that Hub would run against a schema it doesn't
+know.
+
+```sh
+HUB_DATABASE_URL=postgres://hub_owner:...@db.example.com/hub \
+  newt-hub migrate https://hub.example.com
+```
+
+Then, as the owner, grant the Hub's role every table:
+`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO hub_app;`.
+The Hub refuses to start without these privileges, and changes nothing.
 
 ## Compose override
 
@@ -73,8 +105,6 @@ services:
       - /tls/cert.pem
       - --key
       - /tls/key.pem
-      - --db
-      - /data/hub.sqlite
       - --control-dir
       - /data/control
       - --max-records
@@ -86,9 +116,9 @@ read it.
 
 ## Operator controls
 
-Operator controls need a control directory: an existing directory on the
-same volume that the server reads with `--control-dir`. It holds the Hub's
-mode:
+Operator controls need a control directory: an existing directory on a
+durable volume that the server reads with `--control-dir`. Compose keeps
+`/data` in the `hub-data` volume. The directory holds the Hub's mode:
 
 | Mode | Effect |
 |---|---|
@@ -184,18 +214,19 @@ devices that are not yet retired, to find the 64-hex collection ID and 32-hex
 device ID:
 
 ```sh
-docker compose exec -T hub sqlite3 -batch -bail -readonly /data/hub.sqlite \
-  'SELECT lower(hex(collection)), lower(hex(scope)) FROM grants g
+docker compose exec -T db psql --username=hub --dbname=hub --tuples-only \
+  --command="SELECT encode(collection, 'hex'), encode(scope, 'hex') FROM grants g
    WHERE expires IS NULL AND NOT EXISTS (SELECT 1 FROM retired_devices r
-   WHERE r.collection = g.collection AND r.device = g.scope);'
+   WHERE r.collection = g.collection AND r.device = g.scope)"
 docker compose exec hub newt-hub control retire <collection-hex> <device-hex> \
-  /data/hub.sqlite /data/control
+  /data/control
 ```
 
 `retire` takes the control directory's lock, so in-flight work finishes
-first. It requires the current schema and never creates or migrates the
-database. It refuses an unknown collection or device and the collection's
-main Newt (its authority), and changes nothing when it refuses. Running it
+first. It reads the database from `HUB_DATABASE_URL`, requires the current
+schema, and never creates or migrates the database. It refuses an unknown
+collection or device and the collection's main Newt (its authority), and
+changes nothing when it refuses. Running it
 again for the same device is safe. Once it prints `retired`, the Hub refuses
 that device's grant with HTTP 403, including challenges issued earlier, and
 refuses to enroll the same device ID again. The rest of the collection keeps
@@ -206,7 +237,7 @@ When the main Newt is lost, retire its whole collection:
 
 ```sh
 docker compose exec hub newt-hub control retire-collection <collection-hex> \
-  /data/hub.sqlite /data/control
+  /data/control
 ```
 
 This retires every device in the collection, fences it, and clears its
@@ -218,70 +249,27 @@ enrolls in a fresh collection.
 To wipe a Hub that holds one collection, for example after an incident:
 
 1. Run `suspend-sync` and check that `status` is `closed`.
-2. Stop the Hub and keep a copy of the database as evidence:
+2. Stop the Hub, keep a copy of the database as evidence, and replace the
+   database with an empty one:
 
    ```sh
    docker compose stop hub
-   docker compose run --rm --no-deps --entrypoint sqlite3 hub -batch -bail \
-     /data/hub.sqlite '.backup /data/evidence.sqlite'
-   docker compose run --rm --no-deps --entrypoint rm hub -f \
-     /data/hub.sqlite /data/hub.sqlite-wal /data/hub.sqlite-shm \
-     /data/control/restored-closed
+   umask 077
+   evidence="evidence-$(date -u +%Y%m%dT%H%M%SZ).sql"
+   docker compose exec -T db pg_dump --username=hub --dbname=hub > "$evidence" &&
+     docker compose exec -T db dropdb --username=hub --force hub &&
+     docker compose exec -T db createdb --username=hub hub &&
+     docker compose run --rm --no-deps --entrypoint rm hub -f \
+       /data/control/restored-closed
    ```
 
-   The last path is the [restore](#restore) latch, if any, which belongs to
-   the database you removed. Move `evidence.sqlite` off the volume when you
-   are done with it.
+   The database is dropped only after the dump to a new file succeeds. The
+   last path is the [restore](#restore) latch, if any, which belongs to the
+   database you removed. The evidence file holds every row, so keep it
+   private and delete it when you are done with it.
 3. Run `docker compose up -d`. The Hub starts closed with an empty database.
 4. Run `open`, forget the old collection on each reader, enroll the main Newt
    first with a new setup file, then the others, and run `pause-enrollment`.
-
-## Backups
-
-Back up with SQLite's online backup, which includes the WAL, and encrypt the
-copy with [age](https://age-encryption.org/). The container image ships pinned
-`age` `v1.4.0`, which supports both post-quantum hybrid (`age1pq1...`,
-`mlkem768x25519`) and classical X25519 (`age1...`) recipients.
-
-For new deployments, generate a post-quantum hybrid `age` identity (`age1pq1...`)
-on a trusted machine running `age >= v1.4.0` (`age-keygen -pq -o <identity>`,
-the default in `v1.4.0`) and keep it, with an independent recovery copy, away
-from the Hub. The Hub only needs the public recipient that `age-keygen -y`
-prints. Offline machines that decrypt `age1pq1...` backups also need
-`age >= v1.4.0`.
-
-```sh
-export HUB_BACKUP_RECIPIENT=age1pq1...
-docker compose exec -T hub sqlite3 -batch -bail -readonly -cmd '.timeout 5000' \
-  /data/hub.sqlite '.backup /tmp/backup.sqlite'
-docker compose exec -T hub sqlite3 -batch -bail -readonly /tmp/backup.sqlite 'PRAGMA quick_check;'
-docker compose exec -T hub age -r "$HUB_BACKUP_RECIPIENT" \
-  -o /tmp/backup.sqlite.age /tmp/backup.sqlite
-docker compose cp hub:/tmp/backup.sqlite.age "hub-$(date -u +%F).sqlite.age"
-docker compose exec -T hub rm /tmp/backup.sqlite /tmp/backup.sqlite.age
-sha256sum "hub-$(date -u +%F).sqlite.age"
-```
-
-`quick_check` must print `ok`. Store the copy and its SHA-256 off the host.
-The backup holds the database only. TLS keys, the control directory and the
-age identity stay outside it.
-
-To rotate an existing deployment from a classical `age1...` recipient to a
-post-quantum hybrid `age1pq1...` recipient without interrupting backups:
-
-1. Upgrade offline restore workstations to `age >= v1.4.0` first and confirm
-   they can decrypt an existing classical backup.
-2. Generate the new `age1pq1...` identity offline and retain both the old
-   classical identity and the new hybrid identity while older classical
-   snapshots remain within your retention window.
-3. Update `HUB_BACKUP_RECIPIENT` to the new `age1pq1...` public recipient and
-   restart the Hub.
-4. Confirm the next new daily snapshot uses a `-> mlkem768x25519` header stanza
-   and passes a restore drill with the new identity.
-5. Retire the old classical identity only after all previously created
-   classical snapshots have expired or been explicitly deleted. Rotating the
-   recipient protects future backups only; previously stored classical
-   snapshots remain classically encrypted until they age out or are purged.
 
 ## Restore
 
@@ -294,66 +282,33 @@ this release doesn't keep. Reading positions stay on each reader, so the way
 back to service is a fresh database (see the wipe steps above) and new
 enrollments.
 
-Restore to inspect a snapshot, keep evidence, or rehearse with synthetic
-data. Never restore as a routine rollback. The steps below need
-[operator controls](#operator-controls).
+This release has no backup or restore tool. Two latches keep a restored copy
+closed:
 
-1. On a trusted machine with `age` and `sqlite3`, decrypt and check the copy.
-   Compare the backup's SHA-256 with the one you stored first.
-
-   ```sh
-   umask 077
-   age -d -i /path/to/age-identity -o restored.sqlite hub-YYYY-MM-DD.sqlite.age
-   sqlite3 -batch -bail -readonly restored.sqlite 'PRAGMA integrity_check;'
-   sqlite3 -batch -bail -readonly restored.sqlite 'PRAGMA application_id;'
-   sqlite3 -batch -bail -readonly restored.sqlite 'SELECT origin FROM hub;'
-   ```
-
-   Expect `ok`, `1313363266` and your `HUB_ORIGIN`.
-2. Latch the Hub closed, stop it, and keep the current database:
-
-   ```sh
-   docker compose exec hub newt-hub control mark-restored-closed /data/control
-   docker compose stop hub
-   docker compose run --rm --no-deps --entrypoint sqlite3 hub -batch -bail \
-     /data/hub.sqlite '.backup /data/pre-restore.sqlite'
-   ```
-
-   `mark-restored-closed` sets `closed` and writes
-   `/data/control/restored-closed`. While that file exists, `resume-sync` and
-   `open` fail with permission denied, and the Hub stays closed even if the
-   mode file is overwritten.
-3. Copy the checked file in and restore it:
-
-   ```sh
-   docker compose run --rm --no-deps -T --entrypoint sh hub \
-     -c 'umask 077; cat > /data/verified.sqlite' < restored.sqlite
-   docker compose run --rm --no-deps --entrypoint sqlite3 hub -batch -bail \
-     /data/hub.sqlite 'PRAGMA synchronous=FULL;' '.restore /data/verified.sqlite' \
-     'PRAGMA integrity_check;'
-   docker compose run --rm --no-deps --entrypoint rm hub /data/verified.sqlite
-   docker compose up -d
-   ```
-
-   Require `ok`, then check that `status` prints `closed`.
+- `newt-hub control mark-restored-closed /data/control` sets `closed` and
+  writes `/data/control/restored-closed`. While that file exists,
+  `resume-sync` and `open` fail with permission denied, and the Hub stays
+  closed even if the mode file is overwritten. Run it before restored data
+  reaches the Hub.
+- A row in the database's `restore_latch` table. A restore writes it in the
+  same transaction that loads the data. The Hub, `retire` and
+  `retire-collection` refuse such a database and leave it unchanged.
 
 ## Updates and rollback
 
-Before an update, take a [backup](#backups) and check it. Use the
-[release guide](RELEASING.md#upgrade-and-rollback) for tagged images. If you
-build from source, check out the reviewed commit and run
-`docker compose up -d --build`. A newer build migrates the database forward
-when it starts. `PRAGMA user_version` shows the schema version.
+Use the [release guide](RELEASING.md#upgrade-and-rollback) for tagged images.
+If you build from source, check out the reviewed commit and run
+`docker compose up -d --build`. Builds that stored data in SQLite
+(`/data/hub.sqlite`) can't be updated in place: this build doesn't read
+SQLite and would start with an empty database. A newer build migrates the
+database forward when it starts; with [split roles](#storage), stop the old
+Hub and run `newt-hub migrate` as the owner first. The `schema_migrations`
+table lists the applied migrations.
 
 - **Same schema:** check out the previous known-good commit and run
-  `docker compose up -d --build` on the same volume.
-- **Schema v8 to v6:** follow the [offline rollback procedure](../deploy/ROLLBACK.md).
-  Any Suite `≥ 2` or agile state (genesis, successors including `kind = 8`
-  upgrades, wraps, agile or Suite 2 relay messages, Suite 2 join descriptors,
-  or pending non-removal inline cutovers) blocks downgrade fail-closed so a v6
-  binary can never read unsupported Suite 2 state.
-- **Other schema changes:** fix forward. An older build refuses a newer
-  schema without changing it.
+  `docker compose up -d --build`.
+- **Newer schema:** fix forward. An older build refuses a newer schema
+  without changing it.
 
 After any update or rollback, check the mode, HTTPS and a signed sync.
 
@@ -389,21 +344,20 @@ Hub then logs a pseudonym for each device that changes every UTC day. Never
 reuse a protocol, device or backup key for it, and keep it out of source
 control. Choose the access and retention of your own log sink.
 
-Watch disk use on the volume, and the rate of 503s.
+Watch the database's disk use, and the rate of 503s.
 
 ## Default entrypoint
 
-`deploy/start-hub.sh` runs the Hub behind a trusted proxy and adds a daily
-backup. It requires the `/data` mount, and:
+`deploy/start-hub.sh` runs the Hub behind a trusted proxy. It requires the
+`/data` mount, which holds the control directory, and:
 
 | Variable | Purpose |
 |---|---|
 | `HUB_ORIGIN` | The public HTTPS origin. |
-| `HUB_DATASET` | `live` or `synthetic`. Each has its own database, `/data/<dataset>/hub.sqlite`. |
+| `HUB_DATASET` | `live` or `synthetic`. A `live` Hub stays offline while `/data/control/restored-closed` exists. |
+| `HUB_DATABASE_URL` | The database; see [Storage](#storage). |
 | `HUB_TLS_CERT_PEM`, `HUB_TLS_KEY_PEM` | The listener's chain and key, as PEM text. |
 | `HUB_TUNNEL_HOST` | The connector's host name. The Hub trusts `CF-Connecting-IP` only from that host's addresses and uses it only in memory for rate limits. |
-| `HUB_BACKUP_RECIPIENT` | The age recipient for backups (`age1pq1...` recommended; classical `age1...` also accepted during rotation). |
-| `HUB_R2_ACCOUNT`, `HUB_R2_BUCKET`, `HUB_R2_ACCESS_KEY_ID`, `HUB_R2_SECRET_ACCESS_KEY` | The R2 bucket and an S3 token limited to it. Only the backup process gets the token. |
 | `HUB_MAX_RECORDS`, `HUB_ENROLLMENT_CAPACITY`, `HUB_LOG_DEVICE_KEY` | Optional; see above. |
 
 The optional Cloudflare Tunnel connector image (`deploy/tunnel/`) pins
@@ -417,56 +371,12 @@ network before enforcing it in production. Connector post-quantum mode covers
 only the tunnel hop between `cloudflared` and the edge, not classical TLS 1.2
 client connections to the edge.
 
-The control directory is `/data/control`, and a new one starts closed. Every
-15 minutes, once the database holds a collection, the backup process takes
-the day's snapshot, checks it, encrypts it, and uploads
-`backups/<dataset>/YYYY-MM-DD.sqlite.age` only if that object doesn't exist
-yet. It logs `backup_ok` with the object and its SHA-256, or
-`backup_exists` when the day's object is already there. Each object is at
-most 64 MiB. Expire old objects with a bucket lifecycle rule.
-
-To check a backup, run the drill on a trusted machine with a read-only token
-for the bucket in the same `HUB_R2_*` variables. Pass the SHA-256 from the
-`backup_ok` event; age doesn't authenticate the sender, so the digest is what
-ties the file to your Hub.
-
-```sh
-umask 077
-export HUB_ORIGIN=https://hub.example.com
-deploy/backup.sh drill backups/live/YYYY-MM-DD.sqlite.age \
-  /path/to/age-identity /private/drill/hub.sqlite <expected-sha256>
-```
-
-The drill refuses a digest mismatch, a wrong key, a wrong origin, a corrupt
-file or an existing output. For a `live` object it also writes
-`<output>.restored-closed`, a reminder that the copy must stay closed.
-
-To restore a drilled copy into this setup, with the same limits as
-[Restore](#restore):
-
-1. Run `newt-hub control mark-restored-closed /data/control`. Do this for
-   every live restore, before the copy reaches `/data`.
-2. Enter [offline maintenance](#offline-maintenance).
-3. Transfer the drilled file to `/data/control/verified.sqlite` and check its
-   SHA-256 on both ends. Then, in the maintenance shell:
-
-   ```sh
-   sqlite3 -batch -bail /data/<dataset>/hub.sqlite '.backup /data/control/pre-restore.sqlite'
-   sqlite3 -batch -bail /data/<dataset>/hub.sqlite \
-     'PRAGMA synchronous=FULL;' '.restore /data/control/verified.sqlite' \
-     'PRAGMA integrity_check;'
-   rm /data/control/verified.sqlite
-   ```
-
-   Require `ok`.
-4. Leave offline maintenance. A `live` dataset stays in maintenance while
-   `/data/control/restored-closed` exists; a `synthetic` one starts
-   `closed`.
+The control directory is `/data/control`, and a new one starts closed.
 
 ### Offline maintenance
 
-When `/data/control/offline` exists, the container starts no listener and no
-backups; it only waits, so you can work on the volume in a shell. With
+When `/data/control/offline` exists, the container starts no listener; it
+only waits, so you can work on the volume in a shell. With
 `HUB_DATASET=live`, `/data/control/restored-closed` has the same effect.
 
 1. Run `suspend-sync`, then create the marker and sync it:

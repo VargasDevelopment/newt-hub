@@ -2,9 +2,8 @@
 //!
 //! Every Hub transaction is `READ COMMITTED` and first takes one
 //! transaction-scoped advisory lock, [`WRITE_KEY`]. Hub transactions
-//! therefore run one at a time across every connection and process, like
-//! SQLite's `BEGIN IMMEDIATE`, and none can fail with a serialization error or
-//! deadlock. `READ COMMITTED` is required: each later statement reads a
+//! therefore run one at a time across every connection and process, and none
+//! can fail with a serialization error or deadlock. `READ COMMITTED` is required: each later statement reads a
 //! snapshot taken after the lock was granted, so a transaction that waited
 //! sees every commit before it. `REPEATABLE READ` or `SERIALIZABLE` would fix
 //! the snapshot before the wait.
@@ -45,7 +44,7 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 /// Server-side bounds on one session, applied at connect.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Waiting for another writer's [`WRITE_KEY`], like SQLite's busy timeout.
+    /// Waiting for another writer's [`WRITE_KEY`].
     pub lock: Duration,
     pub statement: Duration,
     /// The whole Hub transaction, including the largest cutover commit.
@@ -69,11 +68,18 @@ impl Limits {
     /// Client options override the server, database and role defaults, so the
     /// session pins every setting the Hub relies on: it commits synchronously,
     /// can write, and reads the catalog in the form the fingerprint expects.
+    ///
+    /// The TCP settings make the server notice a Hub host that vanished
+    /// without closing its connection within about 20 seconds instead of the
+    /// system default of hours, so that session's instance lock is released
+    /// in time for the replacement Hub's startup wait.
     fn options(self) -> String {
         let ms = |duration: Duration| duration.as_millis();
         format!(
             "-c search_path=public -c synchronous_commit=on \
              -c default_transaction_read_only=off -c quote_all_identifiers=off \
+             -c tcp_keepalives_idle=10 -c tcp_keepalives_interval=2 \
+             -c tcp_keepalives_count=3 -c tcp_user_timeout=10000 \
              -c lock_timeout={} \
              -c statement_timeout={} -c transaction_timeout={} \
              -c idle_in_transaction_session_timeout={}",
@@ -126,7 +132,16 @@ pub enum OpenError {
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Postgres(error) => write!(f, "{error}"),
+            // The driver's own text names only the error's kind, such as
+            // "db error". A server error adds its code and message but not
+            // its detail, which can quote row values; any other cause is
+            // local, such as a refused connection. None holds the
+            // connection string.
+            Self::Postgres(error) => match (error.as_db_error(), std::error::Error::source(error)) {
+                (Some(db), _) => write!(f, "{} {}: {}", db.severity(), db.code().code(), db.message()),
+                (None, Some(cause)) => write!(f, "{error}: {cause}"),
+                (None, None) => write!(f, "{error}"),
+            },
             Self::Foreign => f.write_str("not an empty or Newt Hub database; left unchanged"),
             Self::SchemaVersion(version) => write!(
                 f,
@@ -177,26 +192,51 @@ pub struct PgStorage {
 }
 
 impl PgStorage {
-    /// Open the database at `url` for the serving Hub, initializing an empty
-    /// database or migrating an older one. The session holds
-    /// [`INSTANCE_KEY`], so a second instance is refused. Any database but an
-    /// empty one or this origin's current Hub database is refused unchanged,
+    /// Open the database for the serving Hub, initializing an empty database
+    /// or migrating an older one. The session holds [`INSTANCE_KEY`], so a
+    /// second instance is refused. Any database but an empty one or this
+    /// origin's Hub database at this or an older schema is refused unchanged,
     /// as is a server that could lose an acknowledged commit.
-    pub fn serve(url: &str, origin: &str, limits: Limits) -> std::result::Result<Self, OpenError> {
-        let config = config(url, limits)?;
-        let mut client = connect(&config, true)?;
+    pub fn serve(
+        database: &Config,
+        origin: &str,
+        limits: Limits,
+    ) -> std::result::Result<Self, OpenError> {
+        Self::open_for(database, origin, limits, true)
+    }
+
+    /// [`serve`](Self::serve) without the instance lock, for a database no
+    /// Hub serves, such as a test fixture. Beside a serving Hub it could
+    /// migrate the schema under it; tools there use
+    /// [`open_existing`](Self::open_existing).
+    pub fn open(
+        database: &Config,
+        origin: &str,
+        limits: Limits,
+    ) -> std::result::Result<Self, OpenError> {
+        Self::open_for(database, origin, limits, false)
+    }
+
+    fn open_for(
+        database: &Config,
+        origin: &str,
+        limits: Limits,
+        instance: bool,
+    ) -> std::result::Result<Self, OpenError> {
+        let config = config(database, limits);
+        let mut client = connect(&config, instance)?;
         schema::startup(&mut client, Some(origin), true)?;
-        Ok(Self::new(config, origin.into(), true, client))
+        Ok(Self::new(config, origin.into(), instance, client))
     }
 
     /// Open an existing Hub database at the exact current schema version
     /// without initializing or migrating it, beside a running Hub. Returns
     /// the storage and the origin stored in the database.
     pub fn open_existing(
-        url: &str,
+        database: &Config,
         limits: Limits,
     ) -> std::result::Result<(Self, String), OpenError> {
-        let config = config(url, limits)?;
+        let config = config(database, limits);
         let mut client = connect(&config, false)?;
         let origin = schema::startup(&mut client, None, false)?;
         Ok((Self::new(config, origin.clone(), false, client), origin))
@@ -287,9 +327,9 @@ impl Storage for PgStorage {
 /// The connect timeout bounds reaching the server, keepalives and the TCP user
 /// timeout bound a lost peer, and the server's own timeouts bound a slow
 /// statement. A server that stays connected but never answers is not bounded,
-/// like a hung disk under SQLite.
-fn config(url: &str, limits: Limits) -> std::result::Result<Config, OpenError> {
-    let mut config: Config = url.parse()?;
+/// like a hung local disk.
+fn config(database: &Config, limits: Limits) -> Config {
+    let mut config = database.clone();
     config
         .application_name("newt-hub")
         .options(&limits.options())
@@ -299,7 +339,7 @@ fn config(url: &str, limits: Limits) -> std::result::Result<Config, OpenError> {
         .keepalives_interval(Duration::from_secs(2))
         .keepalives_retries(3)
         .tcp_user_timeout(Duration::from_secs(10));
-    Ok(config)
+    config
 }
 
 /// Connect without TLS (the database is reached over a private network) and

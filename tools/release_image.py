@@ -99,9 +99,7 @@ class ReleaseManifest:
     commit: str
     wire_version: int
     wire_suite: int
-    schema_min: int
     schema_version: int
-    downgrade_floor: int
     cargo_lock_sha256: str
     base_images: tuple[str, ...]
 
@@ -127,9 +125,7 @@ class ReleaseManifest:
                 commit=str(data["commit"]),
                 wire_version=int(data["wire_version"]),
                 wire_suite=int(data["wire_suite"]),
-                schema_min=int(data["schema_min"]),
                 schema_version=int(data["schema_version"]),
-                downgrade_floor=int(data["downgrade_floor"]),
                 cargo_lock_sha256=str(data["cargo_lock_sha256"]),
                 base_images=tuple(str(item) for item in data["base_images"]),
             )
@@ -151,9 +147,7 @@ class ReleaseManifest:
                 f"Commit SHA:         {self.commit}",
                 f"Image tag:          {self.image_ref}",
                 f"Wire protocol:      v{self.wire_version} / suite {self.wire_suite}",
-                f"SQLite schema:      v{self.schema_version} "
-                f"(migrates v{self.schema_min}..=v{self.schema_version}, "
-                f"downgrade floor v{self.downgrade_floor})",
+                f"PostgreSQL schema:  v{self.schema_version} (migrations 1..={self.schema_version})",
                 f"Cargo.lock SHA-256: {self.cargo_lock_sha256}",
                 "Dockerfile bases:   " + ", ".join(self.base_images),
             ]
@@ -170,8 +164,8 @@ class ReleaseManifest:
             f"- **Commit:** `{self.commit}`",
             f"- **Wire protocol:** `v{self.wire_version}` / suite `{self.wire_suite}` "
             "(decoupled from Hub software SemVer)",
-            f"- **SQLite schema:** `v{self.schema_version}` "
-            f"(migrates from `v{self.schema_min}`, rollback floor `v{self.downgrade_floor}`)",
+            f"- **PostgreSQL schema:** `v{self.schema_version}` "
+            f"(migrates any older Hub schema forward)",
             f"- **`Cargo.lock` SHA-256:** `{self.cargo_lock_sha256}`",
             "- **Pinned Dockerfile base images:**",
         ]
@@ -356,71 +350,38 @@ def extract_wire_compatibility(workspace: Path) -> tuple[int, int]:
     return (wire_version, wire_suite)
 
 
-def extract_sqlite_compatibility(workspace: Path) -> tuple[int, int, int]:
-    """Extract `(min_schema, current_schema, downgrade_floor)` from sqlite sources."""
+def extract_postgres_schema(workspace: Path) -> int:
+    """Return the PostgreSQL schema version: the number of migrations.
+
+    Migration `n` is the `n`th `include_str!` in `pg/schema.rs` and its file
+    is named `NNNN_*.sql` with `NNNN == n`. A gap, a reordering or a file on
+    disk that the list leaves out fails closed.
+    """
+    schema = workspace / "crates/hub-server/src/pg/schema.rs"
+    directory = schema.parent / "migrations"
     try:
-        schema_src = _strip_rust_comments(
-            (workspace / "crates/hub-server/src/sqlite/schema.rs").read_text(encoding="utf-8")
-        )
-        sqlite_src = _strip_rust_comments(
-            (workspace / "crates/hub-server/src/sqlite.rs").read_text(encoding="utf-8")
-        )
-        downgrade_src = _strip_rust_comments(
-            (workspace / "crates/hub-server/src/sqlite/downgrade.rs").read_text(encoding="utf-8")
-        )
+        source = _strip_rust_comments(schema.read_text(encoding="utf-8"))
+        on_disk = sorted(path.name for path in directory.glob("*.sql"))
     except OSError as error:
-        raise ReleaseError(f"cannot read SQLite schema sources: {error}") from error
-
-    migrations_match = re.search(
-        r"\bconst\s+MIGRATIONS\s*:\s*\[\(i64\s*,\s*&str\)\s*;\s*(\d+)\]\s*=\s*\[(.*?)\]\s*;",
-        schema_src,
-        re.DOTALL,
-    )
-    if migrations_match is None:
-        raise ReleaseError("cannot find MIGRATIONS table in crates/hub-server/src/sqlite/schema.rs")
-    declared_len = int(migrations_match.group(1))
-    versions = [int(v) for v in re.findall(r"\(\s*(\d+)\s*,\s*[A-Z0-9_]+\s*\)", migrations_match.group(2))]
-    if not versions or len(versions) != declared_len:
-        raise ReleaseError(
-            f"MIGRATIONS length mismatch in sqlite/schema.rs: declared {declared_len}, parsed {len(versions)}"
-        )
-    if any(b <= a for a, b in zip(versions, versions[1:])):
-        raise ReleaseError(f"MIGRATIONS versions are not strictly ascending: {versions}")
-
-    version_const = re.search(
-        r"\bpub(?:\([^)]+\))?\s+const\s+VERSION\s*:\s*i64\s*=\s*([^;]+);",
-        schema_src,
-    )
-    if version_const is None:
-        raise ReleaseError("cannot find schema::VERSION in crates/hub-server/src/sqlite/schema.rs")
-    expr = re.sub(r"\s+", "", version_const.group(1))
-    if expr.isdigit():
-        current_version = int(expr)
-        if current_version != versions[-1]:
-            raise ReleaseError(
-                f"schema::VERSION ({current_version}) disagrees with last migration ({versions[-1]})"
-            )
-    elif expr == "MIGRATIONS[MIGRATIONS.len()-1].0":
-        current_version = versions[-1]
-    else:
-        raise ReleaseError(f"unsupported schema::VERSION expression: {version_const.group(1).strip()!r}")
-
-    min_version = versions[0]
-    downgrades = [int(v) for v in re.findall(r"\bpub\s+use\s+downgrade::downgrade_v(\d+)\s*;", sqlite_src)]
-    if len(downgrades) != 1:
-        raise ReleaseError(
-            f"expected one downgrade export in crates/hub-server/src/sqlite.rs, found {downgrades!r}"
-        )
-    downgrade_floor = downgrades[0]
-    if not (min_version <= downgrade_floor < current_version):
-        raise ReleaseError(
-            f"downgrade floor v{downgrade_floor} outside valid range v{min_version}..<v{current_version}"
-        )
-    if not re.search(rf"PRAGMA\s+user_version\s*=\s*{downgrade_floor}\s*;", downgrade_src):
-        raise ReleaseError(
-            f"crates/hub-server/src/sqlite/downgrade.rs does not set PRAGMA user_version = {downgrade_floor}"
-        )
-    return min_version, current_version, downgrade_floor
+        raise ReleaseError(f"cannot read the PostgreSQL schema sources: {error}") from error
+    table = re.search(r"\bconst\s+MIGRATIONS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\]\s*;", source, re.DOTALL)
+    if table is None:
+        raise ReleaseError("cannot find MIGRATIONS in crates/hub-server/src/pg/schema.rs")
+    entry = r"include_str!\(\s*\"migrations/([^\"]+)\"\s*\)"
+    if not re.fullmatch(rf"\s*(?:{entry}\s*,\s*)*(?:{entry}\s*,?\s*)?", table.group(1)):
+        raise ReleaseError("MIGRATIONS must list only include_str!(\"migrations/...\") files")
+    entries = re.findall(entry, table.group(1))
+    if not entries:
+        raise ReleaseError("MIGRATIONS lists no migrations")
+    # The binary's schema version is LATEST, so it must be the list's length.
+    if not re.search(r"\bpub\s+const\s+LATEST\s*:\s*i64\s*=\s*MIGRATIONS\.len\(\)\s+as\s+i64\s*;", source):
+        raise ReleaseError("LATEST must be MIGRATIONS.len() as i64")
+    for number, name in enumerate(entries, start=1):
+        if not re.fullmatch(rf"{number:04d}_[a-z0-9_]+\.sql", name):
+            raise ReleaseError(f"migration {number} is {name!r}, not {number:04d}_*.sql")
+    if sorted(entries) != on_disk:
+        raise ReleaseError(f"MIGRATIONS {entries!r} disagree with the migration files {on_disk!r}")
+    return len(entries)
 
 
 def sha256_file(path: Path) -> str:
@@ -456,7 +417,7 @@ def build_manifest(workspace: Path, *, tag: str, commit: str) -> ReleaseManifest
         raise ReleaseError(f"cannot read Dockerfile: {error}") from error
     base_images = extract_base_images(dockerfile_text)
     wire_version, wire_suite = extract_wire_compatibility(workspace)
-    schema_min, schema_version, downgrade_floor = extract_sqlite_compatibility(workspace)
+    schema_version = extract_postgres_schema(workspace)
     lock_path = workspace / "Cargo.lock"
     if not lock_path.is_file() or lock_path.stat().st_size == 0:
         raise ReleaseError("Cargo.lock is missing or empty")
@@ -467,9 +428,7 @@ def build_manifest(workspace: Path, *, tag: str, commit: str) -> ReleaseManifest
         commit=commit,
         wire_version=wire_version,
         wire_suite=wire_suite,
-        schema_min=schema_min,
         schema_version=schema_version,
-        downgrade_floor=downgrade_floor,
         cargo_lock_sha256=sha256_file(lock_path),
         base_images=base_images,
     )

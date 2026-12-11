@@ -1,10 +1,8 @@
 """Prove the private onboarding tests notice missing protocol guards."""
 
-import hashlib
 import os
 from pathlib import Path
 import shutil
-import stat
 import subprocess
 import tempfile
 
@@ -219,6 +217,7 @@ PG = "crates/hub-server/src/pg.rs"
 PG_SCHEMA = "crates/hub-server/src/pg/schema.rs"
 PG_TX = "crates/hub-server/src/pg/tx.rs"
 PG_REFUSED = "startup::foreign_newer_drifted_altered_rebound_or_latched_databases_are_refused_unchanged"
+RESTORE = "restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollback_hazard"
 MERKLE_CONTROLS = (
     ("merkle", MERKLE, "actual == Some(self.hash)", "actual.is_some()",
      "odd_tail_range_matches_independent_vectors"),
@@ -288,46 +287,10 @@ SERVER_CONTROLS = (
      "|| previous.min_suite() < selected_suite\n        || next.min_suite() < selected_suite",
      "|| false",
      "suite2_genesis_pairing_relay_and_paginated_roster_read"),
-    ("--test=downgrade", "crates/hub-server/src/sqlite/downgrade.rs",
-     'let mut genesis_stmt = connection.prepare("SELECT genesis FROM collections")?;',
-     'let mut genesis_stmt = connection.prepare("SELECT genesis FROM collections WHERE 0")?;',
-     "refuses_suite2_genesis_successor_and_wrap_without_modifying_database"),
-    ("--test=downgrade", "crates/hub-server/src/sqlite/downgrade.rs",
-     'let mut succ_stmt = connection.prepare("SELECT bytes FROM successors")?;',
-     'let mut succ_stmt = connection.prepare("SELECT bytes FROM successors WHERE 0")?;',
-     "refuses_suite2_genesis_successor_and_wrap_without_modifying_database"),
-    ("--test=downgrade", "crates/hub-server/src/sqlite/downgrade.rs",
-     'let mut wrap_stmt = connection.prepare("SELECT bytes FROM wraps")?;',
-     'let mut wrap_stmt = connection.prepare("SELECT bytes FROM wraps WHERE 0")?;',
-     "refuses_suite2_genesis_successor_and_wrap_without_modifying_database"),
-    ("--test=downgrade", "crates/hub-server/src/sqlite/downgrade.rs",
-     '"SELECT EXISTS(SELECT 1 FROM relay_messages WHERE length(message) > ?1)"',
-     '"SELECT 0 WHERE ?1 >= 0"',
-     "refuses_suite2_genesis_successor_and_wrap_without_modifying_database"),
     ("--test=suite2", "crates/hub-protocol/src/roster/remove.rs",
      "for single_only in [true, false] {",
      "for single_only in [true] {",
      "suite2_eight_device_plus_recovery_removal_over_https"),
-    ("--test=downgrade", "crates/hub-server/src/sqlite/downgrade.rs",
-     'let mut hello_stmt =\n        connection.prepare("SELECT message FROM relay_messages WHERE step IN (0, 1)")?;',
-     'let mut hello_stmt =\n        connection.prepare("SELECT message FROM relay_messages WHERE 0")?;',
-     "refuses_suite2_genesis_successor_and_wrap_without_modifying_database"),
-    ("--test=downgrade", "crates/hub-server/src/sqlite/downgrade.rs",
-     'let mut pair_start_stmt =\n        connection.prepare("SELECT message FROM relay_messages WHERE step = 2")?;',
-     'let mut pair_start_stmt =\n        connection.prepare("SELECT message FROM relay_messages WHERE 0")?;',
-     "refuses_suite2_genesis_successor_and_wrap_without_modifying_database"),
-    ("--test=downgrade", "crates/hub-server/src/sqlite/downgrade.rs",
-     'let mut evidence_stmt =\n        connection.prepare("SELECT message FROM relay_messages WHERE step = 10")?;',
-     'let mut evidence_stmt =\n        connection.prepare("SELECT message FROM relay_messages WHERE 0")?;',
-     "refuses_suite2_genesis_successor_and_wrap_without_modifying_database"),
-    ("--test=downgrade", "crates/hub-server/src/sqlite/downgrade.rs",
-     'let mut cutover_stmt = connection.prepare("SELECT collection, core FROM cutovers")?;',
-     'let mut cutover_stmt = connection.prepare("SELECT collection, core FROM cutovers WHERE 0")?;',
-     "refuses_suite2_genesis_successor_and_wrap_without_modifying_database"),
-    ("--test=downgrade", "crates/hub-server/src/sqlite/downgrade.rs",
-     'return Err("invalid or unsupported stored join descriptor".into());',
-     'continue;',
-     "refuses_suite2_genesis_successor_and_wrap_without_modifying_database"),
     ("--test=merkle", CUTOVER, "if super::merkle::manifest_root(entries.clone())? != claimed {",
      "if super::merkle::manifest_root(entries.clone())? != claimed && false {", ATOMIC),
     ("--test=merkle", CUTOVER, "self.verify_carried_sources(tx, &at, &sources)?;", "",
@@ -348,10 +311,34 @@ SERVER_CONTROLS = (
      "    let lock = open_directory(directory)?;\n    lock.lock()?;\n    let result = retire_locked",
      "    let lock = open_directory(directory)?;\n    let result = retire_locked",
      "control::tests::retire_waits_for_the_active_operation"),
-    ("--test=sqlite", "crates/hub-server/src/sqlite.rs",
-     "if version != SCHEMA_VERSION {",
-     "if false && version != SCHEMA_VERSION {",
-     "refused_retire_makes_no_logical_change_to_v4_or_current_wal_databases"),
+    # The retire tools open an existing database and never initialize one.
+    ("--test=https", PG, "let origin = schema::startup(&mut client, None, false)?;",
+     'let origin = schema::startup(&mut client, Some("https://hub-a.example.com"), true)?;',
+     "local_control_retire_denies_a_stolen_device_without_fencing_the_collection"),
+    ("--test=https", "crates/hub-server/src/setup.rs",
+     "PgStorage::serve(database, origin, Limits::default())",
+     "PgStorage::open(database, origin, Limits::default())",
+     "a_second_instance_waits_for_the_first_to_release_the_database"),
+    ("--test=https", "crates/hub-server/src/setup.rs",
+     "PgStorage::open_existing(&config.database, Limits::default())",
+     "PgStorage::open(&config.database, &config.origin, Limits::default())"
+     ".map(|store| (store, config.origin.clone()))",
+     "a_setup_file_needs_a_database_bound_to_its_origin"),
+    ("--test=https", "crates/hub-server/src/setup.rs",
+     "if origin != config.origin {", "if false {",
+     "a_setup_file_needs_a_database_bound_to_its_origin"),
+    ("--test=logging", "crates/hub-server/src/config.rs",
+     '.ok_or_else(|| format!("{DATABASE_URL} is not a PostgreSQL connection string"))',
+     '.ok_or_else(|| format!("{DATABASE_URL} is not a PostgreSQL connection string: {value:?}"))',
+     "database_failures_never_echo_the_connection_string"),
+    ("--test=logging", "crates/hub-server/src/config.rs",
+     '_ => return Err("unknown flag".into()),',
+     '_ => return Err(format!("unknown flag {flag}")),',
+     "database_failures_never_echo_the_connection_string"),
+    ("--test=restore_safety", "crates/hub-server/src/control.rs",
+     "        if is_latched(directory, RESTORED_CLOSED) {\n            return Self::Closed;",
+     "        if false {\n            return Self::Closed;", RESTORE),
+    ("--test=restore_safety", PG_SCHEMA, "if restored {", "if false {", RESTORE),
     ("--test=https", "crates/hub-server/src/serve.rs",
      "ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))",
      "ServerConfig::builder_with_provider(Arc::new({\n"
@@ -467,132 +454,21 @@ def check_server(work, target_arg, source_path, guard, replacement, test):
         path.write_text(original)
 
 
-def check_backup_sha256_control(work):
-    script = work / "deploy" / "backup.sh"
-    original = script.read_text()
-    guard = '[[ ${checksum%% *} == "$expected_sha256" ]] || exit 1'
-    if original.count(guard) != 1:
-        raise RuntimeError(f"deploy/backup.sh: expected one occurrence of {guard}")
-
-    sandbox = work / "backup-control"
-    bindir = sandbox / "bin"
-    bindir.mkdir(parents=True)
-
-    # Stand-in curl and age let us test a validly encrypted swapped DB offline.
-    fake_curl = bindir / "curl"
-    fake_curl.write_text(
-        "#!/bin/bash\n"
-        "set -eu\n"
-        "IFS= read -r auth\n"
-        '[[ $auth == \'user = "SyntheticKey:SyntheticSecret"\' ]]\n'
-        "while (( $# )); do\n"
-        '    case "$1" in\n'
-        "        --output) output=$2; shift ;;\n"
-        "        --header)\n"
-        '            case "$2" in \'x-amz-content-sha256: \'*) checksum=$2 ;; esac\n'
-        "            shift ;;\n"
-        "    esac\n"
-        "    shift\n"
-        "done\n"
-        '[[ -v checksum ]] || exit 22\n'
-        'cp "$TEST_R2_OBJECT" "$output"\n'
-    )
-    fake_age = bindir / "age"
-    fake_age.write_text(
-        "#!/bin/bash\n"
-        "set -eu\n"
-        "out=\n"
-        "while (( $# )); do\n"
-        '    case "$1" in\n'
-        "        -d) ;;\n"
-        "        -i) shift ;;\n"
-        "        -o) out=$2; shift ;;\n"
-        "        *) src=$1 ;;\n"
-        "    esac\n"
-        "    shift\n"
-        "done\n"
-        'cp "$src" "$out"\n'
-    )
-    for binary in (fake_curl, fake_age):
-        binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
-
-    def make_db(path, marker):
-        subprocess.run(
-            [
-                "sqlite3", "-batch", "-bail", str(path),
-                'PRAGMA application_id=1313363266; '
-                'CREATE TABLE hub (origin TEXT); '
-                'INSERT INTO hub VALUES ("https://hub.example.com"); '
-                'CREATE TABLE marker (value TEXT); '
-                f'INSERT INTO marker VALUES ("{marker}");',
-            ],
-            check=True,
-        )
-
-    good_db = sandbox / "good.age"
-    swapped_db = sandbox / "swapped.age"
-    make_db(good_db, "good-snapshot")
-    make_db(swapped_db, "swapped-snapshot")
-    good_sha = hashlib.sha256(good_db.read_bytes()).hexdigest()
-    identity = sandbox / "identity"
-    identity.write_text("mock-identity\n")
-
-    base_env = dict(
-        os.environ,
-        PATH=f"{bindir}:{os.environ['PATH']}",
-        HUB_ORIGIN="https://hub.example.com",
-        HUB_R2_ACCOUNT="0123456789abcdef0123456789abcdef",
-        HUB_R2_BUCKET="test-bucket",
-        HUB_R2_ACCESS_KEY_ID="SyntheticKey",
-        HUB_R2_SECRET_ACCESS_KEY="SyntheticSecret",
-    )
-    object_key = "backups/live/2026-12-05.sqlite.age"
-
-    def run_drill(r2_file, output_name, expected_sha):
-        out = sandbox / output_name
-        env = dict(base_env, TEST_R2_OBJECT=str(r2_file))
-        res = subprocess.run(
-            ["bash", str(script), "drill", object_key, str(identity), str(out), expected_sha],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        )
-        return res, out
-
-    # Positive baseline: matching digest succeeds, swapped valid snapshot refuses.
-    res_ok, out_ok = run_drill(good_db, "ok.sqlite", good_sha)
-    if res_ok.returncode != 0 or not out_ok.exists():
-        raise RuntimeError(f"backup drill baseline failed\n{res_ok.stdout}")
-    res_refused, out_refused = run_drill(swapped_db, "refused.sqlite", good_sha)
-    if res_refused.returncode == 0 or out_refused.exists():
-        raise RuntimeError(f"backup drill accepted swapped object\n{res_refused.stdout}")
-
-    # Negative control: removing the sha256 guard lets the swapped DB pass.
-    script.write_text(original.replace(guard, "true"))
-    try:
-        res_bypassed, out_bypassed = run_drill(swapped_db, "bypassed.sqlite", good_sha)
-        if res_bypassed.returncode != 0 or not out_bypassed.exists():
-            raise RuntimeError(
-                f"backup drill did not accept swapped object when guard was bypassed\n{res_bypassed.stdout}"
-            )
-        print(f"PASS: backup_drill_refuses_swapped_sha256 detected the missing guard {guard}", flush=True)
-    finally:
-        script.write_text(original)
-
-
 def main():
-    # A control passes when its test fails, so the PostgreSQL tests must pass
-    # unchanged first: a missing binary or broken fixture fails them all.
+    # A control passes when its test fails, so the server's tests, which all
+    # run on PostgreSQL, must pass unchanged first: a missing binary or broken
+    # fixture fails them all.
     baseline = subprocess.run(
-        ["cargo", "test", "--offline", "--locked", "-p", "newt-hub-server", "--test", "postgres"],
+        ["cargo", "test", "--offline", "--locked", "-p", "newt-hub-server"],
         cwd=ROOT, env=cargo_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     if baseline.returncode != 0:
-        raise SystemExit(f"the PostgreSQL tests fail unchanged\n{baseline.stdout}")
+        raise SystemExit(f"the server tests fail unchanged\n{baseline.stdout}")
     scratch = ROOT / ".tools"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="setup-controls-", dir=scratch) as name:
         work = Path(name)
         shutil.copytree(ROOT / "crates", work / "crates")
-        shutil.copytree(ROOT / "deploy", work / "deploy")
         for file in ("Cargo.toml", "Cargo.lock"):
             shutil.copyfile(ROOT / file, work / file)
         (work / "tools").mkdir()
@@ -601,7 +477,6 @@ def main():
             check(work, *control)
         for control in SERVER_CONTROLS:
             check_server(work, *control)
-        check_backup_sha256_control(work)
 
 
 if __name__ == "__main__":

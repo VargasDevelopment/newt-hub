@@ -8,7 +8,25 @@ use std::{
 
 use newt_hub_protocol::hub::{self, Hub};
 
-use crate::{Config, SystemEntropy, serve, sqlite::SqliteStorage};
+use crate::{
+    Config, SystemEntropy,
+    pg::{self, Limits, PgStorage},
+    serve,
+};
+
+/// Initialize an empty database for `origin` or migrate an older one to this
+/// build's schema without serving it. With separate database roles, the
+/// owning role runs this before the Hub's role serves. It takes the instance
+/// lock, so it refuses while a Hub serves the database: that Hub would run
+/// against a schema it doesn't know. Returns the schema version.
+pub fn migrate(database: &postgres::Config, origin: &str) -> Result<i64, String> {
+    if !hub::valid_origin(origin) {
+        return Err("Use a canonical HTTPS origin.".into());
+    }
+    PgStorage::serve(database, origin, Limits::default())
+        .map_err(|error| format!("database: {error}"))?;
+    Ok(pg::SCHEMA_VERSION)
+}
 
 /// Write the setup file on the Hub, independently of the network listener.
 /// Its private access mode is set before any credential bytes are written.
@@ -32,8 +50,12 @@ fn write_invite(config: &Config, destination: &Path) -> Result<(), String> {
     } else {
         Some(serve::tls(config).map_err(|error| error.to_string())?.1)
     };
-    let store =
-        SqliteStorage::open(&config.database, &config.origin).map_err(|error| error.to_string())?;
+    // Beside a serving Hub, so never initialize or migrate.
+    let (store, origin) = PgStorage::open_existing(&config.database, Limits::default())
+        .map_err(|error| format!("database: {error}"))?;
+    if origin != config.origin {
+        return Err(format!("database: {}", pg::OpenError::Origin(origin)));
+    }
     let mut hub =
         Hub::new(&config.origin, store, SystemEntropy).map_err(|_| "Could not open Hub setup.")?;
     let now = SystemTime::now()

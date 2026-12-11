@@ -1,7 +1,7 @@
 # Newt Hub
 
-Newt Hub syncs encrypted reading positions. The server runs HTTPS and uses one
-persistent SQLite database. Self-hosting requires Docker with Compose, a
+Newt Hub syncs encrypted reading positions. The server runs HTTPS and keeps
+its state in one PostgreSQL 17 database. Self-hosting requires Docker with Compose, a
 stable HTTPS origin reachable by your readers, and a TLS certificate chain
 and key for that origin. No managed Newt service is required.
 
@@ -16,6 +16,7 @@ and key for that origin. No managed Newt service is required.
    HUB_ORIGIN=https://hub.example.com:8443
    HUB_TLS_DIR=/absolute/path/to/tls
    HUB_LISTEN_ADDRESS=0.0.0.0
+   HUB_DB_PASSWORD=<letters and digits, such as from openssl rand -hex 32>
    ```
 
    The default listener is loopback and the default published port is 8443.
@@ -29,19 +30,21 @@ and key for that origin. No managed Newt service is required.
    docker compose logs hub
    ```
 
-Compose mounts the TLS files read-only and keeps `/data/hub.sqlite` and its
-WAL in the named `hub-data` volume. Use one instance per volume. To update,
-check out the reviewed commit and rerun `docker compose up -d --build`.
-Take an [encrypted backup](docs/HUB-OPERATIONS.md#backups) before an update.
-`docker compose down` retains the volume. Avoid its `--volumes` option on an
-installation you want to keep. For rollback, return to a known-good commit
-that supports the on-disk schema and reuse the same volume.
+Compose mounts the TLS files read-only, runs PostgreSQL 17 as the `db` service
+with its data in the `db-data` volume, and keeps `/data` in the `hub-data`
+volume. Use one Hub per database. To update, check out the reviewed commit
+and rerun `docker compose up -d --build`. A Hub that stored its data in
+SQLite (`/data/hub.sqlite`) can't be updated in place: this build doesn't
+read SQLite and would start with an empty database. `docker compose down`
+retains the volumes. Avoid its `--volumes` option on an installation you want
+to keep. For rollback, return to a known-good commit with the same schema
+version and reuse the same volumes.
 
 To enroll a reader, export the same `HUB_ORIGIN` in your shell and run:
 
 ```sh
 docker compose exec -w /data hub newt-hub add-a-newt \
-  --origin "$HUB_ORIGIN" --cert /tls/cert.pem --key /tls/key.pem --db /data/hub.sqlite
+  --origin "$HUB_ORIGIN" --cert /tls/cert.pem --key /tls/key.pem
 docker compose cp hub:/data/newt-sync.txt /path/to/card/Newt/Sync/newt-sync.txt
 docker compose exec -T hub rm /data/newt-sync.txt
 ```
@@ -57,9 +60,9 @@ container as `HUB_LOG_DEVICE_KEY`. Keep the key outside source control and
 choose access controls and retention for your own log sink. Docker can also
 discard container logs with the `none` logging driver.
 
-[Hub operations](docs/HUB-OPERATIONS.md) covers operator controls,
-encrypted backups and restore, updates and rollback, retiring a lost device,
-and health checks. The [release guide](docs/RELEASING.md) explains which versions
+[Hub operations](docs/HUB-OPERATIONS.md) covers storage and database roles,
+operator controls, restore, updates and rollback, retiring a lost device, and
+health checks. The [release guide](docs/RELEASING.md) explains which versions
 work together and how to use tagged GHCR images once published.
 
 ## Protocol library
@@ -135,8 +138,8 @@ OPENSSL_VECTORS="$PWD/.tools/hub-vectors/openssl-vectors" \
 ## Server
 
 `crates/hub-server` builds `newt-hub`, a thin HTTPS adapter around the Hub
-core in `hub-protocol`. It stores state in SQLite (WAL, `synchronous=FULL`)
-and runs each request's transaction on one database thread behind a bounded
+core in `hub-protocol`. It stores state in one PostgreSQL 17 database and
+runs each request's transaction on one database thread behind a bounded
 queue. TLS uses rustls with the aws-lc-rs provider, supporting hybrid post-quantum
 `X25519MLKEM768` key exchange for PQ-capable TLS 1.3 clients (with
 `X25519MLKEM768` prioritized in its provider) while remaining compatible with
@@ -144,14 +147,16 @@ classical TLS 1.3 and TLS 1.2 clients. The core keeps every
 authentication, scope and transaction rule.
 
 Make a synthetic CA and server certificate with the system `openssl` CLI.
-`.dev-hub/` is ignored by Git; never commit keys or certificates.
+`.dev-hub/` is ignored by Git; never commit keys or certificates. Point
+`HUB_DATABASE_URL` at an empty PostgreSQL 17 database that the Hub's role
+owns. The server reads it only from the environment.
 
 ```sh
 tools/dev-tls.sh .dev-hub/tls hub.example.com
 cargo build --locked --release -p newt-hub-server
+export HUB_DATABASE_URL=postgres://hub:...@localhost/hub_dev
 target/release/newt-hub --origin https://hub.example.com:8443 \
-  --cert .dev-hub/tls/hub.example.com.pem --key .dev-hub/tls/hub.example.com.key \
-  --db .dev-hub/hub.sqlite
+  --cert .dev-hub/tls/hub.example.com.pem --key .dev-hub/tls/hub.example.com.key
 ```
 
 The default bind address is `127.0.0.1:8443`. Pass `--bind ADDRESS:PORT`
@@ -159,9 +164,9 @@ to listen on another interface. The origin names the endpoint that devices
 dial and that proofs bind to, so it need not match the bind address.
 Clients trust `.dev-hub/tls/ca.pem` for that host.
 
-The first start initializes an empty database file and binds it to the
-origin. Later starts refuse a database for another origin and any file that
-is not a Hub database, without changing it.
+The first start initializes the empty database and binds it to the origin.
+Later starts refuse a database for another origin and any database that
+holds something other than the Hub's schema, without changing it.
 
 For a device test against a running Hub, seed a new database before the
 first start. The development-only `dev-seed` example installs a synthetic
@@ -171,16 +176,17 @@ adds a second reader with a signed roster commit, which it prints as
 `successor`, and prints that reader's fields with the suffix `2`; each reader
 has its own grant, because a grant holds one live challenge. Every key
 is a public test value and the output repeats, so never use it for a real
-collection. It refuses a database that already exists and is not part of the
-`newt-hub` binary.
+collection. It reads `HUB_DATABASE_URL`, refuses a database that already
+holds a collection, and is not part of the `newt-hub` binary.
 
 ```sh
 cargo run --locked -p newt-hub-server --example dev-seed -- \
-  --origin https://hub.example.com:8443 --db .dev-hub/hub.sqlite \
-  --readers 2 > .dev-hub/device.txt
+  --origin https://hub.example.com:8443 --readers 2 > .dev-hub/device.txt
 ```
 
-The server tests run `tools/dev-tls.sh` and so need the `openssl` CLI.
+The server tests run `tools/dev-tls.sh` and so need the `openssl` CLI. They
+also start private PostgreSQL 17 servers from the pinned binaries that
+`tools/postgres.sh` exports, and fail without them.
 
 ## File-free enrollment
 
@@ -191,7 +197,7 @@ to disable it. The existing `pause-enrollment` control also pauses this endpoint
 closing enrollment leaves existing signed sync and reconciliation working.
 The cap counts all retained collections, including fenced ones, so fencing
 never silently frees enrollment space. Count, collection, grant and setup
-membership are committed in one SQLite immediate transaction. Setup files
+membership are committed in one transaction. Setup files
 from `add-a-newt` remain an explicit operator bypass of this enrollment policy.
 Multiple processes with inconsistent capacities are unsupported: use the
 existing one-instance-per-database deployment model.
@@ -203,7 +209,7 @@ remains available. The [second-reader rendezvous](docs/PROTOCOL.md#file-free-sec
 uses the same pairing relay and signed roster without a setup file.
 
 Synthetic tests and their negative controls run entirely against temporary
-SQLite databases and loopback TLS:
+PostgreSQL databases and loopback TLS:
 
 ```sh
 CARGO_HOME="$PWD/.cargo-home" cargo test --locked --offline --all-features --test enrollment

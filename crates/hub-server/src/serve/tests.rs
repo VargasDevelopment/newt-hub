@@ -25,6 +25,12 @@ use tokio_rustls::{
 };
 
 use super::*;
+use crate::pg::INSTANCE_KEY;
+
+// The integration tests' PostgreSQL cluster, for the tests that need storage.
+#[allow(dead_code)]
+#[path = "../../tests/support/pg.rs"]
+mod pg;
 
 const DEADLINE: Duration = Duration::from_millis(200);
 const HOST: &str = "hub.example.com";
@@ -83,7 +89,8 @@ fn tls_pair() -> Tls {
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         certificate: dir.0.join(format!("{HOST}.pem")),
         private_key: dir.0.join(format!("{HOST}.key")),
-        database: dir.0.join("unused.sqlite"),
+        database: "host=/nonexistent/newt-hub".parse().unwrap(),
+        instance_wait: Duration::ZERO,
         deadlines: Deadlines::default(),
         max_records: newt_hub_protocol::hub::MAX_RECORDS.try_into().unwrap(),
     };
@@ -599,10 +606,10 @@ fn a_worker_panic_stops_instance_wait() {
 fn challenge_limit_preserves_the_live_nonce_and_other_grants() {
     use hub::storage::{Grant, Scope, Storage, Transaction};
 
-    let scratch = Scratch::new();
-    let database = scratch.0.join("hub.sqlite");
+    let cluster = pg::Cluster::start();
+    let database = cluster.database();
     let origin = "https://hub.example.com";
-    let mut storage = SqliteStorage::open(&database, origin).unwrap();
+    let mut storage = PgStorage::serve(&cluster.url(&database), origin, Limits::default()).unwrap();
     let first = [1; 16];
     let second = [2; 16];
     storage
@@ -634,27 +641,22 @@ fn challenge_limit_preserves_the_live_nonce_and_other_grants() {
         nonce = limits.issue(&mut hub, &first_body, 1, now).unwrap();
     }
 
-    let observer = rusqlite::Connection::open(&database).unwrap();
-    observer
-        .execute_batch(
-            "CREATE TRIGGER reject_challenge_write BEFORE INSERT ON challenges
-             BEGIN SELECT RAISE(ABORT, 'challenge write attempted'); END;",
-        )
-        .unwrap();
+    let mut observer = cluster.admin(&database);
+    reject(&mut observer, "INSERT OR UPDATE");
     assert_eq!(
         limits.issue(&mut hub, &first_body, 2, now),
         Err(hub::Error::Overloaded),
     );
     observer
-        .execute_batch("DROP TRIGGER reject_challenge_write")
+        .batch_execute("DROP TRIGGER reject ON challenges")
         .unwrap();
-    let saved: (Vec<u8>, i64) = observer
-        .query_row(
-            "SELECT nonce, expires FROM challenges WHERE grant_id = ?1",
-            [first],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+    let row = observer
+        .query_one(
+            "SELECT nonce, expires FROM challenges WHERE grant_id = $1",
+            &[&&first[..]],
         )
         .unwrap();
+    let saved: (Vec<u8>, i64) = (row.get(0), row.get(1));
     assert_eq!(saved, (nonce[3..].to_vec(), 1 + hub::CHALLENGE_TTL as i64));
     assert!(limits.issue(&mut hub, &second_body, 2, now).is_ok());
     assert_eq!(
@@ -678,10 +680,10 @@ fn a_failed_proof_spends_a_grant_token_without_writing() {
     use hub::storage::{Grant, Scope, Storage, Transaction};
     use newt_hub_protocol::client::{Body, Challenge, Request, Service};
 
-    let scratch = Scratch::new();
-    let database = scratch.0.join("hub.sqlite");
+    let cluster = pg::Cluster::start();
+    let database = cluster.database();
     let origin = "https://hub.example.com";
-    let mut storage = SqliteStorage::open(&database, origin).unwrap();
+    let mut storage = PgStorage::serve(&cluster.url(&database), origin, Limits::default()).unwrap();
     let collection = [5; 32];
     let grant = [6; 16];
     storage
@@ -705,13 +707,8 @@ fn a_failed_proof_spends_a_grant_token_without_writing() {
         reply = limits.issue(&mut hub, &body, 1, now).unwrap();
     }
 
-    let observer = rusqlite::Connection::open(&database).unwrap();
-    observer
-        .execute_batch(
-            "CREATE TRIGGER reject_challenge_delete BEFORE DELETE ON challenges
-         BEGIN SELECT RAISE(ABORT, 'challenge delete attempted'); END;",
-        )
-        .unwrap();
+    let mut observer = cluster.admin(&database);
+    reject(&mut observer, "DELETE");
 
     let mut buffer = [0; 192];
     let mut read = Body::new(&Request::RosterRead { after: None }, &mut buffer).unwrap();
@@ -746,13 +743,26 @@ fn a_failed_proof_spends_a_grant_token_without_writing() {
         Err(hub::Error::Overloaded),
     );
     let saved: Vec<u8> = observer
-        .query_row(
-            "SELECT nonce FROM challenges WHERE grant_id = ?1",
-            [grant],
-            |row| row.get(0),
+        .query_one(
+            "SELECT nonce FROM challenges WHERE grant_id = $1",
+            &[&&grant[..]],
         )
-        .unwrap();
+        .unwrap()
+        .get(0);
     assert_eq!(saved, reply[3..]);
+}
+
+/// Fail every `events` statement on `challenges`, so a test sees whether the
+/// Hub tried to write one.
+fn reject(admin: &mut postgres::Client, events: &str) {
+    admin
+        .batch_execute(&format!(
+            "CREATE FUNCTION reject() RETURNS trigger LANGUAGE plpgsql
+                 AS $$BEGIN RAISE EXCEPTION 'challenge write attempted'; END$$;
+             CREATE TRIGGER reject BEFORE {events} ON challenges
+                 FOR EACH ROW EXECUTE FUNCTION reject();"
+        ))
+        .unwrap();
 }
 
 #[test]
