@@ -21,8 +21,9 @@ use newt_hub_protocol::{
 };
 use newt_hub_server::{Config, DATABASE_URL, Deadlines, Instance, StartError, pg::OpenError};
 use support::{
-    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, pg::Database, provision, seal,
-    state,
+    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture,
+    pg::{Database, snapshot},
+    provision, seal, state,
 };
 
 const A: Id = [1; 16];
@@ -798,12 +799,16 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
         0,
         "retire must never initialize a database"
     );
+    // Each refusal rolls back: no row changes.
+    let before = snapshot(&mut database.admin());
     let bad_collection = run_control(&["retire", &"aa".repeat(32), &b_hex, control_path]);
     assert!(!bad_collection.status.success());
     assert!(String::from_utf8_lossy(&bad_collection.stderr).contains("unknown collection"));
+    assert_eq!(snapshot(&mut database.admin()), before);
     let bad_device = run_control(&["retire", &collection_hex, &"bb".repeat(16), control_path]);
     assert!(!bad_device.status.success());
     assert!(String::from_utf8_lossy(&bad_device.stderr).contains("unknown device"));
+    assert_eq!(snapshot(&mut database.admin()), before);
     let a_hex = hex(&A);
     let authority = run_control(&["retire", &collection_hex, &a_hex, control_path]);
     assert!(!authority.status.success());
@@ -811,6 +816,7 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
         String::from_utf8_lossy(&authority.stderr)
             .contains("refusing to retire the collection authority")
     );
+    assert_eq!(snapshot(&mut database.admin()), before);
 
     // Retire B inside the control fence; second run (uppercase hex) is idempotent.
     let first = run_control(&["retire", &collection_hex, &b_hex, control_path]);

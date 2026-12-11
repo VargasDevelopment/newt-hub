@@ -114,14 +114,12 @@ impl Config {
         let (mut certificate, mut private_key) = (None, None);
         let (mut control_directory, mut proxy_host, mut proxy_ip_header) = (None, None, None);
         while let Some(flag) = args.next() {
-            let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            let value = args
+                .next()
+                .ok_or_else(|| format!("{} needs a value", shown(&flag)))?;
             match flag.as_str() {
                 "--origin" => origin = Some(value),
-                "--bind" => {
-                    bind = value
-                        .parse()
-                        .map_err(|_| format!("--bind {value} is not ADDRESS:PORT"))?
-                }
+                "--bind" => bind = value.parse().map_err(|_| "--bind needs ADDRESS:PORT")?,
                 "--cert" => certificate = Some(value.into()),
                 "--key" => private_key = Some(value.into()),
                 "--max-records" => {
@@ -132,7 +130,7 @@ impl Config {
                 "--control-dir" => control_directory = Some(value.into()),
                 "--proxy-host" => proxy_host = Some(value),
                 "--proxy-ip-header" => proxy_ip_header = Some(value),
-                _ => return Err(format!("unknown flag {flag}")),
+                _ => return Err(format!("unknown flag {}", shown(&flag))),
             }
         }
         let trusted_proxy = match (proxy_host, proxy_ip_header) {
@@ -158,6 +156,22 @@ impl Config {
             trusted_proxy,
             log_device_key: None,
         })
+    }
+}
+
+/// A flag's name as a message may show it. An argument can be a connection
+/// string pasted in place of a flag or after `=`, so nothing else is shown.
+fn shown(flag: &str) -> &str {
+    let name = flag.split('=').next().unwrap_or_default();
+    match name.strip_prefix("--") {
+        Some(rest)
+            if rest
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'-') =>
+        {
+            name
+        }
+        _ => "an argument",
     }
 }
 

@@ -176,8 +176,8 @@ adds a second reader with a signed roster commit, which it prints as
 `successor`, and prints that reader's fields with the suffix `2`; each reader
 has its own grant, because a grant holds one live challenge. Every key
 is a public test value and the output repeats, so never use it for a real
-collection. It reads `HUB_DATABASE_URL`, refuses a database that is not
-empty, and is not part of the `newt-hub` binary.
+collection. It reads `HUB_DATABASE_URL`, refuses a database that already
+holds a collection, and is not part of the `newt-hub` binary.
 
 ```sh
 cargo run --locked -p newt-hub-server --example dev-seed -- \

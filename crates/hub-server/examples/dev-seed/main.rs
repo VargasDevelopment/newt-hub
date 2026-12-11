@@ -10,7 +10,11 @@ mod seed;
 
 use std::{fmt::Write, process::ExitCode};
 
-use newt_hub_protocol::hub::{Hub, valid_origin};
+use newt_hub_protocol::hub::{
+    Hub,
+    storage::{Storage, Transaction},
+    valid_origin,
+};
 use newt_hub_server::{
     database_from_env,
     pg::{Limits, PgStorage},
@@ -64,19 +68,23 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    // Seed only an empty database, so real data is never mixed with the
-    // synthetic collection. The instance lock keeps a Hub from starting on
-    // it while it is seeded.
-    let seeded = match PgStorage::open_existing(&database, Limits::default()) {
-        Ok(_) => Err("the database is not empty".to_owned()),
-        Err(_) => PgStorage::serve(&database, &origin, Limits::default())
-            .map_err(|error| format!("database: {error}")),
-    }
-    .and_then(|storage| {
-        let mut hub = Hub::new(&origin, storage, Counter(0))
-            .map_err(|_| "the origin is invalid".to_owned())?;
-        seed(&mut hub, &origin, readers)
-    });
+    // Seed only a database without collections, so real data is never mixed
+    // with the synthetic collection. The instance lock, held until the seed
+    // commits, keeps a Hub from serving it or another seed from starting.
+    let seeded = PgStorage::serve(&database, &origin, Limits::default())
+        .map_err(|error| format!("database: {error}"))
+        .and_then(
+            |mut storage| match storage.transaction(|tx| tx.collection_count()) {
+                Ok(0) => Ok(storage),
+                Ok(_) => Err("the database already holds a collection".to_owned()),
+                Err(_) => Err("database: could not count its collections".to_owned()),
+            },
+        )
+        .and_then(|storage| {
+            let mut hub = Hub::new(&origin, storage, Counter(0))
+                .map_err(|_| "the origin is invalid".to_owned())?;
+            seed(&mut hub, &origin, readers)
+        });
     match seeded {
         Ok(seeded) => {
             print(&origin, &seeded);

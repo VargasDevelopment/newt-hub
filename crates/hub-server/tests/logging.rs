@@ -375,6 +375,24 @@ fn database_failures_never_echo_the_connection_string() {
             assert!(!text.contains("canary-db-password"), "{text}");
         }
     }
+    // A connection string typed where a flag or its value belongs, as with
+    // the removed --db flag.
+    let pasted = format!("--db={UNREACHABLE}");
+    for args in [
+        &["--origin", ORIGIN, &pasted][..],
+        &["--origin", ORIGIN, &pasted, "x"],
+        &["--origin", ORIGIN, UNREACHABLE, "x"],
+        &["--bind", UNREACHABLE, "--origin", ORIGIN],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_newt-hub"))
+            .env(DATABASE_URL, UNREACHABLE)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{text}");
+        assert!(!text.contains("canary-db-password"), "{text}");
+    }
 }
 
 fn field<'a>(line: &'a str, key: &str) -> &'a str {

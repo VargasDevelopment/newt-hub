@@ -11,37 +11,11 @@ use newt_hub_protocol::hub::{
     storage::{Storage, Transaction},
 };
 use newt_hub_server::pg::{Fault, Limits, OpenError, PgStorage, SCHEMA_VERSION};
-use postgres::Client;
 
-use crate::{COLLECTION, ORIGIN, open, record, serve, support::pg::Cluster};
-
-/// Every table's rows in a stable text form, to show a refusal changed
-/// nothing.
-fn snapshot(client: &mut Client) -> Vec<String> {
-    let tables: Vec<String> = client
-        .query(
-            "SELECT format('%I.%I', nspname, relname) FROM pg_class c
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE nspname NOT IN ('pg_catalog', 'information_schema') AND relkind = 'r'
-             ORDER BY 1",
-            &[],
-        )
-        .unwrap()
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    let mut lines = Vec::new();
-    for table in tables {
-        for row in client
-            .query(&format!("SELECT t::text FROM {table} t ORDER BY 1"), &[])
-            .unwrap()
-        {
-            lines.push(format!("{table} {}", row.get::<_, String>(0)));
-        }
-        lines.push(table);
-    }
-    lines
-}
+use crate::{
+    COLLECTION, ORIGIN, open, record, serve,
+    support::pg::{Cluster, snapshot},
+};
 
 /// Whether an open refused a database for the expected reason.
 type Refusal = fn(&OpenError) -> bool;

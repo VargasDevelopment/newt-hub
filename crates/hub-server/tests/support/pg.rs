@@ -173,6 +173,34 @@ impl Cluster {
     }
 }
 
+/// Every table's rows in a stable text form, to show a refusal changed
+/// nothing.
+pub fn snapshot(client: &mut Client) -> Vec<String> {
+    let tables: Vec<String> = client
+        .query(
+            "SELECT format('%I.%I', nspname, relname) FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE nspname NOT IN ('pg_catalog', 'information_schema') AND relkind = 'r'
+             ORDER BY 1",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let mut lines = Vec::new();
+    for table in tables {
+        for row in client
+            .query(&format!("SELECT t::text FROM {table} t ORDER BY 1"), &[])
+            .unwrap()
+        {
+            lines.push(format!("{table} {}", row.get::<_, String>(0)));
+        }
+        lines.push(table);
+    }
+    lines
+}
+
 /// A private cluster with one empty Hub database.
 pub struct Database {
     pub cluster: Cluster,

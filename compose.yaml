@@ -7,7 +7,9 @@ services:
       POSTGRES_DB: hub
       POSTGRES_PASSWORD: ${HUB_DB_PASSWORD:?set the database password}
     healthcheck:
-      test: ["CMD", "pg_isready", "--username=hub", "--dbname=hub"]
+      # Over TCP: on a new volume the image first runs a socket-only server
+      # while it initializes, which a socket check would report ready.
+      test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=hub", "--dbname=hub"]
       interval: 2s
       timeout: 5s
       retries: 30
