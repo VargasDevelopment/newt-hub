@@ -526,6 +526,27 @@ fn a_second_instance_waits_for_the_first_to_release_the_database() {
     patient.join().unwrap().unwrap();
 }
 
+// add-a-newt runs beside a serving Hub, so it never initializes a database,
+// and a setup file names its origin, so it is never issued for another Hub's
+// database.
+#[test]
+fn a_setup_file_needs_a_database_bound_to_its_origin() {
+    let dir = Scratch::new();
+    let database = Database::new();
+    let config = config(
+        &dir.0,
+        &database,
+        ("https://hub.readnewt.com", "hub.readnewt.com"),
+    );
+    let setup = dir.0.join("newt-sync.txt");
+    assert!(newt_hub_server::add_a_newt(&config, &setup).is_err());
+    assert_eq!(database.tables(), 0);
+    newt_hub_server::migrate(&config.database, HUB_A.0).unwrap();
+    let refused = newt_hub_server::add_a_newt(&config, &setup).unwrap_err();
+    assert!(refused.contains("belongs to"), "{refused}");
+    assert!(!setup.exists());
+}
+
 #[test]
 fn official_setup_file_names_the_ca_profile_instead_of_the_private_listener_pin() {
     let dir = Scratch::new();
@@ -535,10 +556,7 @@ fn official_setup_file_names_the_ca_profile_instead_of_the_private_listener_pin(
         &database,
         ("https://hub.readnewt.com", "hub.readnewt.com"),
     );
-    // add-a-newt never initializes a database.
     let setup = dir.0.join("newt-sync.txt");
-    assert!(newt_hub_server::add_a_newt(&config, &setup).is_err());
-    assert_eq!(database.tables(), 0);
     newt_hub_server::migrate(&config.database, &config.origin).unwrap();
     newt_hub_server::add_a_newt(&config, &setup).unwrap();
     let text = std::fs::read_to_string(setup).unwrap();
@@ -566,14 +584,6 @@ fn a_first_file_claims_one_empty_collection_across_concurrent_https_requests() {
         0o600
     );
     assert!(newt_hub_server::add_a_newt(&config, &setup).is_err());
-    // A setup file names its origin, so it is never issued for another Hub's
-    // database.
-    let other = Config {
-        origin: "https://hub.readnewt.com".into(),
-        ..config.clone()
-    };
-    let refused = newt_hub_server::add_a_newt(&other, &dir.0.join("other.txt")).unwrap_err();
-    assert!(refused.contains("belongs to"), "{refused}");
     let text = std::fs::read_to_string(&setup).unwrap();
     let lines = text.lines().collect::<Vec<_>>();
     assert_eq!(&lines[..3], &["newt-sync 1", "first", HUB_A.0]);

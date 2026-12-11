@@ -245,8 +245,8 @@ def check_runtime_image(image: str) -> None:
 def check_entrypoint_signals(image: str) -> None:
     """As PID 1, the entrypoint must stop its Hub on SIGTERM and pass on its exit status.
 
-    A PID 1 without a handler ignores SIGTERM, so a stop would wait for the kill.
-    A stub with no handler stands in for the Hub, which also has none.
+    A PID 1 without a handler ignores SIGTERM, so a stop would wait for the kill
+    (exit 137). A stub with no handler stands in for the Hub, which has none.
     """
     environment = [
         f"--env={name}={value}" for name, value in (
@@ -257,7 +257,12 @@ def check_entrypoint_signals(image: str) -> None:
     ]
     with tempfile.TemporaryDirectory(prefix="newt-hub-stub-") as name:
         stub = Path(name) / "newt-hub"
-        stub.write_text("#!/bin/sh\n[ -n \"$STUB_EXIT\" ] && exit \"$STUB_EXIT\"\nexec sleep infinity\n")
+        stub.write_text(
+            "#!/bin/sh\n"
+            "[ -n \"$STUB_EXIT\" ] && exit \"$STUB_EXIT\"\n"
+            "touch /run/hub/stub-ready\n"
+            "exec sleep infinity\n"
+        )
         stub.chmod(0o755)
         base = ["docker", "run", "--network", "none", "--tmpfs", "/data",
                 "-v", f"{stub}:/usr/local/bin/newt-hub:ro", *environment]
@@ -266,15 +271,18 @@ def check_entrypoint_signals(image: str) -> None:
             raise GateFailure(f"entrypoint exited {failed.returncode}, not the Hub's 3:\n{failed.stdout}")
         container = capture(*base, "--detach", image).stdout.strip()
         try:
-            time.sleep(2)
-            started = time.monotonic()
-            capture("docker", "stop", "--time", "20", container)
-            elapsed = time.monotonic() - started
+            for _ in range(100):
+                if capture("docker", "exec", container, "test", "-e", "/run/hub/stub-ready").returncode == 0:
+                    break
+                time.sleep(0.1)
+            else:
+                raise GateFailure("the stub Hub never started")
+            capture("docker", "stop", "--time", "10", container)
             status = capture("docker", "inspect", "--format", "{{.State.ExitCode}}", container).stdout.strip()
         finally:
             capture("docker", "rm", "--force", container)
-    if elapsed > 10 or status != "0":
-        raise GateFailure(f"entrypoint took {elapsed:.1f}s to stop and exited {status}")
+    if status != "0":
+        raise GateFailure(f"entrypoint exited {status} on SIGTERM, not 0")
     print(f"PASS: {image} entrypoint stops its Hub on SIGTERM and passes on its exit status", flush=True)
 
 
