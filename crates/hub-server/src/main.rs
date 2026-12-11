@@ -98,9 +98,18 @@ fn main() -> ExitCode {
             eprintln!("usage: newt-hub control COMMAND DIRECTORY");
             return ExitCode::from(2);
         };
-        return match newt_hub_server::control(directory.as_ref(), &command) {
-            Ok(mode) => {
-                println!("{mode}");
+        let status = if command == "status" {
+            newt_hub_server::control_status(directory.as_ref()).map(|(mode, pairing_paused)| {
+                let pairing = if pairing_paused { "paused" } else { "enabled" };
+                eprintln!("pairing control: {pairing}");
+                mode
+            })
+        } else {
+            newt_hub_server::control(directory.as_ref(), &command)
+        };
+        return match status {
+            Ok(status) => {
+                println!("{status}");
                 ExitCode::SUCCESS
             }
             Err(error) => {

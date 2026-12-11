@@ -92,8 +92,8 @@ mode:
 
 | Mode | Effect |
 |---|---|
-| `open` | Sync, setup files and enrollment all work. |
-| `sync-only` | Existing readers sync and reconcile. New setup and pairing are paused. |
+| `open` | Sync and new collection enrollment work. Existing collections can pair unless pairing is paused. |
+| `sync-only` | Existing readers sync and reconcile. Existing collections can pair unless pairing is paused. New collection enrollment is paused. |
 | `closed` | Service requests get HTTP 503 and log a `fenced` event. File-free enrollment gets its own paused answer (below). |
 
 A missing, unreadable or invalid mode reads as `closed`, so a new control
@@ -119,6 +119,8 @@ docker compose exec hub newt-hub control pause-enrollment /data/control
 docker compose exec hub newt-hub control suspend-sync /data/control
 docker compose exec hub newt-hub control resume-sync /data/control
 docker compose exec hub newt-hub control open /data/control
+docker compose exec hub newt-hub control pause-pairing /data/control
+docker compose exec hub newt-hub control resume-pairing /data/control
 ```
 
 `pause-enrollment` moves `open` to `sync-only` and leaves `closed` closed.
@@ -126,15 +128,34 @@ docker compose exec hub newt-hub control open /data/control
 `open` to `open`. After a change, check `status` and confirm that a request
 gets the expected answer.
 
+`pause-pairing` blocks opening or redeeming a pairing code and joining with
+an existing setup file. Readers that already redeemed a code or submitted a
+setup file can still finish before the attempt expires. Attempts last up to
+10 minutes. Either reader can cancel the attempt. `suspend-sync` blocks all
+pairing traffic while the Hub is closed. Existing readers can sync and remove
+devices while pairing alone is paused.
+
+The pause persists across mode changes and restarts. `resume-pairing` clears
+the pause. The Hub must still be in `open` or `sync-only` to pair, and restored
+snapshots stay closed. `status` waits for exclusive maintenance commands,
+then prints the mode on stdout and the independent latch state on stderr.
+
+Older builds paused pairing in `sync-only`. After upgrading, an existing
+`sync-only` Hub allows pairing unless this latch is set. To keep pairing
+paused throughout an upgrade, suspend sync before replacing the old build.
+On the new build run `pause-pairing` before `resume-sync`.
+
 ## Enrollment and capacity
 
 `newt-hub add-a-newt` issues a setup file for a reader
 ([README](../README.md#run-with-docker-compose)). With a control directory,
 add `--control-dir /data/control` to that command so it honors the mode; it
-then needs `open`. The file is a credential that expires after 10 minutes.
-Copy it straight to the reader's card and delete every other copy. A new file
-replaces any earlier unused one, and the command refuses while a pairing is
-in progress.
+then needs `open`. In `sync-only`, a reader can use an unexpired join file
+issued earlier. While pairing is paused, issuance in `open` still works.
+The reader can join if pairing resumes before the file expires. The file is
+a credential that expires after 10 minutes. Copy it straight to the reader's
+card and delete every other copy. A new file replaces any earlier unused one,
+and the command refuses while a pairing is in progress.
 
 File-free enrollment is off by default. Set `HUB_ENROLLMENT_CAPACITY` in the
 server's environment (with Compose, in the [override](#compose-override)) to
@@ -142,9 +163,8 @@ the number of collections the Hub may hold (`0` admits no new ones) and
 recreate the container (`docker compose up -d`). Remove it to turn enrollment off again. The count includes retired
 collections. While enrollment is off, full, paused or `closed`, the endpoint
 answers HTTP 503 with CBOR `[1]` (full) or `[2]` (off or paused).
-`pause-enrollment` also pauses pairing codes; a reader can still cancel its
-own pending pairing. Before you enable it on a Hub that anyone on the internet can reach,
-put a request rate limit in front of `/v1/`.
+Before you enable file-free enrollment on an internet-facing Hub, put a
+request rate limit in front of `/v1/`.
 
 `--max-records` (default 4,096; with Compose, set it in the
 [override](#compose-override)) caps the live records in each collection.

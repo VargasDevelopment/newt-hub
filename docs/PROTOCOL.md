@@ -531,7 +531,8 @@ is exhausted, irrespective of the submitted code. The budget permits bursts
 of 3 per client IP (IPv6 /64) and 8 globally, with one attempt restored every
 15 and 5 seconds respectively. A single serving process owns both budgets.
 Use the verified proxy's client address when available, otherwise the TCP
-peer. Open and redeem honor the existing enrollment pause.
+peer. Open, redeem and setup join honor the Hub's independent
+[pairing pause](HUB-OPERATIONS.md#operator-controls).
 
 SQLite v8 combines the rendezvous table with Merkle inventory and manifest
 storage. Startup migrates production v6 and pairing-only v7 in one transaction,

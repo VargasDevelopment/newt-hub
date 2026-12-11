@@ -11,7 +11,7 @@ mod setup;
 pub mod sqlite;
 
 pub use config::{Config, Deadlines, LogDeviceKey, USAGE};
-pub use control::{control, retire, retire_collection};
+pub use control::{control, control_status, retire, retire_collection};
 pub use serve::{Instance, StartError};
 pub use setup::add_a_newt;
 

@@ -3,8 +3,10 @@
 1. Rehearse on a disposable synthetic volume with the exact candidate and
    retained v6 binaries. Confirm both primary and promoted readers can read
    their saved positions through the v6 binary after downgrade.
-2. Pause enrollment and let outstanding pairing attempts expire. Run
-   `newt-hub control suspend-sync /data/control` and verify mode is `closed`.
+2. Run `newt-hub control pause-enrollment /data/control` and
+   `newt-hub control pause-pairing /data/control`. Let outstanding pairing
+   attempts expire. Run `newt-hub control suspend-sync /data/control` and
+   verify mode is `closed`.
    With Compose, run control commands through `docker compose exec hub`; they
    need [operator controls](../docs/HUB-OPERATIONS.md#operator-controls).
    Take a [backup](../docs/HUB-OPERATIONS.md#backups) and check it. Then stop
@@ -47,5 +49,6 @@
    the SQLite version and integrity and confirm the Hub starts in `closed`
    mode. Then run `newt-hub control resume-sync /data/control` and verify
    signed sync and backups before reopening enrollment. Existing device
-   grants and records survive. Readers must open a fresh pairing code after
-   upgrading to v8 again.
+   grants and records survive. After upgrading again to a build with
+   `pause-pairing`, run `newt-hub control resume-pairing /data/control` when
+   ready to allow pairing. Readers must open a fresh pairing code.

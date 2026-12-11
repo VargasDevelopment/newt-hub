@@ -17,7 +17,9 @@ firmware it supports.
 1. Take and verify an [encrypted backup](HUB-OPERATIONS.md#backups).
 2. Read the target release's wire version, crypto suite, schema version and
    rollback floor. Confirm the readers support the target and plan the rollback
-   before the new build migrates the database.
+   before the new build migrates the database. Check the
+   [operator controls](HUB-OPERATIONS.md#operator-controls) before upgrading
+   a Hub that relies on `sync-only` to keep pairing paused.
 3. Once tagged images are available, set `HUB_IMAGE` in your Compose
    `.env` to the versioned tag or pinned digest from the GitHub Release.
    With the [Compose setup](../README.md#run-with-docker-compose), run
@@ -60,7 +62,7 @@ new enrollments.
      image once, checks the binary version and OCI version, revision and
      source labels, runs `tools/test-backup.sh` in the image, and exports the
      tested image as an artifact.
-   - `controls` runs the full mutation suite (113 controls, all must pass).
+   - `controls` runs the full mutation suite.
    - `publish` is the sole job with `packages: write`. It verifies the
      artifact SHA-256 and loaded image identity, then checks that the GHCR tag
      is absent. It pushes one tag to `ghcr.io/vargasdevelopment/newt-hub`
