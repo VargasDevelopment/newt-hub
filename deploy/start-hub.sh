@@ -34,7 +34,13 @@ printf '%s\n' "$HUB_TLS_CERT_PEM" > /run/hub/cert.pem
 printf '%s\n' "$HUB_TLS_KEY_PEM" > /run/hub/key.pem
 unset HUB_TLS_CERT_PEM HUB_TLS_KEY_PEM
 
-exec newt-hub --origin "$HUB_ORIGIN" --bind '[::]:8443' \
+newt-hub --origin "$HUB_ORIGIN" --bind '[::]:8443' \
     --cert /run/hub/cert.pem --key /run/hub/key.pem \
     --control-dir /data/control --proxy-host "$HUB_TUNNEL_HOST" \
-    --proxy-ip-header CF-Connecting-IP --max-records "${HUB_MAX_RECORDS-4096}"
+    --proxy-ip-header CF-Connecting-IP --max-records "${HUB_MAX_RECORDS-4096}" &
+hub_pid=$!
+# newt-hub has no signal handler, and as PID 1 it would ignore SIGTERM until
+# the stop timeout kills it. A prompt stop lets a replacement take the
+# database sooner.
+trap 'kill "$hub_pid" 2>/dev/null || true; wait "$hub_pid" || true; exit 0' TERM INT
+wait "$hub_pid"

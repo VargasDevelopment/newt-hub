@@ -56,6 +56,9 @@ The server and its tools read the database from `HUB_DATABASE_URL`, as
 `postgres://USER:PASSWORD@HOST:PORT/DATABASE` or `key=value` pairs. Never pass
 it as an argument, which other local users can read. No message repeats it.
 
+The Hub connects without TLS, so reach the database only over a private
+network, such as Compose's internal `db` network.
+
 The first start creates the schema in an empty database and binds it to the
 origin. A newer build migrates the schema forward when it starts. One Hub
 serves a database: another start waits up to 60 seconds for it to stop, so a
