@@ -70,6 +70,12 @@ class ProductionViolations(unittest.TestCase):
         violations = check.production_violations(tree(PROTOCOL_LINE.format("client-crypto"), "hpke v0.15.1|aes,x25519"))
         self.assertEqual(violations, ["test-only package hpke is in the production graph"])
 
+    def test_sqlite_is_reported(self) -> None:
+        violations = check.production_violations(
+            tree(PROTOCOL_LINE.format("client-crypto"), "rusqlite v0.41.1|bundled", "libsqlite3-sys v0.39.1|bundled"))
+        self.assertEqual(violations, ["SQLite package rusqlite is in the production graph",
+                                      "SQLite package libsqlite3-sys is in the production graph"])
+
     def test_a_tree_without_the_protocol_fails_closed(self) -> None:
         self.assertEqual(check.production_violations(""), ["newt-hub-protocol is missing from the production graph"])
 

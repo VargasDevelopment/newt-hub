@@ -555,7 +555,8 @@ Use the [release guide](RELEASING.md#upgrade-and-rollback) for tagged images.
 If you build from source, check out the reviewed commit and run
 `docker compose up -d --build`. Builds that stored data in SQLite
 (`/data/hub.sqlite`) can't be updated in place: this build doesn't read
-SQLite and would start with an empty database. A newer build migrates the
+SQLite and would start with an empty database. [Move the
+database](#move-a-sqlite-hub-to-postgresql) first. A newer build migrates the
 database forward when it starts; with [split roles](#storage), stop the old
 Hub and run `newt-hub migrate` as the owner first. The `schema_migrations`
 table lists the applied migrations.
@@ -641,6 +642,54 @@ pinned 17.11 image.
    in `"$upgrade_dir"`. Keep the old volume until verification succeeds.
    To roll back before resuming traffic, stop the services and switch back
    to the original Compose configuration and volume.
+
+### Move a SQLite Hub to PostgreSQL
+
+`newt-hub-migrate` copies a SQLite Hub database (schema version 8, from the
+last build that stored data in SQLite) into an empty PostgreSQL 17 database,
+and back for a rollback. It isn't in the container image. Build it with
+`cargo build --release --locked -p newt-hub-migrate`.
+
+1. Wait until no pairing or cutover is in progress, then stop the SQLite Hub
+   cleanly. The tool refuses a file with commits in a `-wal` or `-journal`
+   file, a schema other than version 8's, a live pairing, an open cutover,
+   staged records or a fenced collection.
+2. Check the file. This changes nothing:
+   `newt-hub-migrate preflight --sqlite /data/hub.sqlite --control-dir /data/control --origin https://hub.example.com`
+3. Copy it into a new, empty database:
+
+   ```sh
+   HUB_DATABASE_URL=postgres://hub_owner:...@db.example.com/hub \
+     newt-hub-migrate copy --sqlite /data/hub.sqlite --control-dir /data/control \
+       --origin https://hub.example.com --manifest-out manifest.json
+   ```
+
+4. Run `verify` with the same flags, without `--manifest-out`, then start
+   the PostgreSQL Hub.
+
+`--control-dir` is the SQLite Hub's control directory. A restored snapshot
+the SQLite build latched closed, with `restored-closed` in that directory or
+a `.restored-closed` file beside the database, is refused: PostgreSQL keeps
+that latch in the database, and a copy can't carry it.
+
+`copy` commits only when PostgreSQL holds the same rows as SQLite and every
+collection's roster chain and wraps verify. Otherwise the database stays
+empty. If the commit, or a check after it, fails, the error says that
+PostgreSQL may hold the copy: run `verify`, and copy again only into a new
+empty database. Each command prints a manifest: every table's row count and
+the SHA-256 of its rows in one encoding for both stores. `copy` and `reverse`
+hold the instance lock, so no Hub serves the database while they run. The
+connection string comes only from the variable that `--postgres-url-env`
+names (default `HUB_DATABASE_URL`).
+
+To roll back, stop the PostgreSQL Hub and write its state to a new SQLite
+file for the SQLite build to serve:
+`newt-hub-migrate reverse --sqlite-out /data/hub-rollback.sqlite --origin https://hub.example.com`.
+`reverse` never replaces a file or writes beside a stale `-wal`, `-shm` or
+`-journal` file, and refuses a database a restore latched closed. It holds
+the write lock until the file appears, so `retire` can't change the
+database meanwhile. `newt-hub-migrate digest` prints the manifest of either
+store.
 
 ## Health checks and logs
 

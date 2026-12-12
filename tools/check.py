@@ -65,6 +65,9 @@ STD_ERROR = "can't find crate for `std`"
 PRODUCTION_FEATURES = frozenset({"default", "client-crypto", "host-verify"})
 SERVER_FEATURES = frozenset({"default"})
 TEST_ONLY_PACKAGES = frozenset({"hpke"})
+# Only the newt-hub-migrate tool links SQLite; the server never does.
+SQLITE_PACKAGES = frozenset({"rusqlite", "libsqlite3-sys"})
+SERVER_SQLITE_DEPENDENCY = 'rusqlite = { version = "=0.41.1", features = ["bundled"] }'
 SERVER_PROTOCOL_FEATURES = 'features = ["client-crypto", "host-verify"]'
 
 CONTROL_SCRIPTS = ("tools/setup-controls.py", "tools/test-enrollment-controls.py")
@@ -316,6 +319,8 @@ def production_violations(tree: str) -> list[str]:
         name = package.split(" ", 1)[0]
         if name in TEST_ONLY_PACKAGES:
             violations.append(f"test-only package {name} is in the production graph")
+        if name in SQLITE_PACKAGES:
+            violations.append(f"SQLite package {name} is in the production graph")
         if name == SERVER:
             violations += [
                 f"{SERVER} feature {feature} is enabled in production"
@@ -334,10 +339,10 @@ def production_violations(tree: str) -> list[str]:
     return violations
 
 
-def server_production_tree(workspace: Path) -> str:
+def server_production_tree(workspace: Path, locked: tuple[str, ...] = LOCKED) -> str:
     # Normal edges only: dev-dependencies and their features never ship.
     result = capture(
-        *CARGO, "tree", *LOCKED, "-p", SERVER, "-e", "normal",
+        *CARGO, "tree", *locked, "-p", SERVER, "-e", "normal",
         "--prefix", "none", "--format", "{p}|{f}", cwd=workspace,
     )
     if result.returncode != 0:
@@ -369,6 +374,23 @@ def production_features_control() -> None:
     if violations != expected:
         raise GateFailure(f"production feature guard missed an injected test-faults feature: {violations}")
     print("PASS: production feature guard detected injected server and protocol test-faults features", flush=True)
+
+
+def sqlite_isolation_control() -> None:
+    """Prove the guard notices SQLite reaching the server: the migration
+    tool's own pin, added to the server's dependencies."""
+    with workspace_copy() as copy:
+        manifest = copy / "crates/hub-server/Cargo.toml"
+        text = manifest.read_text()
+        if text.count("\n[dependencies]\n") != 1:
+            raise GateFailure("control no longer targets the server's dependencies")
+        manifest.write_text(text.replace("\n[dependencies]\n", f"\n[dependencies]\n{SERVER_SQLITE_DEPENDENCY}\n"))
+        # The copy's lock gains the edge; every package is already pinned.
+        violations = production_violations(server_production_tree(copy, ("--offline",)))
+    expected = [f"SQLite package {name} is in the production graph" for name in ("rusqlite", "libsqlite3-sys")]
+    if violations != expected:
+        raise GateFailure(f"production graph guard missed an injected rusqlite: {violations}")
+    print("PASS: production graph guard detected an injected rusqlite", flush=True)
 
 
 # Embedded no_std / allocator-free build
@@ -466,6 +488,7 @@ def quick() -> None:
     embedded_controls()
     check_production_features()
     production_features_control()
+    sqlite_isolation_control()
 
 
 def tests() -> None:

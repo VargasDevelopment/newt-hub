@@ -44,18 +44,37 @@ pub(super) fn run<T>(
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
         .start();
-    let mut tx = match tx {
-        Ok(tx) => PgTx {
-            tx,
-            statements,
-            failed: None,
-            unsaved: BTreeMap::new(),
-            staged: None,
-        },
+    match tx {
+        Ok(tx) => complete(tx, statements, fault, operation),
         Err(error) => {
             *fault = Some(classify(&error));
-            return Err(Error::Storage);
+            Err(Error::Storage)
         }
+    }
+}
+
+/// Run `operation` as a savepoint of the caller's open transaction, which a
+/// failure poisons like any other: the caller can then only roll back.
+pub(super) fn within<T>(
+    outer: &mut postgres::Transaction<'_>,
+    operation: impl FnOnce(&mut PgTx<'_>) -> Result<T>,
+) -> Result<T> {
+    let tx = outer.transaction().map_err(|_| Error::Storage)?;
+    complete(tx, &mut HashMap::new(), &mut None, operation)
+}
+
+fn complete<T>(
+    tx: postgres::Transaction<'_>,
+    statements: &mut HashMap<&'static str, Statement>,
+    fault: &mut Option<Fault>,
+    operation: impl FnOnce(&mut PgTx<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut tx = PgTx {
+        tx,
+        statements,
+        failed: None,
+        unsaved: BTreeMap::new(),
+        staged: None,
     };
     let result = tx
         .lock()

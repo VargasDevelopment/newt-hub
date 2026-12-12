@@ -1,0 +1,21 @@
+[package]
+name = "newt-hub-migrate"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.93.1"
+description = "One-time SQLite to PostgreSQL move of a Newt Hub database, and its reverse"
+
+[[bin]]
+name = "newt-hub-migrate"
+path = "src/main.rs"
+
+[dependencies]
+newt-hub-protocol = { path = "../hub-protocol", features = ["client-crypto", "host-verify"] }
+newt-hub-server = { path = "../hub-server" }
+postgres = { version = "=0.19.15", default-features = false }
+# Only this temporary tool links SQLite; the newt-hub server never does.
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+
+[dev-dependencies]
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }

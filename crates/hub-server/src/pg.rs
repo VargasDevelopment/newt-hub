@@ -132,6 +132,8 @@ pub enum OpenError {
     /// The catalog differs from the one the migrations create, at the
     /// first differing line.
     Fingerprint(String),
+    /// A Hub database where an empty one is required; left unchanged.
+    NotEmpty,
     /// A Hub database for another origin. Challenges, grants and receipts
     /// are bound to the origin they were issued under.
     Origin(String),
@@ -159,6 +161,7 @@ impl fmt::Display for OpenError {
                 (None, None) => write!(f, "{error}"),
             },
             Self::Foreign => f.write_str("not an empty or Newt Hub database; left unchanged"),
+            Self::NotEmpty => f.write_str("the database is not empty; left unchanged"),
             Self::SchemaVersion(version) => write!(
                 f,
                 "database schema version {version} is not the current version ({SCHEMA_VERSION}); left unchanged"
@@ -344,6 +347,46 @@ impl Storage for PgStorage {
         }
         result
     }
+}
+
+/// A session for an offline tool, such as the storage migration, with the
+/// Hub's session settings and checks. With `instance`, it holds
+/// [`INSTANCE_KEY`], so no Hub serves the database meanwhile.
+pub fn connect_tool(
+    database: &Config,
+    limits: Limits,
+    instance: bool,
+) -> std::result::Result<Client, OpenError> {
+    connect(&config(database, limits), instance)
+}
+
+/// Inside the caller's transaction, under the write lock: initialize an empty
+/// database for `origin` with every migration and the startup checks, and
+/// refuse any other. Nothing is committed.
+pub fn initialize(
+    tx: &mut postgres::Transaction<'_>,
+    origin: &str,
+) -> std::result::Result<(), OpenError> {
+    schema::initialize(tx, origin)
+}
+
+/// Inside the caller's transaction, under the write lock: the startup checks
+/// of [`PgStorage::open_existing`], and the origin when `expected` names one,
+/// changing nothing. Returns the stored origin.
+pub fn check_existing(
+    tx: &mut postgres::Transaction<'_>,
+    expected: Option<&str>,
+) -> std::result::Result<String, OpenError> {
+    schema::check(tx, expected, Startup::Existing).map(|inspection| inspection.origin)
+}
+
+/// Run Hub storage calls, such as the core's audit, as a savepoint of the
+/// caller's transaction.
+pub fn within<T>(
+    tx: &mut postgres::Transaction<'_>,
+    operation: impl FnOnce(&mut PgTx<'_>) -> Result<T>,
+) -> Result<T> {
+    tx::within(tx, operation)
 }
 
 /// The connect timeout bounds reaching the server, keepalives and the TCP user

@@ -1,4 +1,5 @@
-"""Prove the private onboarding tests notice missing protocol guards."""
+"""Prove the private onboarding tests notice missing protocol guards, and the
+migration and backup tools' tests their missing checks."""
 
 import os
 from pathlib import Path
@@ -409,6 +410,33 @@ SERVER_CONTROLS = (
      "if expected.is_some_and(|expected| expected != origin) {", "if false {", PG_REFUSED),
 )
 
+MIGRATE = "crates/hub-migrate/src/commands.rs"
+MIGRATE_CONTROLS = (
+    ("--lib", MIGRATE, "    expected.require_equal(&Manifest::of(&copied)?)?;\n", "",
+     "commands::tests::a_copy_that_differs_from_its_source_rolls_back"),
+    ("--test=migrate", MIGRATE, "    store::audit(tx, &copied, Some(max_records))",
+     "    Ok(Vec::new())", "a_refused_copy_leaves_postgresql_unchanged"),
+    ("--test=migrate", MIGRATE, "    expected.require_equal(&Manifest::of(&dump)?)?;", "",
+     "verify_finds_one_changed_byte_in_any_table"),
+    ("--test=migrate", "crates/hub-migrate/src/sqlite.rs",
+     "Ok(_) => return Err(Error::Journal(sidecar)),", "Ok(_) => {}",
+     "preflight_refuses_a_database_it_cannot_move"),
+    ("--test=migrate", MIGRATE, 'if !dump.rows("cutovers").is_empty() {', "if false {",
+     "preflight_refuses_a_database_it_cannot_move"),
+    ("--test=migrate", MIGRATE, "return Err(Error::Restored(marker));", "drop(marker);",
+     "preflight_refuses_a_database_it_cannot_move"),
+    ("--test=migrate", "crates/hub-migrate/src/sqlite.rs",
+     "if schema(&connection)? != schema(&pinned)? {", "if false {",
+     "preflight_refuses_a_database_it_cannot_move"),
+    ("--test=migrate", "crates/hub-protocol/src/hub/audit.rs",
+     "        head.verify_wrap(issuing, &recipient, &wrap)\n"
+     "            .map_err(|_| AuditError::Wrap(recipient))?;\n",
+     "        let _ = (issuing, wrap);\n", "a_refused_copy_leaves_postgresql_unchanged"),
+    ("--test=migrate", "crates/hub-migrate/src/files.rs",
+     "        .chain(SIDECARS.map(|suffix| suffixed(path, suffix)))\n", "",
+     "reverse_never_replaces_a_file"),
+)
+
 
 def cargo_env():
     env = dict(os.environ)
@@ -444,7 +472,7 @@ def check(work, test_binary, source_path, guard, replacement, test):
         path.write_text(original)
 
 
-def check_server(work, target_arg, source_path, guard, replacement, test):
+def check_server(work, target_arg, source_path, guard, replacement, test, package="newt-hub-server"):
     path = work / source_path
     original = path.read_text()
     if original.count(guard) != 1:
@@ -452,7 +480,7 @@ def check_server(work, target_arg, source_path, guard, replacement, test):
     path.write_text(original.replace(guard, replacement))
     try:
         command = [
-            "cargo", "test", "--offline", "--locked", "-p", "newt-hub-server",
+            "cargo", "test", "--offline", "--locked", "-p", package,
             target_arg, test, "--", "--exact",
         ]
         result = subprocess.run(
@@ -499,11 +527,11 @@ def check_backup_controls(work):
 
 
 def main():
-    # A control passes when its test fails, so the server's tests, which all
-    # run on PostgreSQL, must pass unchanged first: a missing binary or broken
-    # fixture fails them all.
+    # A control passes when its test fails, so the server's and the migration
+    # tool's tests, which all run on PostgreSQL, must pass unchanged first: a
+    # missing binary or broken fixture fails them all.
     baseline = subprocess.run(
-        ["cargo", "test", "--offline", "--locked", "-p", "newt-hub-server"],
+        ["cargo", "test", "--offline", "--locked", "-p", "newt-hub-server", "-p", "newt-hub-migrate"],
         cwd=ROOT, env=cargo_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     if baseline.returncode != 0:
@@ -521,6 +549,8 @@ def main():
             check(work, *control)
         for control in SERVER_CONTROLS:
             check_server(work, *control)
+        for control in MIGRATE_CONTROLS:
+            check_server(work, *control, package="newt-hub-migrate")
         check_backup_controls(work)
 
 

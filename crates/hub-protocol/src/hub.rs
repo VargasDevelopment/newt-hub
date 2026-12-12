@@ -1,5 +1,6 @@
 //! Transport-independent Hub core: routes POST bodies with origin, time, storage, and entropy.
 
+mod audit;
 pub mod client;
 mod cutover;
 mod merkle;
@@ -23,6 +24,7 @@ use crate::{
 };
 
 pub use crate::client::{Hash, Id, Operation};
+pub use audit::{Audit, AuditError, audit};
 pub use cutover::RetireError;
 use request::{Request, Signed};
 use roster_cache::RosterCache;
