@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hub-protocol", "crates/hub-server"]
+members = ["crates/hub-migrate", "crates/hub-protocol", "crates/hub-server"]
 resolver = "3"
 
 # Debug builds keep this workspace's own checks but optimize dependencies:

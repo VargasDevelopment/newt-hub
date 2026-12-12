@@ -65,6 +65,9 @@ STD_ERROR = "can't find crate for `std`"
 PRODUCTION_FEATURES = frozenset({"default", "client-crypto", "host-verify"})
 SERVER_FEATURES = frozenset({"default"})
 TEST_ONLY_PACKAGES = frozenset({"hpke"})
+# Only the newt-hub-migrate tool links SQLite; the server never does.
+SQLITE_PACKAGES = frozenset({"rusqlite", "libsqlite3-sys"})
+SERVER_SQLITE_DEPENDENCY = 'rusqlite = { version = "=0.41.1", features = ["bundled"] }'
 SERVER_PROTOCOL_FEATURES = 'features = ["client-crypto", "host-verify"]'
 
 CONTROL_SCRIPTS = ("tools/setup-controls.py", "tools/test-enrollment-controls.py")
@@ -153,7 +156,8 @@ def check_version_consistency(workspace: Path) -> str:
 RUNTIME_IMAGE_CHECK = """\
 set -eu
 test "$(/usr/local/bin/newt-hub --version)" = "newt-hub $1"
-for tool in cmake gcc g++ cc clang cargo rustc age age-keygen curl pg_dump pg_restore backup.sh backup-pg; do
+for tool in cmake gcc g++ cc clang cargo rustc age age-keygen curl pg_dump pg_restore backup.sh backup-pg \
+    newt-hub-migrate; do
     if command -v "$tool" >/dev/null 2>&1; then
         echo "unexpected runtime tool: $tool" >&2
         exit 1
@@ -169,6 +173,19 @@ if env | cut -d= -f1 | grep -qE '^HUB_(R2_|BACKUP_)'; then
     echo "unexpected backup configuration in the runtime image" >&2
     exit 1
 fi
+"""
+
+# The cutover image is the runtime image plus the migration tool, with all
+# five commands.
+CUTOVER_IMAGE_CHECK = """\
+set -eu
+test "$(/usr/local/bin/newt-hub --version)" = "newt-hub $1"
+status=0
+usage=$(/usr/local/bin/newt-hub-migrate 2>&1) || status=$?
+test "$status" = 2
+for command in preflight copy verify digest reverse; do
+    printf '%s\\n' "$usage" | grep -q "^  $command "
+done
 """
 
 TUNNEL_IMAGE_CHECK = """\
@@ -247,6 +264,17 @@ def check_runtime_image(image: str) -> None:
     print(f"PASS: {image} version label, binary ({version}) and runtime hygiene verified", flush=True)
 
 
+def check_cutover_image(image: str) -> None:
+    version = check_version_consistency(ROOT)
+    probe = capture(
+        "docker", "run", "--rm", "--network", "none",
+        "--entrypoint", "/bin/sh", image, "-c", CUTOVER_IMAGE_CHECK, "sh", version,
+    )
+    if probe.returncode != 0:
+        raise GateFailure(f"cutover image check failed on {image}:\n{probe.stdout}")
+    print(f"PASS: {image} carries newt-hub {version} and newt-hub-migrate", flush=True)
+
+
 def check_entrypoint_signals(image: str) -> None:
     """As PID 1, the entrypoint must stop its Hub on SIGTERM and pass on its exit status.
 
@@ -316,6 +344,8 @@ def production_violations(tree: str) -> list[str]:
         name = package.split(" ", 1)[0]
         if name in TEST_ONLY_PACKAGES:
             violations.append(f"test-only package {name} is in the production graph")
+        if name in SQLITE_PACKAGES:
+            violations.append(f"SQLite package {name} is in the production graph")
         if name == SERVER:
             violations += [
                 f"{SERVER} feature {feature} is enabled in production"
@@ -334,10 +364,10 @@ def production_violations(tree: str) -> list[str]:
     return violations
 
 
-def server_production_tree(workspace: Path) -> str:
+def server_production_tree(workspace: Path, locked: tuple[str, ...] = LOCKED) -> str:
     # Normal edges only: dev-dependencies and their features never ship.
     result = capture(
-        *CARGO, "tree", *LOCKED, "-p", SERVER, "-e", "normal",
+        *CARGO, "tree", *locked, "-p", SERVER, "-e", "normal",
         "--prefix", "none", "--format", "{p}|{f}", cwd=workspace,
     )
     if result.returncode != 0:
@@ -369,6 +399,23 @@ def production_features_control() -> None:
     if violations != expected:
         raise GateFailure(f"production feature guard missed an injected test-faults feature: {violations}")
     print("PASS: production feature guard detected injected server and protocol test-faults features", flush=True)
+
+
+def sqlite_isolation_control() -> None:
+    """Prove the guard notices SQLite reaching the server: the migration
+    tool's own pin, added to the server's dependencies."""
+    with workspace_copy() as copy:
+        manifest = copy / "crates/hub-server/Cargo.toml"
+        text = manifest.read_text()
+        if text.count("\n[dependencies]\n") != 1:
+            raise GateFailure("control no longer targets the server's dependencies")
+        manifest.write_text(text.replace("\n[dependencies]\n", f"\n[dependencies]\n{SERVER_SQLITE_DEPENDENCY}\n"))
+        # The copy's lock gains the edge; every package is already pinned.
+        violations = production_violations(server_production_tree(copy, ("--offline",)))
+    expected = [f"SQLite package {name} is in the production graph" for name in ("rusqlite", "libsqlite3-sys")]
+    if violations != expected:
+        raise GateFailure(f"production graph guard missed an injected rusqlite: {violations}")
+    print("PASS: production graph guard detected an injected rusqlite", flush=True)
 
 
 # Embedded no_std / allocator-free build
@@ -466,6 +513,7 @@ def quick() -> None:
     embedded_controls()
     check_production_features()
     production_features_control()
+    sqlite_isolation_control()
 
 
 def tests() -> None:
@@ -512,6 +560,8 @@ def container() -> None:
         "--entrypoint", "/bin/bash", "newt-hub:runtime", "/test-start-hub.sh",
     )
     check_entrypoint_signals("newt-hub:runtime")
+    run("docker", "build", "--build-arg", "HUB_IMAGE_STAGE=cutover", "--tag", "newt-hub:cutover", ".")
+    check_cutover_image("newt-hub:cutover")
     build_backup_image()
     schedule = capture("docker", "image", "inspect", "--format", "{{json .Config.Cmd}}", BACKUP_IMAGE)
     if schedule.returncode != 0 or schedule.stdout.strip() != '["schedule"]':

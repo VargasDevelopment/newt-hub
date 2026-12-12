@@ -113,4 +113,13 @@ LABEL org.opencontainers.image.version="${HUB_VERSION}" \
       org.opencontainers.image.source="https://github.com/VargasDevelopment/newt-hub"
 ENTRYPOINT ["/usr/local/bin/start-hub.sh"]
 
+# The SQLite-to-PostgreSQL cutover image: the runtime image plus
+# newt-hub-migrate, which links SQLite. Select it with
+# HUB_IMAGE_STAGE=cutover; the default runtime image never carries the tool.
+FROM build AS migrate-build
+RUN cargo build --locked --release --bin newt-hub-migrate
+
+FROM runtime AS cutover
+COPY --from=migrate-build /src/target/release/newt-hub-migrate /usr/local/bin/
+
 FROM ${HUB_IMAGE_STAGE}

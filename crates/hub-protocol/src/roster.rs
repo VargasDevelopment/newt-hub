@@ -558,6 +558,19 @@ impl VerifiedRoster {
         self.commitment(recipient).map(|row| row.version)
     }
 
+    /// Every wrap this state commits to, as (recipient, issuing
+    /// roster_version).
+    #[cfg(all(
+        feature = "client-crypto",
+        feature = "host-verify",
+        not(target_os = "none")
+    ))]
+    pub(crate) fn committed(&self) -> impl Iterator<Item = (Id, u64)> + '_ {
+        self.commitments[..self.commitment_count]
+            .iter()
+            .map(|row| (row.id, row.version))
+    }
+
     /// This state's commitments that `next` does not carry, as (recipient,
     /// issuing roster_version): their wraps are superseded.
     #[cfg(all(

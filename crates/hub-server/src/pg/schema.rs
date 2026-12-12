@@ -100,21 +100,30 @@ pub(super) fn startup(
     expected: Option<&str>,
     mode: Startup,
 ) -> Result<Inspection, OpenError> {
-    let migrate = matches!(mode, Startup::Migrate);
     let mut tx = client
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::ReadCommitted)
         .read_only(matches!(mode, Startup::Inspect))
         .start()?;
+    let inspection = check(&mut tx, expected, mode)?;
+    tx.commit()?;
+    Ok(inspection)
+}
+
+/// [`startup`] inside the caller's transaction, under the write lock, without
+/// committing.
+pub(super) fn check(
+    tx: &mut postgres::Transaction<'_>,
+    expected: Option<&str>,
+    mode: Startup,
+) -> Result<Inspection, OpenError> {
+    let migrate = matches!(mode, Startup::Migrate);
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&WRITE_KEY])?;
-    let applied = applied(&mut tx)?;
-    let Some(applied) = applied else {
+    let Some(applied) = applied(tx)? else {
         let Some(origin) = expected.filter(|_| migrate) else {
             return Err(OpenError::Foreign);
         };
-        apply(&mut tx, 0)?;
-        tx.execute("INSERT INTO hub (origin) VALUES ($1)", &[&origin])?;
-        return finish(tx, expected, mode);
+        return create(tx, origin);
     };
     let version = applied.len() as i64;
     if version > LATEST || (!migrate && version != LATEST) {
@@ -125,8 +134,28 @@ pub(super) fn startup(
             return Err(OpenError::Drift(number));
         }
     }
-    apply(&mut tx, applied.len())?;
+    apply(tx, applied.len())?;
     finish(tx, expected, mode)
+}
+
+/// Initialize an empty database for `origin` inside the caller's
+/// transaction, refusing any database that is not empty.
+pub(super) fn initialize(
+    tx: &mut postgres::Transaction<'_>,
+    origin: &str,
+) -> Result<(), OpenError> {
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&WRITE_KEY])?;
+    if applied(tx)?.is_some() {
+        return Err(OpenError::NotEmpty);
+    }
+    create(tx, origin).map(drop)
+}
+
+/// Apply every migration to an empty database and bind it to `origin`.
+fn create(tx: &mut postgres::Transaction<'_>, origin: &str) -> Result<Inspection, OpenError> {
+    apply(tx, 0)?;
+    tx.execute("INSERT INTO hub (origin) VALUES ($1)", &[&origin])?;
+    finish(tx, Some(origin), Startup::Migrate)
 }
 
 /// A query for every object (`catalog`, `oid`) this database gained after
@@ -207,13 +236,13 @@ fn apply(tx: &mut postgres::Transaction<'_>, from: usize) -> Result<(), OpenErro
     Ok(())
 }
 
-/// The checks that need the current schema, then commit.
+/// The checks that need the current schema.
 fn finish(
-    mut tx: postgres::Transaction<'_>,
+    tx: &mut postgres::Transaction<'_>,
     expected: Option<&str>,
     mode: Startup,
 ) -> Result<Inspection, OpenError> {
-    let actual = catalog(&mut tx)?;
+    let actual = catalog(tx)?;
     if let Some(difference) = difference(EXPECTED, &actual) {
         return Err(OpenError::Fingerprint(difference));
     }
@@ -227,7 +256,6 @@ fn finish(
     if expected.is_some_and(|expected| expected != origin) {
         return Err(OpenError::Origin(origin));
     }
-    tx.commit()?;
     let latch = if restored {
         RestoreLatch::Closed
     } else {
