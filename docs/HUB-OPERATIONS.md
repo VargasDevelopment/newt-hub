@@ -184,8 +184,9 @@ without that tool cannot perform Decision P.
 Prepare the private database's variables and the app URL in advance. Keep
 public enrollment paused throughout the cutover. Stage the backup worker
 without `HUB_BACKUP_DATABASE_URL` and hold its deployment until the copied
-database passes verification. Confirm the interim plan retains all existing
-services and volumes. Rehearse both plans in the synthetic environment.
+database passes verification. Confirm the Railway plan retains all existing
+services and volumes, and rehearse both the cutover and rollback procedures
+in a synthetic environment first.
 
 1. Pause pairing and let pending attempts expire. Suspend sync, verify
    `closed` and a fenced request, and take the SQLite Hub offline using
@@ -193,14 +194,19 @@ services and volumes. Rehearse both plans in the synthetic environment.
    has stopped. Checkpoint the SQLite WAL, verify integrity, and record the
    database hash. Write and verify the final encrypted backup at its
    distinct key while the SQLite backup credentials are still available.
-2. With the marker in place, remove every `HUB_R2_*` and `HUB_BACKUP_*`
+2. With the marker in place, record any retained backup settings (or mint a
+   dedicated R2 token for `hub-backup`, since Cloudflare displays an R2
+   secret only once), then remove every `HUB_R2_*` and `HUB_BACKUP_*`
    variable from `hub-server`. Only then advance `production` to the
    reviewed cutover commit and apply the staged Railway configuration.
    The database Dockerfile and backup image selection must be present on
-   the branch when those services build. Verify that the PostgreSQL Hub
-   stays offline and that `hub-db` has an empty `hub` with the split roles,
-   no public routes and no platform backup schedules. Verify that the
-   backup worker still has no database URL.
+   the branch when those services build. After the configuration creates
+   `hub-backup`, configure its `HUB_R2_*`, `HUB_BACKUP_RECIPIENT`,
+   `HUB_DATASET`, and `HUB_ORIGIN` variables while keeping
+   `HUB_BACKUP_DATABASE_URL` unset. Verify that the PostgreSQL Hub stays
+   offline and that `hub-db` has an empty `hub` with the split roles, no
+   public routes and no platform backup schedules. Verify that the backup
+   worker still has no database URL.
 3. Run `newt-hub-migrate preflight` on SQLite, then `copy` and `verify`
    against PostgreSQL with `hub_owner` and a fresh connection for readback.
    Require all 19
