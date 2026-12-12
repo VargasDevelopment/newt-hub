@@ -1,15 +1,13 @@
 //! The PostgreSQL side: the same 19 tables, read and written inside a
 //! caller's transaction, and the Hub core's audit of every collection.
 
-use std::fmt::Write as _;
-
 use newt_hub_protocol::hub::{self, Audit, AuditError, Hash};
 use newt_hub_server::pg;
 use postgres::{Transaction, types::ToSql};
 
 use crate::{
-    Error,
-    canonical::{Dump, Value, hex},
+    Error, audit,
+    canonical::{Dump, Value},
     tables::{Kind, TABLES},
 };
 
@@ -102,47 +100,13 @@ pub fn write(tx: &mut Transaction<'_>, dump: &Dump) -> Result<(), Error> {
     Ok(())
 }
 
-/// Audit every collection through the Hub core, as the serving Hub would
-/// verify it, and require it unfenced and within `max_records`.
+/// Audit every collection that `tx` holds through the Hub core.
 pub fn audit(
     tx: &mut Transaction<'_>,
     dump: &Dump,
-    max_records: Option<u32>,
+    max_records: u32,
 ) -> Result<Vec<(Hash, Audit)>, Error> {
-    let mut audits = Vec::new();
-    for id in dump.collections()? {
-        let audit = pg::within(tx, |storage| Ok(hub::audit(storage, &id)))
-            .unwrap_or(Err(AuditError::Storage))
-            .map_err(|error| Error::Audit(id, error))?;
-        if audit.fenced {
-            return Err(Error::Fenced(id));
-        }
-        if max_records.is_some_and(|max| audit.records > max as usize) {
-            return Err(Error::Records(id, audit.records));
-        }
-        audits.push((id, audit));
-    }
-    Ok(audits)
-}
-
-/// The audits as a JSON array, one object per collection.
-pub fn audits_json(audits: &[(Hash, Audit)]) -> String {
-    let mut out = String::from("[");
-    for (index, (id, audit)) in audits.iter().enumerate() {
-        let comma = if index > 0 { ", " } else { "" };
-        let _ = write!(
-            out,
-            "{comma}{{\"id\": \"{}\", \"epoch\": {}, \"version\": {}, \"suite\": {}, \
-             \"min_suite\": {}, \"devices\": {}, \"records\": {}}}",
-            hex(id),
-            audit.head.epoch,
-            audit.head.version,
-            audit.suite as u8,
-            audit.min_suite as u8,
-            audit.devices,
-            audit.records,
-        );
-    }
-    out.push(']');
-    out
+    audit::collections(dump, max_records, |id| {
+        pg::within(tx, |storage| Ok(hub::audit(storage, id))).unwrap_or(Err(AuditError::Storage))
+    })
 }

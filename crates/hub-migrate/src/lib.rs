@@ -6,6 +6,7 @@
 //! never links SQLite.
 #![forbid(unsafe_code)]
 
+mod audit;
 pub mod canonical;
 mod commands;
 mod files;

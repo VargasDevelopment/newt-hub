@@ -2,12 +2,13 @@
 
 use std::{fs, io, path::Path, time::Duration};
 
-use newt_hub_protocol::hub::{Audit, Hash};
+use newt_hub_protocol::hub::{self, Audit, Hash};
 use newt_hub_server::pg::{self, Limits, OpenError};
 use postgres::{Client, Config, IsolationLevel, Transaction};
 
 use crate::{
     Error,
+    audit::{self, Rows},
     canonical::{Dump, Manifest, Value, hex},
     files,
     sqlite::{self, Source},
@@ -23,13 +24,20 @@ pub const LIMITS: Limits = Limits {
     idle_in_transaction: Duration::from_secs(60),
 };
 
-/// Check the SQLite database and print its digests. Changes nothing.
-pub fn preflight(path: &Path, control: &Path, origin: &str, now: u64) -> Result<String, Error> {
+/// Check the SQLite database as `copy` will, and print its digests and
+/// audits. Changes nothing.
+pub fn preflight(
+    path: &Path,
+    control: &Path,
+    origin: &str,
+    now: u64,
+    max_records: u32,
+) -> Result<String, Error> {
     not_restored(path, control)?;
     let source = Source::open(path, Some(origin))?;
-    quiescent(&source.dump, now)?;
+    let audits = movable(&source.dump, now, max_records)?;
     let manifest = Manifest::of(&source.dump)?;
-    Ok(manifest.json(&[file_sha256(&source)]))
+    Ok(manifest.json(&[file_sha256(&source), ("collections", audit::json(&audits))]))
 }
 
 pub struct Copy<'a> {
@@ -54,7 +62,7 @@ pub fn copy(copy: &Copy<'_>) -> Result<String, Error> {
     let mut manifest = copy.manifest_out.map(files::Staging::new).transpose()?;
     not_restored(copy.sqlite, copy.control)?;
     let source = Source::open(copy.sqlite, Some(copy.origin))?;
-    quiescent(&source.dump, copy.now)?;
+    movable(&source.dump, copy.now, copy.max_records)?;
     let expected = Manifest::of(&source.dump)?;
     let mut client = pg::connect_tool(copy.database, LIMITS, true)?;
     let mut tx = begin(&mut client, false)?;
@@ -68,10 +76,7 @@ pub fn copy(copy: &Copy<'_>) -> Result<String, Error> {
     source.unchanged()?;
     not_restored(copy.sqlite, copy.control)?;
     let committed = tx.commit();
-    let json = expected.json(&[
-        file_sha256(&source),
-        ("collections", store::audits_json(&audits)),
-    ]);
+    let json = expected.json(&[file_sha256(&source), ("collections", audit::json(&audits))]);
     let after_commit = || {
         committed?;
         let (_, committed) = read_existing(copy.database, false)?;
@@ -102,7 +107,9 @@ fn load(
     store::write(tx, dump)?;
     let copied = store::read(tx)?;
     expected.require_equal(&Manifest::of(&copied)?)?;
-    store::audit(tx, &copied, Some(max_records))
+    // The source passed the same audit; this one reads through the serving
+    // Hub's own storage.
+    store::audit(tx, &copied, max_records)
 }
 
 /// Compare both stores and audit PostgreSQL's collections. Changes nothing.
@@ -111,24 +118,23 @@ pub fn verify(
     control: &Path,
     database: &Config,
     origin: &str,
+    now: u64,
     max_records: u32,
 ) -> Result<String, Error> {
     not_restored(path, control)?;
     let source = Source::open(path, Some(origin))?;
+    quiescent(&source.dump, now)?;
     let expected = Manifest::of(&source.dump)?;
     let mut client = pg::connect_tool(database, LIMITS, false)?;
     let mut tx = begin(&mut client, true)?;
     pg::check_existing(&mut tx, Some(origin))?;
     let dump = store::read(&mut tx)?;
     expected.require_equal(&Manifest::of(&dump)?)?;
-    let audits = store::audit(&mut tx, &dump, Some(max_records))?;
+    let audits = store::audit(&mut tx, &dump, max_records)?;
     drop(tx);
     source.unchanged()?;
     not_restored(path, control)?;
-    Ok(expected.json(&[
-        file_sha256(&source),
-        ("collections", store::audits_json(&audits)),
-    ]))
+    Ok(expected.json(&[file_sha256(&source), ("collections", audit::json(&audits))]))
 }
 
 pub fn digest_sqlite(path: &Path) -> Result<String, Error> {
@@ -145,24 +151,29 @@ pub fn digest_postgres(database: &Config) -> Result<String, Error> {
 
 /// Write PostgreSQL's Hub state to a new SQLite schema version 8 database at
 /// `out`, for the SQLite Hub to serve again. The file appears only once its
-/// digests equal PostgreSQL's. The instance lock keeps a Hub from serving
-/// PostgreSQL meanwhile, and the open transaction's write lock keeps
-/// `retire` from changing it before the file appears.
-pub fn reverse(database: &Config, out: &Path, origin: &str) -> Result<String, Error> {
+/// digests equal PostgreSQL's, and only from a database `copy` would accept
+/// back. The instance lock keeps a Hub from serving PostgreSQL meanwhile,
+/// and the open transaction's write lock keeps `retire` from changing it
+/// before the file appears.
+pub fn reverse(
+    database: &Config,
+    out: &Path,
+    origin: &str,
+    now: u64,
+    max_records: u32,
+) -> Result<String, Error> {
     let staging = files::Staging::new(out)?;
     let mut client = pg::connect_tool(database, LIMITS, true)?;
     let mut tx = begin(&mut client, true)?;
     pg::check_existing(&mut tx, Some(origin))?;
     let dump = store::read(&mut tx)?;
+    quiescent(&dump, now)?;
     let expected = Manifest::of(&dump)?;
-    let audits = store::audit(&mut tx, &dump, None)?;
+    let audits = store::audit(&mut tx, &dump, max_records)?;
     sqlite::create(staging.path(), &dump)?;
     let written = Source::open(staging.path(), Some(origin))?;
     expected.require_equal(&Manifest::of(&written.dump)?)?;
-    let json = expected.json(&[
-        file_sha256(&written),
-        ("collections", store::audits_json(&audits)),
-    ]);
+    let json = expected.json(&[file_sha256(&written), ("collections", audit::json(&audits))]);
     drop(written);
     // The session must still hold both locks, which a timeout would have
     // released with it.
@@ -194,6 +205,13 @@ fn begin(client: &mut Client, read_only: bool) -> Result<Transaction<'_>, Error>
         .isolation_level(IsolationLevel::ReadCommitted)
         .read_only(read_only)
         .start()?)
+}
+
+/// What a move accepts: a quiescent database whose collections pass the
+/// Hub core's audit within `max_records`.
+fn movable(dump: &Dump, now: u64, max_records: u32) -> Result<Vec<(Hash, Audit)>, Error> {
+    quiescent(dump, now)?;
+    audit::collections(dump, max_records, |id| hub::audit(&mut Rows(dump), id))
 }
 
 /// A database mid-pairing or mid-cutover is refused, so the move never

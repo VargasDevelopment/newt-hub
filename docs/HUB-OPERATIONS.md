@@ -178,8 +178,9 @@ compatible SQLite rollback image pinned, a verified same-day encrypted
 SQLite backup, and a rehearsed way to write and verify the final encrypted
 SQLite snapshot at a distinct cutover key. The normal daily SQLite job uses
 a fixed key for the day. The approved PostgreSQL cutover image must include
-`newt-hub-migrate` with `preflight`, `copy`, `verify` and `reverse`. A build
-without that tool cannot perform Decision P.
+`newt-hub-migrate` with `preflight`, `copy`, `verify` and `reverse`: the
+Dockerfile's `cutover` stage (`HUB_IMAGE_STAGE=cutover`). A build without
+that tool cannot perform Decision P.
 
 Prepare the private database's variables and the app URL in advance. Keep
 public enrollment paused throughout the cutover. Stage the backup worker
@@ -647,14 +648,18 @@ pinned 17.11 image.
 
 `newt-hub-migrate` copies a SQLite Hub database (schema version 8, from the
 last build that stored data in SQLite) into an empty PostgreSQL 17 database,
-and back for a rollback. It isn't in the container image. Build it with
-`cargo build --release --locked -p newt-hub-migrate`.
+and back for a rollback. The default image doesn't include it, since it
+links SQLite. The cutover image adds it to the runtime image: build with
+`--build-arg HUB_IMAGE_STAGE=cutover` and run it with
+`--entrypoint newt-hub-migrate`.
 
 1. Wait until no pairing or cutover is in progress, then stop the SQLite Hub
    cleanly. The tool refuses a file with commits in a `-wal` or `-journal`
    file, a schema other than version 8's, a live pairing, an open cutover,
    staged records or a fenced collection.
-2. Check the file. This changes nothing:
+2. Check the file as `copy` will, including every collection's roster
+   chain, wraps and record count against `--max-records` (default 4096).
+   This changes nothing:
    `newt-hub-migrate preflight --sqlite /data/hub.sqlite --control-dir /data/control --origin https://hub.example.com`
 3. Copy it into a new, empty database:
 
@@ -685,8 +690,11 @@ names (default `HUB_DATABASE_URL`).
 To roll back, stop the PostgreSQL Hub and write its state to a new SQLite
 file for the SQLite build to serve:
 `newt-hub-migrate reverse --sqlite-out /data/hub-rollback.sqlite --origin https://hub.example.com`.
-`reverse` never replaces a file or writes beside a stale `-wal`, `-shm` or
-`-journal` file, and refuses a database a restore latched closed. It holds
+`verify` and `reverse` refuse a busy database as `copy` does, and `reverse`
+also refuses a collection over `--max-records`, so wait out any live
+pairing first. `reverse` never replaces a file or writes beside a stale
+`-wal`, `-shm` or `-journal` file, and refuses a database a restore latched
+closed. It holds
 the write lock until the file appears, so `retire` can't change the
 database meanwhile. `newt-hub-migrate digest` prints the manifest of either
 store.

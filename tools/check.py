@@ -156,7 +156,8 @@ def check_version_consistency(workspace: Path) -> str:
 RUNTIME_IMAGE_CHECK = """\
 set -eu
 test "$(/usr/local/bin/newt-hub --version)" = "newt-hub $1"
-for tool in cmake gcc g++ cc clang cargo rustc age age-keygen curl pg_dump pg_restore backup.sh backup-pg; do
+for tool in cmake gcc g++ cc clang cargo rustc age age-keygen curl pg_dump pg_restore backup.sh backup-pg \
+    newt-hub-migrate; do
     if command -v "$tool" >/dev/null 2>&1; then
         echo "unexpected runtime tool: $tool" >&2
         exit 1
@@ -172,6 +173,19 @@ if env | cut -d= -f1 | grep -qE '^HUB_(R2_|BACKUP_)'; then
     echo "unexpected backup configuration in the runtime image" >&2
     exit 1
 fi
+"""
+
+# The cutover image is the runtime image plus the migration tool, with all
+# five commands.
+CUTOVER_IMAGE_CHECK = """\
+set -eu
+test "$(/usr/local/bin/newt-hub --version)" = "newt-hub $1"
+status=0
+usage=$(/usr/local/bin/newt-hub-migrate 2>&1) || status=$?
+test "$status" = 2
+for command in preflight copy verify digest reverse; do
+    printf '%s\\n' "$usage" | grep -q "^  $command "
+done
 """
 
 TUNNEL_IMAGE_CHECK = """\
@@ -248,6 +262,17 @@ def check_runtime_image(image: str) -> None:
     if probe.returncode != 0:
         raise GateFailure(f"runtime image check failed on {image}:\n{probe.stdout}")
     print(f"PASS: {image} version label, binary ({version}) and runtime hygiene verified", flush=True)
+
+
+def check_cutover_image(image: str) -> None:
+    version = check_version_consistency(ROOT)
+    probe = capture(
+        "docker", "run", "--rm", "--network", "none",
+        "--entrypoint", "/bin/sh", image, "-c", CUTOVER_IMAGE_CHECK, "sh", version,
+    )
+    if probe.returncode != 0:
+        raise GateFailure(f"cutover image check failed on {image}:\n{probe.stdout}")
+    print(f"PASS: {image} carries newt-hub {version} and newt-hub-migrate", flush=True)
 
 
 def check_entrypoint_signals(image: str) -> None:
@@ -535,6 +560,8 @@ def container() -> None:
         "--entrypoint", "/bin/bash", "newt-hub:runtime", "/test-start-hub.sh",
     )
     check_entrypoint_signals("newt-hub:runtime")
+    run("docker", "build", "--build-arg", "HUB_IMAGE_STAGE=cutover", "--tag", "newt-hub:cutover", ".")
+    check_cutover_image("newt-hub:cutover")
     build_backup_image()
     schedule = capture("docker", "image", "inspect", "--format", "{{json .Config.Cmd}}", BACKUP_IMAGE)
     if schedule.returncode != 0 or schedule.stdout.strip() != '["schedule"]':

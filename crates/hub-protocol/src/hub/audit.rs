@@ -3,8 +3,44 @@
 
 use std::vec::Vec;
 
-use super::{Hash, Id, VerifiedRoster, storage::Transaction, verify_chain};
+use super::{
+    Hash, Id, Result, VerifiedRoster,
+    storage::{Collection, Transaction},
+    verify_chain,
+};
 use crate::{roster::Checkpoint, wire::Suite};
+
+/// The stored state [`audit`] reads. Every Hub storage transaction provides
+/// it; an offline tool can provide it from its own copy of the tables.
+pub trait AuditSource {
+    fn collection(&mut self, id: &Hash) -> Result<Option<Collection>>;
+    fn wrap(
+        &mut self,
+        collection: &Hash,
+        issuing: &Hash,
+        recipient: &Id,
+    ) -> Result<Option<Vec<u8>>>;
+    fn record_count(&mut self, collection: &Hash) -> Result<usize>;
+}
+
+impl<T: Transaction> AuditSource for T {
+    fn collection(&mut self, id: &Hash) -> Result<Option<Collection>> {
+        Transaction::collection(self, id)
+    }
+
+    fn wrap(
+        &mut self,
+        collection: &Hash,
+        issuing: &Hash,
+        recipient: &Id,
+    ) -> Result<Option<Vec<u8>>> {
+        Transaction::wrap(self, collection, issuing, recipient)
+    }
+
+    fn record_count(&mut self, collection: &Hash) -> Result<usize> {
+        Transaction::record_count(self, collection)
+    }
+}
 
 /// What [`audit`] read from one verified collection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +69,7 @@ pub enum AuditError {
 /// genesis, and for every recipient of the head, the committed wrap under the
 /// successor head that issued it. A Suite 2 head therefore holds Suite 2
 /// wraps only.
-pub fn audit(tx: &mut impl Transaction, id: &Hash) -> Result<Audit, AuditError> {
+pub fn audit(tx: &mut impl AuditSource, id: &Hash) -> core::result::Result<Audit, AuditError> {
     let collection = tx
         .collection(id)
         .map_err(|_| AuditError::Storage)?

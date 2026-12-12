@@ -1,6 +1,6 @@
 //! Transport-independent Hub core: routes POST bodies with origin, time, storage, and entropy.
 
-mod audit;
+pub mod audit;
 pub mod client;
 mod cutover;
 mod merkle;

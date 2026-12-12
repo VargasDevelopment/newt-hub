@@ -54,7 +54,7 @@ fn world() -> World {
     let seeded = populate(&cluster, &a);
     let dir = Scratch::new();
     let sqlite = dir.0.join("hub.sqlite3");
-    reverse(&cluster.url(&a), &sqlite, ORIGIN).unwrap();
+    reverse(&cluster.url(&a), &sqlite, ORIGIN, NOW, MAX_RECORDS).unwrap();
     let control = dir.0.join("control");
     fs::create_dir(&control).unwrap();
     World {
@@ -93,7 +93,7 @@ impl World {
     }
 
     fn preflight(&self, from: &Path, origin: &str) -> Result<String, Error> {
-        preflight(from, &self.control, origin, NOW)
+        preflight(from, &self.control, origin, NOW, MAX_RECORDS)
     }
 
     fn verify(&self, from: &Path, to: &str) -> Result<String, Error> {
@@ -102,6 +102,7 @@ impl World {
             &self.control,
             &self.cluster.url(to),
             ORIGIN,
+            NOW,
             MAX_RECORDS,
         )
     }
@@ -115,6 +116,20 @@ impl World {
             .execute_batch(change)
             .unwrap();
         path
+    }
+
+    /// A copy of the SQLite file whose joiner's X-Wing wrap has its last byte
+    /// changed: present, but no longer verifying.
+    fn corrupted(&self) -> PathBuf {
+        let joiner = support::hex_text(&self.seeded.joiner.device);
+        self.variant(
+            "corrupted.sqlite3",
+            &format!(
+                "UPDATE wraps SET bytes = CAST(substr(bytes, 1, length(bytes) - 1)
+                   || CASE WHEN substr(bytes, -1) = x'00' THEN x'01' ELSE x'00' END AS BLOB)
+                 WHERE recipient = x'{joiner}'"
+            ),
+        )
     }
 
     /// Read what the seed wrote through a Hub serving database `name`.
@@ -198,7 +213,7 @@ fn a_round_trip_keeps_every_table_byte_for_byte() {
 
     w.serve(&b);
     let back = w.dir.0.join("back.sqlite3");
-    let reversed = reverse(&w.cluster.url(&b), &back, ORIGIN).unwrap();
+    let reversed = reverse(&w.cluster.url(&b), &back, ORIGIN, NOW, MAX_RECORDS).unwrap();
     // The published file alone, with nothing beside it, and nothing beside
     // the source the tool only read.
     let mut names: Vec<_> = fs::read_dir(&w.dir.0)
@@ -313,6 +328,15 @@ fn preflight_refuses_a_database_it_cannot_move() {
         w.preflight(&w.sqlite, OTHER),
         Err(Error::Origin(origin)) if origin == ORIGIN
     ));
+    // Data the copy's audit would refuse is refused up front.
+    assert!(matches!(
+        w.preflight(&w.corrupted(), ORIGIN),
+        Err(Error::Audit(_, AuditError::Wrap(_)))
+    ));
+    assert!(matches!(
+        preflight(&w.sqlite, &w.control, ORIGIN, NOW, 0),
+        Err(Error::Records(_, 1))
+    ));
     // The SQLite build's restore latches: a marker beside the restored file,
     // and one in the control directory. A missing directory is refused too.
     let marked = w.variant("marked.sqlite3", "");
@@ -328,7 +352,7 @@ fn preflight_refuses_a_database_it_cannot_move() {
         fs::remove_file(marker).unwrap();
     }
     assert!(matches!(
-        preflight(&marked, &w.dir.0.join("absent"), ORIGIN, NOW),
+        preflight(&marked, &w.dir.0.join("absent"), ORIGIN, NOW, MAX_RECORDS),
         Err(Error::Io(..))
     ));
     let link = w.dir.0.join("link.sqlite3");
@@ -388,16 +412,7 @@ fn a_refused_copy_leaves_postgresql_unchanged() {
         "{refused:?}"
     );
     empty(&b);
-    // Present, with its last byte changed: it no longer verifies.
-    let corrupted = w.variant(
-        "corrupted.sqlite3",
-        &format!(
-            "UPDATE wraps SET bytes = CAST(substr(bytes, 1, length(bytes) - 1)
-               || CASE WHEN substr(bytes, -1) = x'00' THEN x'01' ELSE x'00' END AS BLOB)
-             WHERE recipient = x'{joiner}'"
-        ),
-    );
-    let refused = w.copy(&corrupted, &b, ORIGIN, MAX_RECORDS);
+    let refused = w.copy(&w.corrupted(), &b, ORIGIN, MAX_RECORDS);
     assert!(
         matches!(refused, Err(Error::Audit(_, AuditError::Wrap(_)))),
         "{refused:?}"
@@ -486,7 +501,7 @@ fn a_restored_snapshot_is_only_inspected() {
         |result: Result<String, Error>| matches!(result, Err(Error::Postgres(OpenError::Restored)));
     assert!(latched(w.verify(&w.sqlite, &w.a)));
     let out = w.dir.0.join("latched.sqlite3");
-    assert!(latched(reverse(&url, &out, ORIGIN)));
+    assert!(latched(reverse(&url, &out, ORIGIN, NOW, MAX_RECORDS)));
     assert!(!out.exists());
     assert!(
         digest_postgres(&url)
@@ -502,7 +517,7 @@ fn reverse_never_replaces_a_file() {
     let taken = w.dir.0.join("taken.sqlite3");
     fs::write(&taken, "kept").unwrap();
     assert!(matches!(
-        reverse(&url, &taken, ORIGIN),
+        reverse(&url, &taken, ORIGIN, NOW, MAX_RECORDS),
         Err(Error::Exists(_))
     ));
     assert_eq!(fs::read_to_string(&taken).unwrap(), "kept");
@@ -510,7 +525,7 @@ fn reverse_never_replaces_a_file() {
     let dangling = w.dir.0.join("dangling.sqlite3");
     symlink(w.dir.0.join("absent"), &dangling).unwrap();
     assert!(matches!(
-        reverse(&url, &dangling, ORIGIN),
+        reverse(&url, &dangling, ORIGIN, NOW, MAX_RECORDS),
         Err(Error::Exists(_))
     ));
     assert!(!w.dir.0.join("absent").exists());
@@ -519,14 +534,14 @@ fn reverse_never_replaces_a_file() {
     let stale = w.dir.0.join("stale.sqlite3");
     fs::write(w.dir.0.join("stale.sqlite3-wal"), "old").unwrap();
     assert!(matches!(
-        reverse(&url, &stale, ORIGIN),
+        reverse(&url, &stale, ORIGIN, NOW, MAX_RECORDS),
         Err(Error::Exists(_))
     ));
     assert!(!stale.exists());
 
     let out = w.dir.0.join("other.sqlite3");
     assert!(matches!(
-        reverse(&url, &out, OTHER),
+        reverse(&url, &out, OTHER, NOW, MAX_RECORDS),
         Err(Error::Postgres(OpenError::Origin(_)))
     ));
     let mut holder = w.cluster.admin(&w.a);
@@ -534,11 +549,95 @@ fn reverse_never_replaces_a_file() {
         .execute("SELECT pg_advisory_lock($1)", &[&INSTANCE_KEY])
         .unwrap();
     assert!(matches!(
-        reverse(&url, &out, ORIGIN),
+        reverse(&url, &out, ORIGIN, NOW, MAX_RECORDS),
         Err(Error::Postgres(OpenError::InstanceHeld))
     ));
     drop(holder);
     assert!(!out.exists());
+}
+
+/// Verify and reverse refuse what a copy would: a busy database, and for
+/// reverse a collection over the record cap. A refused reverse publishes
+/// nothing.
+#[test]
+fn verify_and_reverse_refuse_what_a_copy_would() {
+    let w = world();
+    let busy = w.variant("busy.sqlite3", "UPDATE relays SET expires = 1001");
+    assert!(matches!(w.verify(&busy, &w.a), Err(Error::Busy(_))));
+
+    let url = w.cluster.url(&w.a);
+    let out = w.dir.0.join("out.sqlite3");
+    let names = || {
+        let mut names: Vec<_> = fs::read_dir(&w.dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    let published = |result: Result<String, Error>| {
+        assert_eq!(names(), before, "{result:?}");
+        result
+    };
+    assert!(matches!(
+        published(reverse(&url, &out, ORIGIN, NOW, 0)),
+        Err(Error::Records(_, 1))
+    ));
+    let mut admin = w.cluster.admin(&w.a);
+    for (change, undo) in [
+        (
+            "UPDATE relays SET expires = expires + 1001",
+            "UPDATE relays SET expires = expires - 1001",
+        ),
+        (
+            "UPDATE collections SET fenced = true",
+            "UPDATE collections SET fenced = false",
+        ),
+    ] {
+        admin.batch_execute(change).unwrap();
+        let refused = published(reverse(&url, &out, ORIGIN, NOW, MAX_RECORDS));
+        assert!(
+            matches!(refused, Err(Error::Busy(_))),
+            "{change}: {refused:?}"
+        );
+        admin.batch_execute(undo).unwrap();
+    }
+}
+
+/// A source replaced or touched while the tool ran fails as changed, even
+/// with the same bytes.
+#[test]
+fn a_changed_source_is_refused() {
+    let w = world();
+    let open = |path: &Path| sqlite::Source::open(path, Some(ORIGIN)).unwrap();
+    let path = w.variant("touched.sqlite3", "");
+    type Change = (&'static str, fn(&Path));
+    let changes: [Change; 3] = [
+        ("mtime", |path| {
+            let modified = fs::metadata(path).unwrap().modified().unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(modified + std::time::Duration::from_secs(1))
+                .unwrap();
+        }),
+        ("ctime", |path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+        }),
+        ("identity", |path| {
+            let copy = path.with_extension("copy");
+            fs::copy(path, &copy).unwrap();
+            fs::rename(&copy, path).unwrap();
+        }),
+    ];
+    for (name, change) in changes {
+        let source = open(&path);
+        source.unchanged().unwrap();
+        change(&path);
+        assert!(matches!(source.unchanged(), Err(Error::Changed)), "{name}");
+    }
 }
 
 /// The canonical description is PostgreSQL's schema: every Hub table but the
@@ -642,5 +741,44 @@ fn the_connection_string_stays_off_the_command_line_and_out_of_errors() {
         let refused = cli(args, &[]);
         assert_eq!(refused.status.code(), Some(2), "{args:?}");
         assert!(!String::from_utf8_lossy(&refused.stderr).contains(secret));
+    }
+}
+
+#[test]
+fn the_command_line_refuses_a_clock_and_hides_credentials() {
+    let refused = cli(&["preflight", "--now", "1"], &[]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("unknown flag"));
+
+    // Trust authentication admits any existing role: a missing one is
+    // refused with SQLSTATE 28000, and the role it named is not repeated.
+    let cluster = Cluster::start();
+    let role = "canary-role-7";
+    let url = cluster.url_as(role, &cluster.database());
+    let failed = cli(
+        &["digest", "--postgres-url-env", "MIGRATE_TEST_URL"],
+        &[("MIGRATE_TEST_URL", &url)],
+    );
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("credentials (SQLSTATE 28000)"), "{stderr}");
+    assert!(!stderr.contains(role), "{stderr}");
+}
+
+/// With stderr closed, a failure still exits with its status, not a panic.
+#[test]
+fn a_closed_stderr_keeps_the_exit_status() {
+    for (args, code) in [
+        (&["unknown"][..], 2),
+        (&["digest", "--sqlite", "/nonexistent"], 1),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = Command::new(env!("CARGO_BIN_EXE_newt-hub-migrate"))
+            .args(args)
+            .stderr(writer)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{args:?}");
     }
 }

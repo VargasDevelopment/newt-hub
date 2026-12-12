@@ -414,8 +414,9 @@ MIGRATE = "crates/hub-migrate/src/commands.rs"
 MIGRATE_CONTROLS = (
     ("--lib", MIGRATE, "    expected.require_equal(&Manifest::of(&copied)?)?;\n", "",
      "commands::tests::a_copy_that_differs_from_its_source_rolls_back"),
-    ("--test=migrate", MIGRATE, "    store::audit(tx, &copied, Some(max_records))",
-     "    Ok(Vec::new())", "a_refused_copy_leaves_postgresql_unchanged"),
+    ("--test=migrate", "crates/hub-migrate/src/audit.rs",
+     "            return Err(Error::Records(id, audit.records));", "",
+     "a_refused_copy_leaves_postgresql_unchanged"),
     ("--test=migrate", MIGRATE, "    expected.require_equal(&Manifest::of(&dump)?)?;", "",
      "verify_finds_one_changed_byte_in_any_table"),
     ("--test=migrate", "crates/hub-migrate/src/sqlite.rs",
@@ -435,6 +436,16 @@ MIGRATE_CONTROLS = (
     ("--test=migrate", "crates/hub-migrate/src/files.rs",
      "        .chain(SIDECARS.map(|suffix| suffixed(path, suffix)))\n", "",
      "reverse_never_replaces_a_file"),
+    ("--test=migrate", MIGRATE,
+     "    audit::collections(dump, max_records, |id| hub::audit(&mut Rows(dump), id))",
+     "    Ok(Vec::new())", "preflight_refuses_a_database_it_cannot_move"),
+    ("--test=migrate", MIGRATE, "    quiescent(&source.dump, now)?;\n    let expected", "    let expected",
+     "verify_and_reverse_refuse_what_a_copy_would"),
+    ("--test=migrate", MIGRATE, "    quiescent(&dump, now)?;\n", "",
+     "verify_and_reverse_refuse_what_a_copy_would"),
+    ("--test=migrate", "crates/hub-migrate/src/sqlite.rs",
+     "        if stamp(&self.path)? != self.stamp {", "        if false {",
+     "a_changed_source_is_refused"),
 )
 
 

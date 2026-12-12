@@ -16,13 +16,14 @@ use newt_hub_protocol::hub::{MAX_RECORDS, valid_origin};
 
 const USAGE: &str = "\
 usage: newt-hub-migrate COMMAND FLAGS
-  preflight --sqlite PATH --control-dir DIR --origin ORIGIN
+  preflight --sqlite PATH --control-dir DIR --origin ORIGIN [--max-records N]
   copy      --sqlite PATH --control-dir DIR --origin ORIGIN [--postgres-url-env VAR]
             [--manifest-out PATH] [--max-records N]
   verify    --sqlite PATH --control-dir DIR --origin ORIGIN [--postgres-url-env VAR]
             [--max-records N]
   digest    --sqlite PATH | --postgres-url-env VAR
   reverse   --sqlite-out PATH --origin ORIGIN [--postgres-url-env VAR]
+            [--max-records N]
 
 The PostgreSQL connection string is read from the environment variable that
 --postgres-url-env names (default HUB_DATABASE_URL), never from the command
@@ -100,12 +101,13 @@ fn run(
     let parse = |allowed: &[&'static str]| Flags::parse(args, allowed);
     Ok(match command.as_str() {
         "preflight" => {
-            let flags = parse(&["--sqlite", "--control-dir", "--origin"])?;
+            let flags = parse(&["--sqlite", "--control-dir", "--origin", "--max-records"])?;
             preflight(
                 Path::new(flags.required("--sqlite")?),
                 Path::new(flags.required("--control-dir")?),
                 flags.origin()?,
                 now(),
+                flags.number("--max-records", MAX_RECORDS)?,
             )
         }
         "copy" => {
@@ -140,6 +142,7 @@ fn run(
                 Path::new(flags.required("--control-dir")?),
                 &flags.database()?,
                 flags.origin()?,
+                now(),
                 flags.number("--max-records", MAX_RECORDS)?,
             )
         }
@@ -152,11 +155,18 @@ fn run(
             }
         }
         "reverse" => {
-            let flags = parse(&["--sqlite-out", "--origin", "--postgres-url-env"])?;
+            let flags = parse(&[
+                "--sqlite-out",
+                "--origin",
+                "--postgres-url-env",
+                "--max-records",
+            ])?;
             reverse(
                 &flags.database()?,
                 Path::new(flags.required("--sqlite-out")?),
                 flags.origin()?,
+                now(),
+                flags.number("--max-records", MAX_RECORDS)?,
             )
         }
         _ => return Err("unknown command".into()),

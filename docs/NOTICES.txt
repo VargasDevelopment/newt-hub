@@ -18,7 +18,8 @@ targets add nothing to the Linux x86_64 binary and are not listed. Update
 this file whenever Cargo.lock changes.
 
 The newt-hub-migrate tool, which moves a SQLite Hub database to PostgreSQL
-and back, is not in the container image. It links the crates of newt-hub
+and back, is only in the cutover image, not the default runtime image.
+It links the crates of newt-hub
 and the further crates in the second list below
 (`cargo tree --locked -p newt-hub-migrate -e normal,no-proc-macro`), and
 SQLite.
