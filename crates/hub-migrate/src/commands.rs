@@ -162,7 +162,6 @@ pub fn reverse(
     now: u64,
     max_records: u32,
 ) -> Result<String, Error> {
-    let staging = files::Staging::new(out)?;
     let mut client = pg::connect_tool(database, LIMITS, true)?;
     let mut tx = begin(&mut client, true)?;
     pg::check_existing(&mut tx, Some(origin))?;
@@ -170,6 +169,7 @@ pub fn reverse(
     quiescent(&dump, now)?;
     let expected = Manifest::of(&dump)?;
     let audits = store::audit(&mut tx, &dump, max_records)?;
+    let staging = files::Staging::new(out)?;
     sqlite::create(staging.path(), &dump)?;
     let written = Source::open(staging.path(), Some(origin))?;
     expected.require_equal(&Manifest::of(&written.dump)?)?;

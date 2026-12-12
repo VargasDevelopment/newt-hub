@@ -584,6 +584,11 @@ fn verify_and_reverse_refuse_what_a_copy_would() {
         published(reverse(&url, &out, ORIGIN, NOW, 0)),
         Err(Error::Records(_, 1))
     ));
+    let missing_parent = w.dir.0.join("no-such-dir").join("out.sqlite3");
+    assert!(matches!(
+        published(reverse(&url, &missing_parent, ORIGIN, NOW, 0)),
+        Err(Error::Records(_, 1))
+    ));
     let mut admin = w.cluster.admin(&w.a);
     for (change, undo) in [
         (
