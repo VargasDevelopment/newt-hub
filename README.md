@@ -1,5 +1,10 @@
 # Newt Hub
 
+> **Status:** Newt Hub is under active development (pre-`v0.1.0`). Managed
+> public enrollment is not yet available. Self-hosting from source is supported
+> via Docker Compose below; configuration, deployment, and upgrade surfaces may
+> still change before the first tagged release.
+
 Newt Hub syncs encrypted reading positions. The server runs HTTPS and keeps
 its state in one PostgreSQL 17 database. Self-hosting requires Docker with Compose, a
 stable HTTPS origin reachable by your readers, and a TLS certificate chain
