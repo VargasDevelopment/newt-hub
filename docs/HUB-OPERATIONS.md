@@ -271,7 +271,48 @@ To wipe a Hub that holds one collection, for example after an incident:
 4. Run `open`, forget the old collection on each reader, enroll the main Newt
    first with a new setup file, then the others, and run `pause-enrollment`.
 
-## Restore
+## Backups and restore
+
+Build the separate job image with `docker build --target backup -t newt-hub-backup .`.
+Pass `HUB_BACKUP_DATABASE_URL` in the job's environment, with one explicit
+host, user and database on a private network. For backups, the role only
+needs `SELECT` on all Hub tables. Keep the age identity offline and give the
+job only its hybrid `age1pq1…` recipient in `HUB_BACKUP_RECIPIENT`.
+The image runs as `postgres`. Give that user access to the mounted job
+directories and, for a drill, read access to the identity file.
+
+Set `HUB_DATASET` to `live` or `synthetic`. Run the image with `once` or
+`daily` to attempt today's UTC backup, or with `schedule` to check every
+15 minutes. Empty databases are skipped. Save the object name and ciphertext
+SHA-256 from `backup_ok` for the drill. `backup_exists` means the day's
+object already exists and the run preserved it. Keep the original `backup_ok`
+receipt for the digest. Both the dump and its ciphertext must be smaller
+than 64 MiB. Failure events give the stage that failed.
+
+| `HUB_BACKUP_TARGET` | Backup destination |
+| --- | --- |
+| `s3` (default) | Set `HUB_R2_ACCOUNT`, `HUB_R2_BUCKET`, `HUB_R2_ACCESS_KEY_ID` and `HUB_R2_SECRET_ACCESS_KEY` in the job environment. The object is `backups/<dataset>/YYYY-MM-DD.pgdump.age`. Mount `HUB_BACKUP_STATE_DIR` (default `/data`) to persist the `backup-day` stamp. |
+| `dir` | Mount `HUB_BACKUP_DIR` (default `/backups`). Files and the stamp are under `<dataset>/`. Set `HUB_BACKUP_RETENTION_DAYS` to a positive count of UTC days to keep in that dataset. |
+
+### Restore
+
+Run `backup.sh drill OBJECT IDENTITY NEW_DB_NAME EXPECTED_SHA256` in the
+backup image against a scratch PostgreSQL 17 cluster. Use a scratch role
+that can create databases and a fresh name. Keep `fsync` and
+`full_page_writes` on and use a backup image that matches the snapshot's
+Hub schema. Set `HUB_ORIGIN` to the source Hub's origin and
+`HUB_BACKUP_DATABASE_URL` to the scratch connection. Use
+the same `backups/<dataset>/YYYY-MM-DD.pgdump.age` object name for either
+target, and mount the identity into the drill container. For `live`, set
+`HUB_BACKUP_LATCH_DIR` to a mounted directory for the sibling
+`<NEW_DB_NAME>.restored-closed` file. The drill checks the ciphertext hash
+before decryption, verifies the restored database with `newt-hub db-check`,
+and never replaces an existing database or latch file.
+
+`newt-hub db-check [--origin https://HOST]` reads `HUB_DATABASE_URL` and
+uses `HUB_ORIGIN` if the flag is omitted. It verifies the current schema,
+catalog and origin without changing the database, and reports the schema
+version and whether `restore_latch` is clear or closed.
 
 A restore brings back the state at the snapshot. Writes since then are lost,
 and the snapshot can revive what readers have since changed or removed, such
@@ -282,14 +323,16 @@ this release doesn't keep. Reading positions stay on each reader, so the way
 back to service is a fresh database (see the wipe steps above) and new
 enrollments.
 
-This release has no backup or restore tool. Two latches keep a restored copy
-closed:
+Two latches keep a restored live copy closed:
 
 - `newt-hub control mark-restored-closed /data/control` sets `closed` and
   writes `/data/control/restored-closed`. While that file exists,
   `resume-sync` and `open` fail with permission denied, and the Hub stays
   closed even if the mode file is overwritten. Run it before restored data
-  reaches the Hub.
+  reaches the Hub. The drill's sibling marker records that the database
+  was restored from the `live` dataset. If you attach the database to a
+  Hub for inspection, use `mark-restored-closed` on its control directory
+  before configuring the database connection.
 - A row in the database's `restore_latch` table. A restore writes it in the
   same transaction that loads the data. The Hub, `retire` and
   `retire-collection` refuse such a database and leave it unchanged.

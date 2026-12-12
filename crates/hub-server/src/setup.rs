@@ -28,6 +28,18 @@ pub fn migrate(database: &postgres::Config, origin: &str) -> Result<i64, String>
     Ok(pg::SCHEMA_VERSION)
 }
 
+/// Validate a database for a drill and report the current schema and latch.
+pub fn db_check(
+    database: &postgres::Config,
+    origin: &str,
+) -> Result<(i64, pg::RestoreLatch), String> {
+    if !hub::valid_origin(origin) {
+        return Err("Use a canonical HTTPS origin.".into());
+    }
+    let latch = PgStorage::check(database, origin).map_err(|error| format!("database: {error}"))?;
+    Ok((pg::SCHEMA_VERSION, latch))
+}
+
 /// Write the setup file on the Hub, independently of the network listener.
 /// Its private access mode is set before any credential bytes are written.
 pub fn add_a_newt(config: &Config, destination: &Path) -> Result<(), String> {

@@ -27,6 +27,7 @@ mod schema;
 mod tx;
 
 pub use schema::LATEST as SCHEMA_VERSION;
+use schema::Startup;
 pub use tx::PgTx;
 
 /// Advisory lock keys, with "NHUB" in the high half. Every Hub transaction
@@ -101,6 +102,21 @@ pub enum Fault {
     Serialization,
     /// `fsync` or `full_page_writes` was turned off after the Hub connected.
     Durability,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreLatch {
+    Clear,
+    Closed,
+}
+
+impl fmt::Display for RestoreLatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Clear => "clear",
+            Self::Closed => "closed",
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -225,7 +241,7 @@ impl PgStorage {
     ) -> std::result::Result<Self, OpenError> {
         let config = config(database, limits);
         let mut client = connect(&config, instance)?;
-        schema::startup(&mut client, Some(origin), true)?;
+        schema::startup(&mut client, Some(origin), Startup::Migrate)?;
         Ok(Self::new(config, origin.into(), instance, client))
     }
 
@@ -238,8 +254,14 @@ impl PgStorage {
     ) -> std::result::Result<(Self, String), OpenError> {
         let config = config(database, limits);
         let mut client = connect(&config, false)?;
-        let origin = schema::startup(&mut client, None, false)?;
+        let origin = schema::startup(&mut client, None, Startup::Existing)?.origin;
         Ok((Self::new(config, origin.clone(), false, client), origin))
+    }
+
+    /// Verify the current schema and origin without changing the database.
+    pub fn check(database: &Config, origin: &str) -> std::result::Result<RestoreLatch, OpenError> {
+        let mut client = connect(&config(database, Limits::default()), false)?;
+        Ok(schema::startup(&mut client, Some(origin), Startup::Inspect)?.latch)
     }
 
     fn new(config: Config, origin: String, instance: bool, client: Client) -> Self {
@@ -272,7 +294,7 @@ impl PgStorage {
             return Err(Error::Storage);
         }
         let connected = connect(&self.config, self.instance).and_then(|mut client| {
-            schema::startup(&mut client, Some(&self.origin), false).map(|_| client)
+            schema::startup(&mut client, Some(&self.origin), Startup::Existing).map(|_| client)
         });
         match connected {
             Ok(client) => {

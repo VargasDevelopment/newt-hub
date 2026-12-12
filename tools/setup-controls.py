@@ -4,7 +4,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+
+sys.dont_write_bytecode = True
+from check import backup_test_command, build_backup_image
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -312,8 +316,8 @@ SERVER_CONTROLS = (
      "    let lock = open_directory(directory)?;\n    let result = retire_locked",
      "control::tests::retire_waits_for_the_active_operation"),
     # The retire tools open an existing database and never initialize one.
-    ("--test=https", PG, "let origin = schema::startup(&mut client, None, false)?;",
-     'let origin = schema::startup(&mut client, Some("https://hub-a.example.com"), true)?;',
+    ("--test=https", PG, "let origin = schema::startup(&mut client, None, Startup::Existing)?.origin;",
+     'let origin = schema::startup(&mut client, Some("https://hub-a.example.com"), Startup::Migrate)?.origin;',
      "local_control_retire_denies_a_stolen_device_without_fencing_the_collection"),
     ("--test=https", "crates/hub-server/src/setup.rs",
      "PgStorage::serve(database, origin, Limits::default())",
@@ -338,7 +342,8 @@ SERVER_CONTROLS = (
     ("--test=restore_safety", "crates/hub-server/src/control.rs",
      "        if is_latched(directory, RESTORED_CLOSED) {\n            return Self::Closed;",
      "        if false {\n            return Self::Closed;", RESTORE),
-    ("--test=restore_safety", PG_SCHEMA, "if restored {", "if false {", RESTORE),
+    ("--test=restore_safety", PG_SCHEMA, "if restored && !matches!(mode, Startup::Inspect) {",
+     "if false {", RESTORE),
     ("--test=https", "crates/hub-server/src/serve.rs",
      "ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))",
      "ServerConfig::builder_with_provider(Arc::new({\n"
@@ -392,7 +397,8 @@ SERVER_CONTROLS = (
      "if false {", PG_REFUSED),
     ("--test=postgres", PG_SCHEMA, "if let Some(difference) = difference(EXPECTED, &actual) {",
      "if let Some(difference) = None::<String> {", PG_REFUSED),
-    ("--test=postgres", PG_SCHEMA, "if restored {", "if false {", PG_REFUSED),
+    ("--test=postgres", PG_SCHEMA, "if restored && !matches!(mode, Startup::Inspect) {",
+     "if false {", PG_REFUSED),
     ("--test=postgres", PG_SCHEMA,
      "if expected.is_some_and(|expected| expected != origin) {", "if false {", PG_REFUSED),
 )
@@ -454,6 +460,38 @@ def check_server(work, target_arg, source_path, guard, replacement, test):
         path.write_text(original)
 
 
+def check_backup_controls(work):
+    build_backup_image()
+    original = (ROOT / "deploy/backup.sh").read_text()
+    script = work / "backup.sh"
+    script.touch(mode=0o755)
+    for test, guard, replacement in (
+        ("backup_drill_refuses_swapped_sha256", '[[ ${checksum%% *} == "$expected_sha256" ]] || exit 1', "true"),
+        ("live_restore_writes_latch", "INSERT INTO public.restore_latch (singleton, object, ciphertext_sha256)\n"
+         "VALUES (true, :'object', decode(:'sha256', 'hex'));", "SELECT 1;"),
+        ("r2_refuses_overwrite", "--header 'If-None-Match: *'", "--header 'X-Test: no-condition'"),
+        ("dir_refuses_overwrite", 'ln -T -- "$staged" "$destination"', 'ln -fT -- "$staged" "$destination"'),
+        ("live_marker_refuses_overwrite", 'ln -T -- "$marker" "$latch"', 'ln -fT -- "$marker" "$latch"'),
+        ("backup_refuses_incomplete_table_list", '    check_tables "$work/toc"', '    true'),
+        ("backup_refuses_latched_source", "THEN 'latched' WHEN EXISTS", "THEN 'full' WHEN EXISTS"),
+        ("drill_refuses_ciphertext_at_limit", 'max_snapshot_bytes=$((64 * 1024 * 1024))',
+         'max_snapshot_bytes=$((65 * 1024 * 1024))'),
+        ("backup_receipt_survives_stamp_failure", 'if [[ $published == created ]]; then',
+         'if [[ $published == created && $status == 0 ]]; then'),
+    ):
+        if original.count(guard) != 1:
+            raise RuntimeError(f"deploy/backup.sh: expected one occurrence of {guard}")
+        subprocess.run(backup_test_command(test), cwd=ROOT, check=True)
+        script.write_text(original.replace(guard, replacement))
+        result = subprocess.run(
+            backup_test_command(test, script), cwd=ROOT,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        if result.returncode != 1 or f"FAIL: {test}" not in result.stdout:
+            raise RuntimeError(f"{test} did not detect its missing guard\n{result.stdout}")
+        print(f"PASS: {test} detected its missing guard", flush=True)
+
+
 def main():
     # A control passes when its test fails, so the server's tests, which all
     # run on PostgreSQL, must pass unchanged first: a missing binary or broken
@@ -477,6 +515,7 @@ def main():
             check(work, *control)
         for control in SERVER_CONTROLS:
             check_server(work, *control)
+        check_backup_controls(work)
 
 
 if __name__ == "__main__":
