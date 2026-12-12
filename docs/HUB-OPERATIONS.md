@@ -89,7 +89,168 @@ HUB_DATABASE_URL=postgres://hub_owner:...@db.example.com/hub \
 
 Then, as the owner, grant the Hub's role every table:
 `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO hub_app;`.
-The Hub refuses to start without these privileges, and changes nothing.
+The Hub refuses to start without these privileges, and changes nothing. The
+[Railway grant script](#railway-roles-and-storage) applies these grants.
+
+## Railway
+
+The staged [Railway configuration](../.railway/railway.ts) defines four
+single-replica services. Each GitHub source uses the `production` branch
+with check suites enabled. Applying the configuration and deploying the
+cutover images require explicit operator approval.
+
+| Service | Role and storage |
+|---|---|
+| `hub-tunnel` | Cloudflare Tunnel connector to the private Hub listener. |
+| `hub-server` | HTTPS listener and sync. `hub-data` at `/data` holds the control directory and retains the retired SQLite file through the rollback window. `HUB_DATABASE_URL` authenticates as `hub_app`. |
+| `hub-db` | Self-managed PostgreSQL 17.11 pinned to the same image digest as Compose and CI. `hub-pg` is a 1 GB volume mounted at `/var/lib/postgresql/data`. |
+| `hub-backup` | Separate `backup` image running `backup.sh schedule`. `HUB_BACKUP_DATABASE_URL` authenticates as `hub_backup`. The R2 account, bucket, access key and secret, plus the public `age1pq1…` recipient, belong here. |
+
+Use the database service's `RAILWAY_PRIVATE_DOMAIN` value as the host in
+both database URLs. PostgreSQL uses `sslmode=disable` over Railway's
+environment-scoped [WireGuard private network](https://docs.railway.com/networking/private-networking).
+The hop relies on classical transport encryption for database credentials,
+metadata and timing. Readers' encrypted record envelopes and Suite 2 key
+wraps retain their end-to-end protection. Keep the database and backup
+service free of generated domains, custom domains and TCP proxies.
+
+### Railway roles and storage
+
+On first start, the database image creates `hub` with UTF-8, the `C` locale
+and page checksums. Its `PGDATA` is `/var/lib/postgresql/data/pgdata`, a
+subdirectory that lets `initdb` run even if the ext4 volume root already
+contains `lost+found`. PostgreSQL keeps `fsync`, `synchronous_commit` and
+`full_page_writes` on. WAL uses `minimal` with zero WAL senders, for a single
+instance without replication or point-in-time recovery.
+
+Set the preserved `POSTGRES_PASSWORD`, `HUB_OWNER_PASSWORD`,
+`HUB_APP_PASSWORD` and `HUB_BACKUP_PASSWORD` variables on `hub-db` before
+the first start. Use distinct random hex passwords, or percent-encode
+reserved characters in connection URLs. The bootstrap administrator is
+`postgres`. Keep its credential and the migration
+credential out of both runtime services.
+
+- `hub_owner` owns `hub` and runs `newt-hub migrate "$HUB_ORIGIN"` from a
+  maintenance environment with its own `HUB_DATABASE_URL`. Stop the Hub
+  before running migrations. After each migration, apply the table grants
+  below before starting the Hub.
+- `hub_app` can use advisory locks and read, insert, update and delete rows
+  in Hub tables. It cannot create schema objects or temporary tables in
+  `hub`.
+- `hub_backup` can select from Hub tables and take a consistent `pg_dump`.
+  It cannot write to those tables, create schema objects or create scratch
+  databases. Run restore drills on a separate scratch cluster.
+
+As `hub_owner`, run `psql -X -v ON_ERROR_STOP=1 --single-transaction -U hub_owner -d hub -f /usr/local/share/newt-hub/grant-roles.sql`
+on `hub-db` after the migration or initial data copy. Authenticate with the
+owner credential. [`grant-roles.sql`](../deploy/db/grant-roles.sql) applies
+the runtime roles' privileges to newly created tables. Keep PostgreSQL
+default privileges unset because they add entries to the catalog the Hub
+verifies.
+
+To reapply [`init-roles.sql`](../deploy/db/init-roles.sql) or rotate role
+passwords, put the current nonempty role passwords in the environment of a
+trusted administrator shell and run
+`psql -X -U postgres -d hub -f /docker-entrypoint-initdb.d/init-roles.sql`
+on `hub-db`. Use this on the dedicated `hub` database and roles. If existing
+Hub objects were created by a different owner, transfer those objects to
+`hub_owner` before running future migrations. Update the saved connection
+URLs when rotating the app or backup password.
+
+Keep Railway volume backups disabled for `hub-pg`. IaC declares an empty
+schedule list. Railway requires operators to remove any existing schedules
+in the dashboard before applying that declaration. Never take manual
+platform snapshots of `hub-pg`. Use the encrypted logical backups instead.
+The backup job checks every 15 minutes. Its `/data` directory holds the
+current container's daily stamp. A redeploy can retry the same UTC day,
+and R2's conditional `If-None-Match: *` write preserves the original object.
+
+### Decision P cutover and rollback
+
+Decision P is the operator-approved switch from SQLite to PostgreSQL. Before
+it, complete the reader Suite 2 upgrade, hybrid backup and maintenance gates.
+Require passing engineering gates on the selected image, including the
+full `check.py --suite all` gate. Rehearse the copy, reverse rollback and
+encrypted backup restore in an isolated synthetic Railway environment.
+Verify latency, compute-cap headroom and the expected service and data
+paths. Have the operator present, the affected readers accounted for, the
+compatible SQLite rollback image pinned, a verified same-day encrypted
+SQLite backup, and a rehearsed way to write and verify the final encrypted
+SQLite snapshot at a distinct cutover key. The normal daily SQLite job uses
+a fixed key for the day. The approved PostgreSQL cutover image must include
+`newt-hub-migrate` with `preflight`, `copy`, `verify` and `reverse`. A build
+without that tool cannot perform Decision P.
+
+Prepare the private database's variables and the app URL in advance. Keep
+public enrollment paused throughout the cutover. Stage the backup worker
+without `HUB_BACKUP_DATABASE_URL` and hold its deployment until the copied
+database passes verification. Confirm the Railway plan retains all existing
+services and volumes, and rehearse both the cutover and rollback procedures
+in a synthetic environment first.
+
+1. Pause pairing and let pending attempts expire. Suspend sync, verify
+   `closed` and a fenced request, and take the SQLite Hub offline using
+   the [offline marker](#offline-maintenance). Confirm its old listener
+   has stopped. Checkpoint the SQLite WAL, verify integrity, and record the
+   database hash. Write and verify the final encrypted backup at its
+   distinct key while the SQLite backup credentials are still available.
+2. With the marker in place, record any retained backup settings (or mint a
+   dedicated R2 token for `hub-backup`, since Cloudflare displays an R2
+   secret only once), then remove every `HUB_R2_*` and `HUB_BACKUP_*`
+   variable from `hub-server`. Only then advance `production` to the
+   reviewed cutover commit and apply the staged Railway configuration.
+   The database Dockerfile and backup image selection must be present on
+   the branch when those services build. After the configuration creates
+   `hub-backup`, configure its `HUB_R2_*`, `HUB_BACKUP_RECIPIENT`,
+   `HUB_DATASET`, and `HUB_ORIGIN` variables while keeping
+   `HUB_BACKUP_DATABASE_URL` unset. Verify that the PostgreSQL Hub stays
+   offline and that `hub-db` has an empty `hub` with the split roles, no
+   public routes and no platform backup schedules. Verify that the backup
+   worker still has no database URL.
+3. Run `newt-hub-migrate preflight` on SQLite, then `copy` and `verify`
+   against PostgreSQL with `hub_owner` and a fresh connection for readback.
+   Require all 19
+   logical table digests and row counts to match, the roster and wraps to
+   validate, and every collection to be unfenced and within its record
+   cap. Preserve the migration receipt and the read-only SQLite original
+   outside the serving path. A failed check keeps the Hub offline and the
+   SQLite copy authoritative. Leave the backup worker disconnected and
+   isolate the failed target database. Use an empty target for a retry.
+4. Apply the table grants as `hub_owner`. Remove the offline marker, sync
+   the control directory and restart the PostgreSQL Hub in `closed` mode
+   with `hub_app`. Verify the origin, current schema, `restore_latch=clear`
+   and service readiness.
+   Resume to `sync-only` and test reader sync, recovery backup verification
+   and both roster-read forms. Re-enable pairing when approved.
+5. Provide the backup worker's `HUB_BACKUP_DATABASE_URL` as `hub_backup`
+   and start it. Run `backup.sh once` if the scheduler has yet to produce
+   the first `backup_ok` receipt. Verify the encrypted PostgreSQL backup
+   against that receipt with an offline restore drill. For
+   `control retire` and `control retire-collection`, always supply
+   `--expected-origin "$HUB_ORIGIN"`.
+
+For any SQLite rollback, suspend sync, keep the offline marker in place,
+and stop the PostgreSQL backup service. Use the pinned, Suite 2-compatible
+SQLite image with the current approved service variables. Before
+`resume-sync`, put the unchanged SQLite file back at
+`/data/$HUB_DATASET/hub.sqlite` and compare its hash with the cutover
+receipt. After PostgreSQL accepts writes, reverse-copy into a **new** SQLite
+file and require matching digests and counts before installing it at that
+path. Reopening the old file after writes would discard changes and could
+revive retired devices. Restored snapshots stay closed under the
+[restore rules](#restore).
+
+Before installing either file, verify there are no SQLite WAL or SHM files
+beside the serving path. Restore write permission, verify SQLite integrity,
+and bring the Hub up in `closed` mode before resuming sync. Take any SQLite
+backups from an operator-managed job during the rollback window.
+
+Record the first PostgreSQL image digest that serves live traffic as the
+new rollback floor. Close the reverse-copy window only after a week of
+stable service, two consecutive verified PostgreSQL restores and the
+required fault gate. After the window, use a compatible PostgreSQL image
+at or above the floor and fix forward if the schema has advanced. Retire
+the old SQLite artifacts only after operator approval.
 
 ## Compose override
 

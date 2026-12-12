@@ -9,9 +9,9 @@ Suites:
              test suite
   controls   every mutation control (tools/setup-controls.py and
              tools/test-enrollment-controls.py), timed
-  container  the verify, runtime and backup images, Compose persistence, the
-             entrypoint's offline latches and SIGTERM handling, and the
-             managed tunnel image
+  container  the verify, runtime and backup images, Compose persistence,
+             Railway IaC and database, the entrypoint's offline latches and
+             SIGTERM handling, and the managed tunnel image
   all        every suite above (default; the landing and release gate)
 
 The gate never edits tracked files. Builds write only to ignored caches
@@ -482,7 +482,7 @@ def controls() -> None:
 
 
 def build_backup_image() -> None:
-    run("docker", "build", "--target", "backup", "--tag", BACKUP_IMAGE, ".")
+    run("docker", "build", "--build-arg", "HUB_IMAGE_STAGE=backup", "--tag", BACKUP_IMAGE, ".")
 
 
 def backup_test_command(case: str = "all", script: Path | None = None) -> tuple[str, ...]:
@@ -500,6 +500,7 @@ def backup_test_command(case: str = "all", script: Path | None = None) -> tuple[
 
 
 def container() -> None:
+    run(sys.executable, ROOT / "tools/test_railway_iac.py")
     run("docker", "build", "--target", "verify", "--tag", "newt-hub:verify", ".")
     # test-compose.sh seeds and probes through the newt-hub:verify image.
     run("tools/test-compose.sh")
@@ -512,7 +513,12 @@ def container() -> None:
     )
     check_entrypoint_signals("newt-hub:runtime")
     build_backup_image()
+    schedule = capture("docker", "image", "inspect", "--format", "{{json .Config.Cmd}}", BACKUP_IMAGE)
+    if schedule.returncode != 0 or schedule.stdout.strip() != '["schedule"]':
+        raise GateFailure(f"Railway backup image does not default to schedule:\n{schedule.stdout}")
     run(*backup_test_command())
+    run("docker", "build", "--tag", "newt-hub-db:ci", "deploy/db")
+    run("bash", "tools/test-railway-db.sh")
     run("docker", "build", "--tag", "newt-hub-tunnel:ci", "deploy/tunnel")
     check_tunnel_image("newt-hub-tunnel:ci")
 
