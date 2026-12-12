@@ -149,40 +149,71 @@ fn db_check(mut args: impl Iterator<Item = String>) -> ExitCode {
 }
 
 const CONTROL_USAGE: &str = "usage: newt-hub control COMMAND DIRECTORY
-       newt-hub control retire COLLECTION DEVICE DIRECTORY
-       newt-hub control retire-collection COLLECTION DIRECTORY
+       newt-hub control retire COLLECTION DEVICE DIRECTORY [--expected-origin ORIGIN]
+       newt-hub control retire-collection COLLECTION DIRECTORY [--expected-origin ORIGIN]
 The retire commands open the database named by HUB_DATABASE_URL.";
+
+fn expected_origin(args: &[String]) -> Option<(&[String], Option<&str>)> {
+    match args.iter().position(|arg| arg == "--expected-origin") {
+        Some(index) => {
+            let [_, origin] = &args[index..] else {
+                return None;
+            };
+            Some((&args[..index], Some(origin)))
+        }
+        None => Some((args, None)),
+    }
+}
+
+fn control_usage() -> ExitCode {
+    eprintln!("{CONTROL_USAGE}");
+    ExitCode::from(2)
+}
 
 fn control(mut args: impl Iterator<Item = String>) -> ExitCode {
     let command = args.next();
     let operands: Vec<String> = args.collect();
-    let status = match (command.as_deref(), &operands[..]) {
-        (Some("retire"), [collection, device, directory]) => newt_hub_server::database_from_env()
-            .map_err(std::io::Error::other)
-            .and_then(|database| {
-                newt_hub_server::retire(directory.as_ref(), &database, collection, device)
-            }),
-        (Some("retire-collection"), [collection, directory]) => {
+    let Some((operands, origin)) = expected_origin(&operands) else {
+        return control_usage();
+    };
+    let status = match (command.as_deref(), operands, origin) {
+        (Some("retire"), [collection, device, directory], origin) => {
             newt_hub_server::database_from_env()
                 .map_err(std::io::Error::other)
                 .and_then(|database| {
-                    newt_hub_server::retire_collection(directory.as_ref(), &database, collection)
+                    newt_hub_server::retire(
+                        directory.as_ref(),
+                        &database,
+                        collection,
+                        device,
+                        origin,
+                    )
                 })
         }
-        (Some("status"), [directory]) => {
-            newt_hub_server::control_status(directory.as_ref()).map(|(mode, pairing_paused)| {
+        (Some("retire-collection"), [collection, directory], origin) => {
+            newt_hub_server::database_from_env()
+                .map_err(std::io::Error::other)
+                .and_then(|database| {
+                    newt_hub_server::retire_collection(
+                        directory.as_ref(),
+                        &database,
+                        collection,
+                        origin,
+                    )
+                })
+        }
+        (Some("status"), [directory], None) => newt_hub_server::control_status(directory.as_ref())
+            .map(|(mode, pairing_paused)| {
                 let pairing = if pairing_paused { "paused" } else { "enabled" };
                 eprintln!("pairing control: {pairing}");
                 mode
-            })
-        }
-        (Some(command), [directory]) if command != "retire" && command != "retire-collection" => {
+            }),
+        (Some(command), [directory], None)
+            if command != "retire" && command != "retire-collection" =>
+        {
             newt_hub_server::control(directory.as_ref(), command)
         }
-        _ => {
-            eprintln!("{CONTROL_USAGE}");
-            return ExitCode::from(2);
-        }
+        _ => return control_usage(),
     };
     match status {
         Ok(status) => {
@@ -198,7 +229,26 @@ fn control(mut args: impl Iterator<Item = String>) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::install_panic_hook;
+    use super::{expected_origin, install_panic_hook};
+
+    #[test]
+    fn expected_origin_is_an_optional_trailing_flag_with_one_value() {
+        let args = [
+            "collection",
+            "directory",
+            "--expected-origin",
+            "https://hub.example.com",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            expected_origin(&args),
+            Some((&args[..2], Some("https://hub.example.com")))
+        );
+        assert_eq!(expected_origin(&args[..2]), Some((&args[..2], None)));
+        assert!(expected_origin(&args[..3]).is_none());
+        let duplicate = args.iter().chain(&args[2..]).cloned().collect::<Vec<_>>();
+        assert!(expected_origin(&duplicate).is_none());
+    }
 
     #[test]
     #[ignore = "child process of production_panic_hook_aborts_and_omits_payload"]

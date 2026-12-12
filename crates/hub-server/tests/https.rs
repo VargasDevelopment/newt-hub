@@ -811,6 +811,23 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     );
     // Each refusal rolls back: no row changes.
     let before = snapshot(&mut database.admin());
+    for (origin, message) in [
+        ("http://hub-a.example.com", "needs a canonical HTTPS origin"),
+        ("https://other.example.com", "the database belongs to"),
+    ] {
+        let refused = run_control(&[
+            "retire",
+            &collection_hex,
+            &b_hex,
+            control_path,
+            "--expected-origin",
+            origin,
+        ]);
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{error}");
+        assert!(error.contains(message), "{error}");
+        assert_eq!(snapshot(&mut database.admin()), before);
+    }
     let bad_collection = run_control(&["retire", &"aa".repeat(32), &b_hex, control_path]);
     assert!(!bad_collection.status.success());
     assert!(String::from_utf8_lossy(&bad_collection.stderr).contains("unknown collection"));
@@ -829,7 +846,14 @@ fn local_control_retire_denies_a_stolen_device_without_fencing_the_collection() 
     assert_eq!(snapshot(&mut database.admin()), before);
 
     // Retire B inside the control fence; second run (uppercase hex) is idempotent.
-    let first = run_control(&["retire", &collection_hex, &b_hex, control_path]);
+    let first = run_control(&[
+        "retire",
+        &collection_hex,
+        &b_hex,
+        control_path,
+        "--expected-origin",
+        HUB_A.0,
+    ]);
     assert!(
         first.status.success(),
         "{}",
