@@ -8,11 +8,11 @@ use std::{
     path::Path,
 };
 
-use newt_hub_protocol::hub::{Hash, Hub, Id, RetireError};
+use newt_hub_protocol::hub::{Hash, Hub, Id, RetireError, valid_origin};
 
 use crate::{
     SystemEntropy,
-    pg::{Limits, PgStorage},
+    pg::{Limits, OpenError, PgStorage},
 };
 
 const RESTORED_CLOSED: &str = "restored-closed";
@@ -196,16 +196,17 @@ pub fn retire(
     database: &postgres::Config,
     collection: &str,
     device: &str,
+    expected_origin: Option<&str>,
 ) -> io::Result<&'static str> {
     let collection = parse_hex::<32>(collection, "collection")?;
     let device = parse_hex::<16>(device, "device")?;
-    let lock = open_directory(directory)?;
-    lock.lock()?;
-    let result = retire_locked(database, collection, device);
-    let unlock = lock.unlock();
-    let status = result?;
-    unlock?;
-    Ok(status)
+    retire_target(
+        directory,
+        database,
+        collection,
+        Some(device),
+        expected_origin,
+    )
 }
 
 /// Retire an entire collection (authority and all member devices) inside the
@@ -215,47 +216,42 @@ pub fn retire_collection(
     directory: &Path,
     database: &postgres::Config,
     collection: &str,
+    expected_origin: Option<&str>,
 ) -> io::Result<&'static str> {
     let collection = parse_hex::<32>(collection, "collection")?;
+    retire_target(directory, database, collection, None, expected_origin)
+}
+
+fn retire_target(
+    directory: &Path,
+    database: &postgres::Config,
+    collection: Hash,
+    device: Option<Id>,
+    expected_origin: Option<&str>,
+) -> io::Result<&'static str> {
+    if expected_origin.is_some_and(|origin| !valid_origin(origin)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--expected-origin needs a canonical HTTPS origin",
+        ));
+    }
     let lock = open_directory(directory)?;
     lock.lock()?;
-    let result = retire_collection_locked(database, collection);
-    let unlock = lock.unlock();
-    let status = result?;
-    unlock?;
-    Ok(status)
-}
-
-fn retire_collection_locked(
-    database: &postgres::Config,
-    collection: Hash,
-) -> io::Result<&'static str> {
     let (store, origin) = PgStorage::open_existing(database, Limits::default())
         .map_err(|error| io::Error::other(format!("database: {error}")))?;
-    let mut hub = Hub::new(&origin, store, SystemEntropy)
-        .map_err(|_| io::Error::other("database origin is invalid"))?;
-    match hub.retire_collection(collection) {
-        Ok(_) => Ok("retired"),
-        Err(RetireError::UnknownCollection) => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "unknown collection",
-        )),
-        Err(RetireError::UnknownDevice | RetireError::Authority | RetireError::Storage) => {
-            Err(io::Error::other("storage error"))
-        }
+    if expected_origin.is_some_and(|expected| expected != origin) {
+        return Err(io::Error::other(format!(
+            "database: {}",
+            OpenError::Origin(origin)
+        )));
     }
-}
-
-fn retire_locked(
-    database: &postgres::Config,
-    collection: Hash,
-    device: Id,
-) -> io::Result<&'static str> {
-    let (store, origin) = PgStorage::open_existing(database, Limits::default())
-        .map_err(|error| io::Error::other(format!("database: {error}")))?;
     let mut hub = Hub::new(&origin, store, SystemEntropy)
         .map_err(|_| io::Error::other("database origin is invalid"))?;
-    match hub.retire_device(collection, device) {
+    let result = match device {
+        Some(device) => hub.retire_device(collection, device),
+        None => hub.retire_collection(collection),
+    };
+    match result {
         Ok(_) => Ok("retired"),
         Err(RetireError::UnknownCollection) => Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -373,8 +369,14 @@ mod tests {
             });
             active.recv().unwrap();
             let operator = workers.spawn(move || {
-                let err =
-                    retire(directory, database, &"11".repeat(32), &"22".repeat(16)).unwrap_err();
+                let err = retire(
+                    directory,
+                    database,
+                    &"11".repeat(32),
+                    &"22".repeat(16),
+                    None,
+                )
+                .unwrap_err();
                 completed.send(err.to_string()).unwrap();
             });
             let early = finished.recv_timeout(Duration::from_millis(50));
@@ -476,7 +478,8 @@ mod tests {
             });
             active.recv().unwrap();
             let operator = workers.spawn(move || {
-                let err = retire_collection(directory, database, &"11".repeat(32)).unwrap_err();
+                let err =
+                    retire_collection(directory, database, &"11".repeat(32), None).unwrap_err();
                 completed.send(err.to_string()).unwrap();
             });
             let early = finished.recv_timeout(Duration::from_millis(50));

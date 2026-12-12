@@ -2,10 +2,14 @@ services:
   db:
     image: postgres:17.11-bookworm@sha256:665dc7b37ac52a17e298511414c21d23ffa4e6a6ef6225b3e5d59c7afb35e994
     restart: unless-stopped
+    # Release the Hub's session promptly even during a blocked statement.
+    command: ["postgres", "-c", "client_connection_check_interval=250ms"]
     environment:
       POSTGRES_USER: hub
       POSTGRES_DB: hub
       POSTGRES_PASSWORD: ${HUB_DB_PASSWORD:?set the database password}
+      POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8 --data-checksums
+    shm_size: 128mb
     healthcheck:
       # Over TCP: on a new volume the image first runs a socket-only server
       # while it initializes, which a socket check would report ready.
@@ -20,6 +24,7 @@ services:
   hub:
     image: ${HUB_IMAGE:-newt-hub:local}
     build: .
+    init: true
     restart: unless-stopped
     depends_on:
       db:
@@ -27,7 +32,9 @@ services:
     environment:
       # The password goes into a URL, so use letters and digits only.
       HUB_DATABASE_URL: postgres://hub:${HUB_DB_PASSWORD:?set the database password}@db/hub
+      HUB_ORIGIN: ${HUB_ORIGIN:?set the public HTTPS origin}
       HUB_LOG_DEVICE_KEY:
+      HUB_ENROLLMENT_CAPACITY:
     entrypoint: ["/usr/local/bin/newt-hub"]
     command:
       - --origin
@@ -52,6 +59,28 @@ services:
         read_only: true
         bind:
           create_host_path: false
+  backup:
+    profiles: [backup]
+    image: ${HUB_BACKUP_IMAGE:-newt-hub-backup:local}
+    build:
+      context: .
+      target: backup
+    init: true
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      HUB_BACKUP_DATABASE_URL: ${HUB_BACKUP_DATABASE_URL:-postgres://hub:${HUB_DB_PASSWORD:?set the database password}@db/hub}
+      HUB_BACKUP_RECIPIENT: ${HUB_BACKUP_RECIPIENT:-}
+      HUB_BACKUP_TARGET: ${HUB_BACKUP_TARGET:-dir}
+      HUB_BACKUP_RETENTION_DAYS:
+      HUB_BACKUP_LATCH_DIR: /backups
+      HUB_ORIGIN: ${HUB_ORIGIN:?set the public HTTPS origin}
+      HUB_DATASET: ${HUB_DATASET:-live}
+    networks: [db]
+    volumes:
+      - hub-backups:/backups
 networks:
   # Internal: no route out, and the database publishes no host port.
   db:
@@ -59,3 +88,4 @@ networks:
 volumes:
   db-data:
   hub-data:
+  hub-backups:

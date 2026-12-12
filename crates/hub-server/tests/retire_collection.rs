@@ -37,8 +37,9 @@ use newt_hub_server::{
     pg::{Limits, PgStorage},
 };
 use support::{
-    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture, pg::Database, provision, seal,
-    state,
+    Https, Key, Scratch, Unsent, ca_trust, certificates, fixture,
+    pg::{Database, snapshot},
+    provision, seal, state,
 };
 
 const A: Id = [1; 16];
@@ -263,9 +264,27 @@ fn retire_collection_contains_stolen_main_without_interrupting_other_collections
     let unknown = run_control(&["retire-collection", &"aa".repeat(32), control_path]);
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown collection"));
+    let before = snapshot(&mut database.admin());
+    let wrong_origin = run_control(&[
+        "retire-collection",
+        &c1_hex,
+        control_path,
+        "--expected-origin",
+        "https://other.example.com",
+    ]);
+    let error = String::from_utf8_lossy(&wrong_origin.stderr);
+    assert_eq!(wrong_origin.status.code(), Some(1), "{error}");
+    assert!(error.contains("the database belongs to"), "{error}");
+    assert_eq!(snapshot(&mut database.admin()), before);
 
     // Retire Collection 1 (and verify idempotent uppercase repeat).
-    let first = run_control(&["retire-collection", &c1_hex, control_path]);
+    let first = run_control(&[
+        "retire-collection",
+        &c1_hex,
+        control_path,
+        "--expected-origin",
+        HUB_A.0,
+    ]);
     assert!(
         first.status.success(),
         "{}",
