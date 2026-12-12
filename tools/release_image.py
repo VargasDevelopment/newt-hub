@@ -243,14 +243,23 @@ def extract_base_images(dockerfile_text: str) -> tuple[str, ...]:
     # Join backslash-continued lines before scanning directives.
     joined = re.sub(r"\\[ \t]*\n(?:[ \t]*#[^\n]*\n)*", " ", dockerfile_text)
 
+    first_from = FROM_LINE_RE.search(joined)
+    preamble = joined[:first_from.start()] if first_from else ""
+    stage_args = re.findall(r"^[ \t]*(?i:ARG)[ \t]+(.*\bHUB_IMAGE_STAGE\b.*)$", preamble, re.MULTILINE)
+    stage_default = None
+    if len(stage_args) == 1:
+        stage_default = re.fullmatch(r"HUB_IMAGE_STAGE=([a-zA-Z0-9_-]+)", stage_args[0].strip())
     for image, alias in FROM_LINE_RE.findall(joined):
+        # Release builds leave this Railway selector at its default. Accept
+        # only an already-declared stage, whose own base was checked above.
+        if image == "${HUB_IMAGE_STAGE}" and stage_default and stage_default[1].lower() in stages:
+            image = stage_default[1]
+        if image.lower() != "scratch" and image.lower() not in stages:
+            _validate_external_image_pin(image, context="FROM")
+            if image not in external:
+                external.append(image)
         if alias:
             stages.add(alias.lower())
-        if image.lower() == "scratch" or image.lower() in stages:
-            continue
-        _validate_external_image_pin(image, context="FROM")
-        if image not in external:
-            external.append(image)
 
     for context, pattern in (("COPY --from", COPY_FROM_RE), ("RUN --mount", MOUNT_FROM_RE)):
         for source in pattern.findall(joined):

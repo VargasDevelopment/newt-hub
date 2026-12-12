@@ -188,11 +188,13 @@ class CompatibilityAndPinTests(unittest.TestCase):
 
     def test_dockerfile_negative_controls_reject_unpinned_or_latest_base(self) -> None:
         pinned = (
+            "ARG HUB_IMAGE_STAGE=runtime\n"
             "FROM --platform=$BUILDPLATFORM \\\n"
             "  # comment inside continuation\n"
             "  rust:1.93.1-bookworm@sha256:" + ("1" * 64) + " AS build\n"
             "FROM build AS verify\n"
-            "FROM debian:bookworm-slim@sha256:" + ("2" * 64) + "\n"
+            "FROM debian:bookworm-slim@sha256:" + ("2" * 64) + " AS runtime\n"
+            "FROM ${HUB_IMAGE_STAGE}\n"
         )
         self.assertEqual(len(release_image.extract_base_images(pinned)), 2)
 
@@ -201,6 +203,12 @@ class CompatibilityAndPinTests(unittest.TestCase):
             ("truncated digest", "FROM debian:bookworm-slim@sha256:deadbeef\n"),
             ("latest tag with digest", "FROM debian:latest@sha256:" + ("1" * 64) + "\n"),
             ("variable image", "ARG BASE=debian:bookworm-slim\nFROM ${BASE}\n"),
+            ("stage selector pointing outside the file", pinned.replace("STAGE=runtime", "STAGE=debian")),
+            (
+                "duplicate global stage selector",
+                pinned.replace("ARG HUB_IMAGE_STAGE=runtime\n",
+                               "ARG HUB_IMAGE_STAGE=runtime\narg HUB_IMAGE_STAGE=debian:latest\n"),
+            ),
             ("no external base", "FROM scratch\n"),
             (
                 "unpinned COPY --from",

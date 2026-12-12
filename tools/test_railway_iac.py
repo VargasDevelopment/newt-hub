@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Guard the staged Railway service boundaries without Railway access."""
+
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+PRIVATE = "networking: { serviceDomains: {}, customDomains: {}, tcpProxies: {} }"
+PG_IMAGE = r"postgres:17\.11-bookworm@sha256:[a-f0-9]{64}"
+SERVICE_ENV = {
+    "hub-server": {
+        "HUB_TUNNEL_HOST", "HUB_ORIGIN", "HUB_DATASET", "HUB_LOG_DEVICE_KEY",
+        "HUB_TLS_CERT_PEM", "HUB_TLS_KEY_PEM", "HUB_DATABASE_URL",
+    },
+    "hub-db": {"POSTGRES_PASSWORD", "HUB_OWNER_PASSWORD", "HUB_APP_PASSWORD", "HUB_BACKUP_PASSWORD"},
+    "hub-backup": {
+        "HUB_IMAGE_STAGE", "HUB_BACKUP_DATABASE_URL", "HUB_BACKUP_RECIPIENT", "HUB_BACKUP_TARGET",
+        "HUB_DATASET", "HUB_ORIGIN", "HUB_R2_ACCOUNT", "HUB_R2_BUCKET", "HUB_R2_ACCESS_KEY_ID",
+        "HUB_R2_SECRET_ACCESS_KEY",
+    },
+    "hub-tunnel": {"TUNNEL_TOKEN", "TUNNEL_ORIGIN_CA_PEM", "TUNNEL_POST_QUANTUM"},
+}
+
+
+def service_body(config: str, name: str) -> str:
+    match = re.search(rf'^  const \w+ = service\("{name}", \{{\n(.*?)^  \}}\);$', config, re.M | re.S)
+    return match[1] if match else ""
+
+
+def env_names(body: str) -> set[str]:
+    block = re.search(r'^    env: \{\n(.*?)^    \},$', body, re.M | re.S)
+    if not block:
+        return set()
+    lines = block[1].splitlines()
+    names = re.findall(r'^      ([A-Z_0-9]+): .+,$', block[1], re.M)
+    # Keep variable declarations explicit so spreads cannot bypass the guard.
+    return set(names) if len(set(names)) == len(lines) else set()
+
+
+def violations(config: str, dockerfile: str, db_dockerfile: str, compose: str) -> list[str]:
+    services = {name: service_body(config, name) for name in SERVICE_ENV}
+    hub, db, backup, tunnel = (services[name] for name in ("hub-server", "hub-db", "hub-backup", "hub-tunnel"))
+    checks = {
+        "production branch and checks": (
+            re.findall(r'\bbranch:\s*"([^"]+)"', config) == ["production"]
+            and re.findall(r'\bcheckSuites:\s*(\w+)', config) == ["true"]
+            and 'source: github(repository, source),' in hub
+            and 'source: github(repository, source),' in backup
+            and 'source: github(repository, { ...source, rootDirectory: "/deploy/db" }),' in db
+            and 'source: github(repository, { ...source, rootDirectory: "/deploy/tunnel" }),' in tunnel
+        ),
+        "Hub database and control volume": (
+            'HUB_DATABASE_URL: preserve()' in hub and 'volumeMounts: { "/data": data }' in hub
+        ),
+        **{f"service variables for {name}": env_names(body) == SERVICE_ENV[name] for name, body in services.items()},
+        "DB and backup private networking": all(
+            PRIVATE in body and not re.search(r'\b(?:domains|tcp|tcpProxies):', body.replace(PRIVATE, ""))
+            for body in (db, backup)
+        ),
+        "DB volume and schedules": (
+            'volume("hub-pg", { sizeMB: 1024 })' in config
+            and 'requiredMountPath: "/var/lib/postgresql/data"' in db
+            and '"/var/lib/postgresql/data": { ...pg, backupSchedules: [] }' in db
+        ),
+        "PGDATA subdirectory": bool(re.search(r'^ENV PGDATA=/var/lib/postgresql/data/pgdata\s', db_dockerfile, re.M)),
+        "PostgreSQL image parity": (
+            (images := re.findall(rf"^FROM ({PG_IMAGE})\s", db_dockerfile, re.M))
+            and images == re.findall(rf"^FROM ({PG_IMAGE}) AS postgres-base$", dockerfile, re.M)
+            and images == re.findall(rf"^    image: ({PG_IMAGE})$", compose, re.M)
+        ),
+        "backup stage": (
+            'HUB_IMAGE_STAGE: "backup"' in backup and 'HUB_BACKUP_TARGET: "s3"' in backup
+            and 'ARG HUB_IMAGE_STAGE=runtime\n' in dockerfile and dockerfile.endswith('FROM ${HUB_IMAGE_STAGE}\n')
+        ),
+    }
+    return [description for description, passed in checks.items() if not passed]
+
+
+class RailwayIaC(unittest.TestCase):
+    def test_staged_configuration_and_controls(self):
+        config, dockerfile, db_dockerfile, compose = (
+            (ROOT / file).read_text()
+            for file in (".railway/railway.ts", "Dockerfile", "deploy/db/Dockerfile", "compose.yaml")
+        )
+        self.assertEqual(violations(config, dockerfile, db_dockerfile, compose), [])
+
+        for service, anchor, variable in (
+            ("hub-server", "HUB_DATABASE_URL: preserve(),", "HUB_R2_SECRET_ACCESS_KEY"),
+            ("hub-server", "HUB_DATABASE_URL: preserve(),", "HUB_BACKUP_RECIPIENT"),
+            ("hub-backup", "HUB_BACKUP_DATABASE_URL: preserve(),", "HUB_OWNER_PASSWORD"),
+            ("hub-backup", "HUB_BACKUP_DATABASE_URL: preserve(),", "HUB_TLS_KEY_PEM"),
+        ):
+            with self.subTest(leaked_variable=variable):
+                leaked = config.replace(anchor, f"{anchor}\n      {variable}: preserve(),")
+                self.assertEqual(violations(leaked, dockerfile, db_dockerfile, compose), [f"service variables for {service}"])
+        drifted = re.sub(PG_IMAGE, "postgres:17.11-bookworm@sha256:" + "0" * 64, db_dockerfile)
+        self.assertEqual(violations(config, dockerfile, drifted, compose), ["PostgreSQL image parity"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

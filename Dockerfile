@@ -1,3 +1,7 @@
+# Railway passes service variables as build arguments. Its IaC build schema
+# has no target field, so the backup service selects its stage through this ARG.
+ARG HUB_IMAGE_STAGE=runtime
+
 # PostgreSQL 17 for the storage tests, from the official image pinned by
 # digest. The tree keeps Debian's layout so the binaries find their share and
 # library directories, carries their shared libraries (glibc excepted), and
@@ -96,7 +100,7 @@ USER postgres
 ENTRYPOINT ["/usr/local/bin/backup.sh"]
 CMD ["schedule"]
 
-FROM debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
+FROM debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates util-linux \
     && rm -rf /var/lib/apt/lists/*
@@ -108,3 +112,5 @@ LABEL org.opencontainers.image.version="${HUB_VERSION}" \
       org.opencontainers.image.revision="${HUB_REVISION}" \
       org.opencontainers.image.source="https://github.com/VargasDevelopment/newt-hub"
 ENTRYPOINT ["/usr/local/bin/start-hub.sh"]
+
+FROM ${HUB_IMAGE_STAGE}
