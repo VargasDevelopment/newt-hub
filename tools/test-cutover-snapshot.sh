@@ -20,6 +20,8 @@ helper_fails() {
     printf '%s\n' "$output"
 }
 
+# The fixtures replace /data and /run/hub, so refuse anything but a fresh container.
+[[ ! -e /data && ! -e /run/hub ]] || fail "run only in a disposable container"
 workspace=$(mktemp -d)
 trap 'rm -rf -- "$workspace"' EXIT
 export HUB_DATASET=synthetic HUB_ORIGIN=https://hub.example.com TEST_R2="$workspace/r2"
@@ -70,7 +72,15 @@ else
     if [[ ${TEST_R2_CORRUPT_READ:-} == yes ]]; then printf x >> "$output"; fi
 fi
 CURL
-chmod +x "$workspace/bin/curl"
+cat > "$workspace/bin/sha256sum" <<'SHA'
+#!/bin/bash
+# Fail on request for one file, as a read error would.
+for argument; do
+    [[ -z ${TEST_SHA256_FAIL:-} || $argument != "$TEST_SHA256_FAIL" ]] || exit 1
+done
+exec /usr/bin/sha256sum "$@"
+SHA
+chmod +x "$workspace/bin/curl" "$workspace/bin/sha256sum"
 export PATH="$workspace/bin:$PATH"
 
 # A frozen SQLite Hub: offline, with its last committed row still in the WAL
@@ -143,11 +153,23 @@ snapshot_requires_offline_fence() {
     done
 }
 
+# A read-only check may leave an empty WAL behind; only the data must stay unchanged.
+source_state() {
+    { cat "$database"; [[ ! -e $database-wal ]] || cat "$database-wal"; } | sha256sum
+}
+
+# The helper refuses the source, leaving it, any WAL and R2 unchanged.
+source_refused() {
+    local test=$1 before
+    before=$(source_state)
+    helper_fails "$test" source snapshot
+    [[ $(source_state) == "$before" && -z $(ls -A "$TEST_R2") ]] || fail "$test"
+}
+
 snapshot_refuses_unverified_source() {
     local reader
     make_source
-    HUB_ORIGIN=https://another.example.com helper_fails snapshot_refuses_unverified_source source snapshot
-    [[ -z $(ls -A "$TEST_R2") ]] || fail snapshot_refuses_unverified_source
+    HUB_ORIGIN=https://another.example.com source_refused snapshot_refuses_unverified_source
     # A reader holding a snapshot open keeps the WAL from being folded in.
     make_source
     sqlite3 -batch "$database" 'BEGIN;' 'SELECT count(*) FROM collections;' '.shell sleep 60' >/dev/null &
@@ -194,6 +216,39 @@ verify_proves_source_parity() {
         "$(digest "$TEST_R2/$object")"
 }
 
+snapshot_refuses_other_databases() {
+    make_source
+    sqlite3 "$database" 'PRAGMA application_id=1' >/dev/null
+    source_refused snapshot_refuses_other_databases
+    make_source
+    sqlite3 "$database" 'PRAGMA user_version=7' >/dev/null
+    source_refused snapshot_refuses_other_databases
+}
+
+# Damage the collections table in the file itself, with the WAL folded in.
+snapshot_checks_integrity() {
+    local page
+    make_source
+    sqlite3 "$database" 'PRAGMA wal_checkpoint(TRUNCATE)' >/dev/null
+    page=$(sqlite3 "$database" "SELECT rootpage FROM sqlite_schema WHERE name = 'collections'")
+    printf '\xff%.0s' {1..64} | dd of="$database" bs=1 seek=$(((page - 1) * 4096 + 8)) conv=notrunc status=none
+    source_refused snapshot_checks_integrity
+}
+
+snapshot_refuses_oversized_source() {
+    make_source
+    sqlite3 "$database" 'PRAGMA wal_checkpoint(TRUNCATE);
+        INSERT INTO collections VALUES (zeroblob(64 * 1024 * 1024))' >/dev/null
+    helper_fails snapshot_refuses_oversized_source source snapshot
+    [[ -z $(ls -A "$TEST_R2") ]] || fail snapshot_refuses_oversized_source
+}
+
+snapshot_propagates_hash_failure() {
+    make_source
+    TEST_SHA256_FAIL=$database helper_fails snapshot_propagates_hash_failure source snapshot
+    [[ -z $(ls -A "$TEST_R2") ]] || fail snapshot_propagates_hash_failure
+}
+
 test_configuration() {
     local classical
     make_source
@@ -211,6 +266,10 @@ case "${1:-all}" in
         snapshot_round_trip
         snapshot_requires_offline_fence
         snapshot_refuses_unverified_source
+        snapshot_refuses_other_databases
+        snapshot_checks_integrity
+        snapshot_refuses_oversized_source
+        snapshot_propagates_hash_failure
         snapshot_refuses_overwrite
         snapshot_verifies_readback
         verify_refuses_wrong_ciphertext
@@ -218,7 +277,9 @@ case "${1:-all}" in
         test_configuration
         echo 'PASS SQLite cutover snapshot, readback and offline verification'
         ;;
-    snapshot_requires_offline_fence|snapshot_refuses_unverified_source|snapshot_refuses_overwrite|\
+    snapshot_requires_offline_fence|snapshot_refuses_unverified_source|snapshot_refuses_other_databases|\
+    snapshot_checks_integrity|snapshot_refuses_oversized_source|snapshot_propagates_hash_failure|\
+    snapshot_refuses_overwrite|\
     snapshot_verifies_readback|verify_refuses_wrong_ciphertext|verify_proves_source_parity)
         "$1"
         ;;

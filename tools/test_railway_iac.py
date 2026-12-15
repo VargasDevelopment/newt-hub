@@ -100,15 +100,18 @@ class RailwayIaC(unittest.TestCase):
             with self.subTest(leaked_variable=variable):
                 leaked = config.replace(anchor, f"{anchor}\n      {variable}: preserve(),")
                 self.assertEqual(violations(leaked, dockerfile, db_dockerfile, compose), [f"service variables for {service}"])
-        runtime = 'HUB_IMAGE_STAGE: "runtime",'
-        cutover = config.replace(runtime, 'HUB_IMAGE_STAGE: "cutover",')
-        self.assertEqual(violations(cutover, dockerfile, db_dockerfile, compose), [])
-        for stage in ('"backup"', '"verify"', '"build"', '"Cutover"', "preserve()"):
+        # Whichever allowed stage is checked in, try each declaration in its place.
+        selected = re.search(SERVER_STAGE, service_body(config, "hub-server"), re.M)[0].strip()
+        for stage, expected in (
+            ('"runtime"', []), ('"cutover"', []), ('"backup"', ["server image stage"]),
+            ('"verify"', ["server image stage"]), ('"build"', ["server image stage"]),
+            ('"Cutover"', ["server image stage"]), ("preserve()", ["server image stage"]),
+        ):
             with self.subTest(server_stage=stage):
-                drifted = config.replace(runtime, f"HUB_IMAGE_STAGE: {stage},")
-                self.assertEqual(violations(drifted, dockerfile, db_dockerfile, compose), ["server image stage"])
+                drifted = config.replace(selected, f"HUB_IMAGE_STAGE: {stage},")
+                self.assertEqual(violations(drifted, dockerfile, db_dockerfile, compose), expected)
         self.assertEqual(
-            violations(config.replace(f"\n      {runtime}", ""), dockerfile, db_dockerfile, compose),
+            violations(config.replace(f"\n      {selected}", ""), dockerfile, db_dockerfile, compose),
             ["service variables for hub-server", "server image stage"],
         )
         rebased = dockerfile.replace("FROM runtime AS cutover\n", "FROM backup AS cutover\n")

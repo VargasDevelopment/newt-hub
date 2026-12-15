@@ -12,6 +12,8 @@
 # an age with hybrid recipients), so it repeats backup.sh's R2 request rather
 # than sourcing it.
 set -euo pipefail
+# A failed command inside $(...) must fail its caller, never yield an empty value.
+shopt -s inherit_errexit
 umask 077
 ulimit -c 0
 
@@ -82,13 +84,14 @@ snapshot() (
     stage=source
     database="/data/$HUB_DATASET/hub.sqlite"
     [[ -f $database && ! -L $database && ! -s $database-journal ]] || exit 1
-    # Fold the WAL into the file and check it in one connection. Closing the
-    # last connection removes the WAL, so the file alone is the database.
-    checks=$(sqlite3 -batch -bail "$database" 'PRAGMA wal_checkpoint(TRUNCATE);
-        PRAGMA integrity_check; PRAGMA application_id; PRAGMA user_version;
-        SELECT origin FROM hub;')
-    [[ $checks == $'0|0|0\nok\n1313363266\n8\n'"$HUB_ORIGIN" ]] || exit 1
-    [[ ! -s $database-wal && ! -s $database-journal ]] || exit 1
+    # Check the database, its WAL included, without changing it. Only then
+    # fold the WAL into the file: closing the last connection removes the
+    # WAL, so the file alone is the database.
+    checks=$(sqlite3 -batch -bail -readonly "$database" 'PRAGMA integrity_check;
+        PRAGMA application_id; PRAGMA user_version; SELECT origin FROM hub;')
+    [[ $checks == $'ok\n1313363266\n8\n'"$HUB_ORIGIN" ]] || exit 1
+    checkpoint=$(sqlite3 -batch -bail "$database" 'PRAGMA wal_checkpoint(TRUNCATE);')
+    [[ $checkpoint == '0|0|0' && ! -s $database-wal && ! -s $database-journal ]] || exit 1
     check_size "$database"
     source_sha256=$(sha256 "$database")
 

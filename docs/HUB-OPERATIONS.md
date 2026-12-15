@@ -277,10 +277,12 @@ then has no R2 variables. It writes nothing unless:
 
 - `/data/control/offline` and `/run/hub/offline` both exist, so this
   container started offline and its Hub listener never ran;
-- `PRAGMA wal_checkpoint(TRUNCATE)` folds the WAL into the file with no
-  reader in the way, and the file then passes `integrity_check` with
-  application ID 1313363266, schema version 8 and `HUB_ORIGIN`, with no
-  non-empty `-wal` or `-journal` left;
+- the database, read with its WAL through a read-only connection, passes
+  `integrity_check` with application ID 1313363266, schema version 8 and
+  `HUB_ORIGIN`. A database refused here keeps its data unchanged;
+- `PRAGMA wal_checkpoint(TRUNCATE)` then folds the WAL into the file with
+  no reader in the way, leaving no non-empty `-wal` or `-journal`;
+- the file is under 64 MiB;
 - the recipient is a hybrid `age1pq1…` recipient. SQLite builds that
   install Debian's age 1.1.1 can't encrypt to one. Upgrade the SQLite Hub
   to a build with the pinned age v1.4.0 first, as the hybrid backup gate
