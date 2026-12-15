@@ -2,15 +2,18 @@ import { defineRailway, github, preserve, project, service, volume } from "railw
 
 export default defineRailway((ctx) => {
   if (!ctx.projectName) throw new Error("Railway project name is required");
-  const repository = "VargasDevelopment/newt-hub";
-  const source = {
-    branch: "production",
-    checkSuites: true,
-  };
+
+  // An omitted region plans a destructive reset on existing volumes.
+  const region = "us-east4-eqdc4a";
+  const data = volume("hub-data", { sizeMB: 1024, region });
+  const pg = volume("hub-pg", { sizeMB: 1024, region });
+
+  // github() defaults to main. Leave promotion to the operator on all four services.
+  const source = github("VargasDevelopment/newt-hub", { branch: null, checkSuites: null });
   const tunnel = service("hub-tunnel", {
     replicas: 1,
-    source: github(repository, { ...source, rootDirectory: "/deploy/tunnel" }),
-    build: { builder: "DOCKERFILE", watchPatterns: ["/deploy/tunnel/**"] },
+    source: { ...source, rootDirectory: "/deploy/tunnel" },
+    build: { builder: "RAILPACK", watchPatterns: ["/deploy/tunnel/**"] },
     deploy: { sleepApplication: false },
     env: {
       TUNNEL_TOKEN: preserve(),
@@ -18,20 +21,19 @@ export default defineRailway((ctx) => {
       TUNNEL_POST_QUANTUM: preserve(),
     },
   });
-  const data = volume("hub-data", { sizeMB: 1024 });
+
   // Railway passes HUB_IMAGE_STAGE to the Dockerfile as a build argument:
   // "runtime", or "cutover" (runtime plus newt-hub-migrate) from Decision P
   // until its reverse-copy window closes.
   const hub = service("hub-server", {
     replicas: 1,
-    source: github(repository, source),
-    build: { builder: "DOCKERFILE", dockerfilePath: "Dockerfile" },
+    source,
+    build: { builder: "RAILPACK", dockerfilePath: "Dockerfile" },
     deploy: {
       sleepApplication: false,
       requiredMountPath: "/data",
       restartPolicyType: "ALWAYS",
     },
-    volumeMounts: { "/data": data },
     env: {
       HUB_IMAGE_STAGE: "cutover",
       HUB_TUNNEL_HOST: tunnel.env.RAILWAY_PRIVATE_DOMAIN,
@@ -43,18 +45,24 @@ export default defineRailway((ctx) => {
       HUB_DATABASE_URL: preserve(),
     },
   });
-  const pg = volume("hub-pg", { sizeMB: 1024 });
+  // The SDK drops backupSchedules from volumeMounts. Set it on each attachment.
+  hub.volumeAttachments = {
+    [data.name]: { volume: data.address, mountPath: "/data", backupSchedules: [] },
+  };
+
   const db = service("hub-db", {
     replicas: 1,
-    source: github(repository, { ...source, rootDirectory: "/deploy/db" }),
-    build: { builder: "DOCKERFILE", watchPatterns: ["/deploy/db/**"] },
+    source: { ...source, rootDirectory: "/deploy/db" },
+    build: { builder: "RAILPACK", watchPatterns: ["/deploy/db/**"] },
     deploy: {
       sleepApplication: false,
       requiredMountPath: "/var/lib/postgresql/data",
       restartPolicyType: "ALWAYS",
     },
-    networking: { serviceDomains: {}, customDomains: {}, tcpProxies: {} },
-    volumeMounts: { "/var/lib/postgresql/data": { ...pg, backupSchedules: [] } },
+    // The SDK reads custom domains and TCP proxies from top-level options.
+    networking: { serviceDomains: {} },
+    domains: [],
+    tcp: [],
     env: {
       POSTGRES_PASSWORD: preserve(),
       HUB_OWNER_PASSWORD: preserve(),
@@ -62,12 +70,18 @@ export default defineRailway((ctx) => {
       HUB_BACKUP_PASSWORD: preserve(),
     },
   });
+  db.volumeAttachments = {
+    [pg.name]: { volume: pg.address, mountPath: "/var/lib/postgresql/data", backupSchedules: [] },
+  };
+
   const backup = service("hub-backup", {
     replicas: 1,
-    source: github(repository, source),
+    source,
     build: { builder: "DOCKERFILE", dockerfilePath: "Dockerfile" },
     deploy: { sleepApplication: false, restartPolicyType: "ALWAYS" },
-    networking: { serviceDomains: {}, customDomains: {}, tcpProxies: {} },
+    networking: { serviceDomains: {} },
+    domains: [],
+    tcp: [],
     env: {
       HUB_IMAGE_STAGE: "backup",
       HUB_BACKUP_DATABASE_URL: preserve(),
