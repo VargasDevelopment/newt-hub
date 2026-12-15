@@ -38,13 +38,14 @@ r2_configured() {
 }
 
 r2_object() {
-    local object=$1
+    # Not named object: on_exit would report this local if curl fails here.
+    local path=$1
     shift
     # curl reads the signing key on stdin. Disable its rc file and proxies.
     printf 'user = "%s:%s"\n' "$HUB_R2_ACCESS_KEY_ID" "$HUB_R2_SECRET_ACCESS_KEY" |
         curl --disable --config - --silent --fail --proto '=https' --noproxy '*' \
             --connect-timeout 10 --max-time 300 --aws-sigv4 'aws:amz:auto:s3' "$@" \
-            "https://$HUB_R2_ACCOUNT.r2.cloudflarestorage.com/$HUB_R2_BUCKET/$object"
+            "https://$HUB_R2_ACCOUNT.r2.cloudflarestorage.com/$HUB_R2_BUCKET/$path"
 }
 
 fetch() {
