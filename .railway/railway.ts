@@ -33,7 +33,7 @@ export default defineRailway((ctx) => {
     },
     volumeMounts: { "/data": data },
     env: {
-      HUB_IMAGE_STAGE: "runtime",
+      HUB_IMAGE_STAGE: "cutover",
       HUB_TUNNEL_HOST: tunnel.env.RAILWAY_PRIVATE_DOMAIN,
       HUB_ORIGIN: preserve(),
       HUB_DATASET: preserve(),
