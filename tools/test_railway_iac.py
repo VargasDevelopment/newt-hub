@@ -6,7 +6,9 @@ import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PRIVATE = "networking: { serviceDomains: {}, customDomains: {}, tcpProxies: {} }"
+PRIVATE = """    networking: { serviceDomains: {} },
+    domains: [],
+    tcp: [],"""
 PG_IMAGE = r"postgres:17\.11-bookworm@sha256:[a-f0-9]{64}"
 # The server builds the runtime image, or for Decision P the cutover image:
 # the same image plus newt-hub-migrate. Never another Dockerfile stage.
@@ -41,6 +43,14 @@ def env_names(body: str) -> set[str]:
     return set(names) if len(set(names)) == len(lines) else set()
 
 
+def has_mount(config: str, body: str, service: str, volume: str, path: str) -> bool:
+    # The SDK ignores schedules on volumeMounts, so guard the emitted attachment.
+    attachment = f"""  {service}.volumeAttachments = {{
+    [{volume}.name]: {{ volume: {volume}.address, mountPath: "{path}", backupSchedules: [] }},
+  }};"""
+    return f'      requiredMountPath: "{path}",' in body.splitlines() and attachment in config
+
+
 def violations(config: str, dockerfile: str, db_dockerfile: str, compose: str) -> list[str]:
     services = {name: service_body(config, name) for name in SERVICE_ENV}
     hub, db, backup, tunnel = (services[name] for name in ("hub-server", "hub-db", "hub-backup", "hub-tunnel"))
@@ -58,24 +68,23 @@ def violations(config: str, dockerfile: str, db_dockerfile: str, compose: str) -
             and '    build: { builder: "RAILPACK", dockerfilePath: "Dockerfile" },' in hub.splitlines()
             and '    build: { builder: "DOCKERFILE", dockerfilePath: "Dockerfile" },' in backup.splitlines()
         ),
+        "project resources": (
+            '  return project(ctx.projectName, { resources: [hub, tunnel, db, backup, data, pg] });' in lines
+        ),
         "volume regions": (
             '  const region = "us-east4-eqdc4a";' in lines
             and '  const data = volume("hub-data", { sizeMB: 1024, region });' in lines
             and '  const pg = volume("hub-pg", { sizeMB: 1024, region });' in lines
         ),
         "Hub database and control volume": (
-            'HUB_DATABASE_URL: preserve()' in hub and 'requiredMountPath: "/data"' in hub
-            and 'volumeMounts: { "/data": { ...data, backupSchedules: [] } }' in hub
+            'HUB_DATABASE_URL: preserve()' in hub and has_mount(config, hub, "hub", "data", "/data")
         ),
         **{f"service variables for {name}": env_names(body) == SERVICE_ENV[name] for name, body in services.items()},
         "DB and backup private networking": all(
-            PRIVATE in body and not re.search(r'\b(?:domains|tcp|tcpProxies):', body.replace(PRIVATE, ""))
+            PRIVATE in body and not re.search(r'\b(?:networking|domains|tcp|tcpProxies):', body.replace(PRIVATE, ""))
             for body in (db, backup)
         ),
-        "DB volume and schedules": (
-            'requiredMountPath: "/var/lib/postgresql/data"' in db
-            and 'volumeMounts: { "/var/lib/postgresql/data": { ...pg, backupSchedules: [] } }' in db
-        ),
+        "DB volume and schedules": has_mount(config, db, "db", "pg", "/var/lib/postgresql/data"),
         "PGDATA subdirectory": bool(re.search(r'^ENV PGDATA=/var/lib/postgresql/data/pgdata\s', db_dockerfile, re.M)),
         "PostgreSQL image parity": (
             (images := re.findall(rf"^FROM ({PG_IMAGE})\s", db_dockerfile, re.M))
@@ -103,22 +112,57 @@ class RailwayIaC(unittest.TestCase):
     def test_plan_drift_controls(self):
         for name in ("hub-data", "hub-pg"):
             declaration = f'volume("{name}", {{ sizeMB: 1024, region }})'
-            with self.subTest(missing_region=name):
-                drifted = self.config.replace(declaration, declaration.replace(", region", ""))
-                self.assertEqual(violations(drifted, *self.inputs), ["volume regions"])
+            for region in ("", ", region: null"):
+                with self.subTest(volume=name, region=region):
+                    drifted = self.config.replace(declaration, declaration.replace(", region", region))
+                    self.assertEqual(violations(drifted, *self.inputs), ["volume regions"])
 
         for original, replacement, expected in (
             ("us-east4-eqdc4a", "another-region", "volume regions"),
+            ("data, pg]", "data]", "project resources"),
             ("branch: null, ", "", "manual promotion"),
             ("branch: null", 'branch: "production"', "manual promotion"),
+            (", checkSuites: null", "", "manual promotion"),
             ("checkSuites: null", "checkSuites: true", "manual promotion"),
-            ('builder: "RAILPACK"', 'builder: "DOCKERFILE"', "service builders"),
-            ("...data, backupSchedules: []", '...data, backupSchedules: ["DAILY"]', "Hub database and control volume"),
-            ("...pg, backupSchedules: []", '...pg, backupSchedules: ["DAILY"]', "DB volume and schedules"),
         ):
-            with self.subTest(drift=replacement):
+            with self.subTest(original=original, replacement=replacement):
                 drifted = self.config.replace(original, replacement, 1)
                 self.assertEqual(violations(drifted, *self.inputs), [expected])
+
+    def test_service_drift_controls(self):
+        for name in SERVICE_ENV:
+            body = service_body(self.config, name)
+            builder, other = ("DOCKERFILE", "RAILPACK") if name == "hub-backup" else ("RAILPACK", "DOCKERFILE")
+            changes = [(builder, other, "service builders")]
+            if name in ("hub-db", "hub-tunnel"):
+                changes.extend([
+                    ("...source,", '...source, branch: "production",', "manual promotion"),
+                    (f', rootDirectory: "/deploy/{name.removeprefix("hub-")}"', "", "manual promotion"),
+                ])
+            else:
+                changes.append(("source,", 'source: { ...source, branch: "production" },', "manual promotion"))
+            if name in ("hub-db", "hub-backup"):
+                changes.extend([
+                    ("domains: []", 'domains: ["hub.example.com"]', "DB and backup private networking"),
+                    ("tcp: []", "tcp: [5432]", "DB and backup private networking"),
+                ])
+            for original, replacement, expected in changes:
+                with self.subTest(service=name, field=original):
+                    drifted = self.config.replace(body, body.replace(original, replacement, 1))
+                    self.assertEqual(violations(drifted, *self.inputs), [expected])
+
+    def test_mount_drift_controls(self):
+        for path, expected in (
+            ("/data", "Hub database and control volume"),
+            ("/var/lib/postgresql/data", "DB volume and schedules"),
+        ):
+            for original, replacement in (
+                (f'requiredMountPath: "{path}",', ""),
+                (f'mountPath: "{path}", backupSchedules: []', f'mountPath: "{path}", backupSchedules: ["DAILY"]'),
+            ):
+                with self.subTest(mount=path, field=original):
+                    drifted = self.config.replace(original, replacement)
+                    self.assertEqual(violations(drifted, *self.inputs), [expected])
 
     def test_staged_configuration_and_controls(self):
         config = self.config

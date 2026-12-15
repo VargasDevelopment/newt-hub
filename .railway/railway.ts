@@ -34,7 +34,6 @@ export default defineRailway((ctx) => {
       requiredMountPath: "/data",
       restartPolicyType: "ALWAYS",
     },
-    volumeMounts: { "/data": { ...data, backupSchedules: [] } },
     env: {
       HUB_IMAGE_STAGE: "cutover",
       HUB_TUNNEL_HOST: tunnel.env.RAILWAY_PRIVATE_DOMAIN,
@@ -46,6 +45,11 @@ export default defineRailway((ctx) => {
       HUB_DATABASE_URL: preserve(),
     },
   });
+  // The SDK drops backupSchedules from volumeMounts. Set it on each attachment.
+  hub.volumeAttachments = {
+    [data.name]: { volume: data.address, mountPath: "/data", backupSchedules: [] },
+  };
+
   const db = service("hub-db", {
     replicas: 1,
     source: { ...source, rootDirectory: "/deploy/db" },
@@ -55,8 +59,10 @@ export default defineRailway((ctx) => {
       requiredMountPath: "/var/lib/postgresql/data",
       restartPolicyType: "ALWAYS",
     },
-    networking: { serviceDomains: {}, customDomains: {}, tcpProxies: {} },
-    volumeMounts: { "/var/lib/postgresql/data": { ...pg, backupSchedules: [] } },
+    // The SDK reads custom domains and TCP proxies from top-level options.
+    networking: { serviceDomains: {} },
+    domains: [],
+    tcp: [],
     env: {
       POSTGRES_PASSWORD: preserve(),
       HUB_OWNER_PASSWORD: preserve(),
@@ -64,12 +70,18 @@ export default defineRailway((ctx) => {
       HUB_BACKUP_PASSWORD: preserve(),
     },
   });
+  db.volumeAttachments = {
+    [pg.name]: { volume: pg.address, mountPath: "/var/lib/postgresql/data", backupSchedules: [] },
+  };
+
   const backup = service("hub-backup", {
     replicas: 1,
     source,
     build: { builder: "DOCKERFILE", dockerfilePath: "Dockerfile" },
     deploy: { sleepApplication: false, restartPolicyType: "ALWAYS" },
-    networking: { serviceDomains: {}, customDomains: {}, tcpProxies: {} },
+    networking: { serviceDomains: {} },
+    domains: [],
+    tcp: [],
     env: {
       HUB_IMAGE_STAGE: "backup",
       HUB_BACKUP_DATABASE_URL: preserve(),
