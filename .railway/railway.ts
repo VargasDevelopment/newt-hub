@@ -19,6 +19,9 @@ export default defineRailway((ctx) => {
     },
   });
   const data = volume("hub-data", { sizeMB: 1024 });
+  // Railway passes HUB_IMAGE_STAGE to the Dockerfile as a build argument:
+  // "runtime", or "cutover" (runtime plus newt-hub-migrate) from Decision P
+  // until its reverse-copy window closes.
   const hub = service("hub-server", {
     replicas: 1,
     source: github(repository, source),
@@ -30,6 +33,7 @@ export default defineRailway((ctx) => {
     },
     volumeMounts: { "/data": data },
     env: {
+      HUB_IMAGE_STAGE: "runtime",
       HUB_TUNNEL_HOST: tunnel.env.RAILWAY_PRIVATE_DOMAIN,
       HUB_ORIGIN: preserve(),
       HUB_DATASET: preserve(),

@@ -8,9 +8,12 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE = "networking: { serviceDomains: {}, customDomains: {}, tcpProxies: {} }"
 PG_IMAGE = r"postgres:17\.11-bookworm@sha256:[a-f0-9]{64}"
+# The server builds the runtime image, or for Decision P the cutover image:
+# the same image plus newt-hub-migrate. Never another Dockerfile stage.
+SERVER_STAGE = r'^      HUB_IMAGE_STAGE: "(?:runtime|cutover)",$'
 SERVICE_ENV = {
     "hub-server": {
-        "HUB_TUNNEL_HOST", "HUB_ORIGIN", "HUB_DATASET", "HUB_LOG_DEVICE_KEY",
+        "HUB_IMAGE_STAGE", "HUB_TUNNEL_HOST", "HUB_ORIGIN", "HUB_DATASET", "HUB_LOG_DEVICE_KEY",
         "HUB_TLS_CERT_PEM", "HUB_TLS_KEY_PEM", "HUB_DATABASE_URL",
     },
     "hub-db": {"POSTGRES_PASSWORD", "HUB_OWNER_PASSWORD", "HUB_APP_PASSWORD", "HUB_BACKUP_PASSWORD"},
@@ -69,6 +72,9 @@ def violations(config: str, dockerfile: str, db_dockerfile: str, compose: str) -
             and images == re.findall(rf"^FROM ({PG_IMAGE}) AS postgres-base$", dockerfile, re.M)
             and images == re.findall(rf"^    image: ({PG_IMAGE})$", compose, re.M)
         ),
+        "server image stage": (
+            bool(re.search(SERVER_STAGE, hub, re.M)) and bool(re.search(r"^FROM runtime AS cutover$", dockerfile, re.M))
+        ),
         "backup stage": (
             'HUB_IMAGE_STAGE: "backup"' in backup and 'HUB_BACKUP_TARGET: "s3"' in backup
             and 'ARG HUB_IMAGE_STAGE=runtime\n' in dockerfile and dockerfile.endswith('FROM ${HUB_IMAGE_STAGE}\n')
@@ -94,6 +100,19 @@ class RailwayIaC(unittest.TestCase):
             with self.subTest(leaked_variable=variable):
                 leaked = config.replace(anchor, f"{anchor}\n      {variable}: preserve(),")
                 self.assertEqual(violations(leaked, dockerfile, db_dockerfile, compose), [f"service variables for {service}"])
+        runtime = 'HUB_IMAGE_STAGE: "runtime",'
+        cutover = config.replace(runtime, 'HUB_IMAGE_STAGE: "cutover",')
+        self.assertEqual(violations(cutover, dockerfile, db_dockerfile, compose), [])
+        for stage in ('"backup"', '"verify"', '"build"', '"Cutover"', "preserve()"):
+            with self.subTest(server_stage=stage):
+                drifted = config.replace(runtime, f"HUB_IMAGE_STAGE: {stage},")
+                self.assertEqual(violations(drifted, dockerfile, db_dockerfile, compose), ["server image stage"])
+        self.assertEqual(
+            violations(config.replace(f"\n      {runtime}", ""), dockerfile, db_dockerfile, compose),
+            ["service variables for hub-server", "server image stage"],
+        )
+        rebased = dockerfile.replace("FROM runtime AS cutover\n", "FROM backup AS cutover\n")
+        self.assertEqual(violations(config, rebased, db_dockerfile, compose), ["server image stage"])
         drifted = re.sub(PG_IMAGE, "postgres:17.11-bookworm@sha256:" + "0" * 64, db_dockerfile)
         self.assertEqual(violations(config, dockerfile, drifted, compose), ["PostgreSQL image parity"])
 
