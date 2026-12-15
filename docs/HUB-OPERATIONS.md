@@ -275,8 +275,13 @@ and `HUB_R2_*` variables, so it must run before step 2 advances
 `production`: the PostgreSQL images have no `sqlite3`, and `hub-server`
 then has no R2 variables. It writes nothing unless:
 
+- every variable it reads is set and well formed. It checks these first,
+  so a missing variable fails at `configuration` before it touches the
+  database;
 - `/data/control/offline` and `/run/hub/offline` both exist, so this
   container started offline and its Hub listener never ran;
+- the database is a regular file, not a symlink, with no non-empty
+  `-journal`, as the migrate tool requires;
 - the database, read with its WAL through a read-only connection, passes
   `integrity_check` with application ID 1313363266, schema version 8 and
   `HUB_ORIGIN`. A database refused here keeps its data unchanged;
@@ -301,7 +306,8 @@ compares its SHA-256, then prints one receipt:
 ```
 
 Keep the receipt with the cutover records. A failure prints
-`cutover_snapshot_failed` with its stage, and the object if it wrote one.
+`cutover_snapshot_failed` with its stage and, once it has chosen a key,
+the object, so you can check whether anything reached R2.
 Use only an object from an `ok` receipt. Running again writes a new key.
 
 Then, where the age identity lives, check that the object decrypts to that

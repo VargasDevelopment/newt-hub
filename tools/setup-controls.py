@@ -523,10 +523,16 @@ BACKUP_CONTROLS = (
      'if [[ $published == created && $status == 0 ]]; then'),
 )
 CUTOVER_SNAPSHOT_CONTROLS = (
+    ("test_configuration", "age1pq1* ]] && r2_configured", "age1pq1* ]]"),
+    ("test_configuration", "-f $identity ]] && r2_configured", "-f $identity ]]"),
     ("snapshot_requires_offline_fence", "[[ -e /data/control/offline && -e /run/hub/offline ]] || exit 1", "true"),
     ("snapshot_refuses_unverified_source",
      """[[ $checks == $'ok\\n1313363266\\n8\\n'"$HUB_ORIGIN" ]] || exit 1""", "true"),
     ("snapshot_refuses_unverified_source", '-readonly "$database"', '"$database"'),
+    ("snapshot_refuses_unverified_source",
+     "[[ $checkpoint == '0|0|0' && ! -s $database-wal && ! -s $database-journal ]] || exit 1", "true"),
+    ("snapshot_refuses_unexpected_files",
+     "[[ -f $database && ! -L $database && ! -s $database-journal ]] || exit 1", "true"),
     ("snapshot_refuses_other_databases", "PRAGMA application_id;", "SELECT 1313363266;"),
     ("snapshot_refuses_other_databases", "PRAGMA user_version;", "SELECT 8;"),
     ("snapshot_checks_integrity", "PRAGMA integrity_check;", "SELECT char(111, 107);"),

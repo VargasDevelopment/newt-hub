@@ -83,6 +83,15 @@ SHA
 chmod +x "$workspace/bin/curl" "$workspace/bin/sha256sum"
 export PATH="$workspace/bin:$PATH"
 
+# Wait for a background sqlite3 to reach its .shell step, then consume the marker.
+wait_for() {
+    for _ in {1..100}; do
+        if [[ -e $1 ]]; then rm -- "$1"; return; fi
+        sleep 0.1
+    done
+    fail "timed out waiting for $1"
+}
+
 # A frozen SQLite Hub: offline, with its last committed row still in the WAL
 # as a killed writer leaves it.
 make_source() {
@@ -94,15 +103,14 @@ make_source() {
         PRAGMA user_version=8; CREATE TABLE hub (origin TEXT NOT NULL);
         INSERT INTO hub VALUES ('$HUB_ORIGIN'); CREATE TABLE collections (genesis TEXT);" >/dev/null
     sqlite3 -batch "$database" 'PRAGMA wal_autocheckpoint=0;' \
-        "INSERT INTO collections VALUES ('synthetic-canary');" '.shell sleep 60' &
+        "INSERT INTO collections VALUES ('synthetic-canary');" \
+        ".shell touch $workspace/committed; sleep 60" &
     writer=$!
-    for _ in {1..100}; do
-        if [[ -s $database-wal ]]; then break; fi
-        sleep 0.1
-    done
+    wait_for "$workspace/committed"
     { kill -9 "$writer" && wait "$writer"; } 2>/dev/null || true
     [[ -s $database-wal ]]
 }
+
 
 snapshot_ok() {
     local output
@@ -172,12 +180,26 @@ snapshot_refuses_unverified_source() {
     HUB_ORIGIN=https://another.example.com source_refused snapshot_refuses_unverified_source
     # A reader holding a snapshot open keeps the WAL from being folded in.
     make_source
-    sqlite3 -batch "$database" 'BEGIN;' 'SELECT count(*) FROM collections;' '.shell sleep 60' >/dev/null &
+    sqlite3 -batch "$database" 'BEGIN;' 'SELECT count(*) FROM collections;' \
+        ".shell touch $workspace/reading; sleep 60" >/dev/null &
     reader=$!
-    sleep 1
+    wait_for "$workspace/reading"
     helper_fails snapshot_refuses_unverified_source source snapshot
     { kill -9 "$reader" && wait "$reader"; } 2>/dev/null || true
     [[ -z $(ls -A "$TEST_R2") ]] || fail snapshot_refuses_unverified_source
+}
+
+# The migrate tool refuses a leftover rollback journal and a symlinked
+# database, so the snapshot does too. SQLite itself would read through the link.
+snapshot_refuses_unexpected_files() {
+    make_source
+    printf x > "$database-journal"
+    source_refused snapshot_refuses_unexpected_files
+    rm -- "$database-journal"
+    mv -- "$database" "$database.real"
+    mv -- "$database-wal" "$database.real-wal"
+    ln -s hub.sqlite.real "$database"
+    source_refused snapshot_refuses_unexpected_files
 }
 
 snapshot_refuses_overwrite() {
@@ -250,12 +272,16 @@ snapshot_propagates_hash_failure() {
 }
 
 test_configuration() {
-    local classical
+    local classical source
+    source=$(printf '0%.0s' {1..64})
     make_source
     age-keygen -pq=false -o "$workspace/classical" 2>/dev/null
     classical=$(age-keygen -y "$workspace/classical")
     HUB_BACKUP_RECIPIENT="$classical" helper_fails test_configuration configuration snapshot
     HUB_DATASET=other helper_fails test_configuration configuration snapshot
+    HUB_R2_SECRET_ACCESS_KEY='' helper_fails test_configuration configuration snapshot
+    HUB_R2_ACCOUNT=other helper_fails test_configuration configuration \
+        verify "cutover/synthetic/20261215T120000Z-$source.sqlite.age" "$workspace/identity" "$source"
     if run_helper snapshot extra; then fail "accepted extra arguments"; fi
     if run_helper verify; then fail "accepted verify without arguments"; fi
     [[ -s $database-wal && -z $(ls -A "$TEST_R2") ]] || fail test_configuration
@@ -270,6 +296,7 @@ case "${1:-all}" in
         snapshot_checks_integrity
         snapshot_refuses_oversized_source
         snapshot_propagates_hash_failure
+        snapshot_refuses_unexpected_files
         snapshot_refuses_overwrite
         snapshot_verifies_readback
         verify_refuses_wrong_ciphertext
@@ -279,8 +306,8 @@ case "${1:-all}" in
         ;;
     snapshot_requires_offline_fence|snapshot_refuses_unverified_source|snapshot_refuses_other_databases|\
     snapshot_checks_integrity|snapshot_refuses_oversized_source|snapshot_propagates_hash_failure|\
-    snapshot_refuses_overwrite|\
-    snapshot_verifies_readback|verify_refuses_wrong_ciphertext|verify_proves_source_parity)
+    snapshot_refuses_unexpected_files|snapshot_refuses_overwrite|snapshot_verifies_readback|\
+    verify_refuses_wrong_ciphertext|verify_proves_source_parity|test_configuration)
         "$1"
         ;;
     *) fail "unknown test case" ;;

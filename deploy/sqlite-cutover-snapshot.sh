@@ -28,13 +28,18 @@ receipt() {
     printf '%s}\n' "$json"
 }
 
-r2_object() {
-    local object=$1
-    shift
+# Both commands check this before anything else, so missing R2 variables
+# fail at configuration rather than after the database work.
+r2_configured() {
     [[ ${HUB_R2_ACCOUNT:-} =~ ^[0-9a-f]{32}$ &&
        ${HUB_R2_BUCKET:-} =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ &&
        ${HUB_R2_ACCESS_KEY_ID:-} =~ ^[[:alnum:]]+$ &&
-       ${HUB_R2_SECRET_ACCESS_KEY:-} =~ ^[[:alnum:]]+$ ]] || return 1
+       ${HUB_R2_SECRET_ACCESS_KEY:-} =~ ^[[:alnum:]]+$ ]]
+}
+
+r2_object() {
+    local object=$1
+    shift
     # curl reads the signing key on stdin. Disable its rc file and proxies.
     printf 'user = "%s:%s"\n' "$HUB_R2_ACCESS_KEY_ID" "$HUB_R2_SECRET_ACCESS_KEY" |
         curl --disable --config - --silent --fail --proto '=https' --noproxy '*' \
@@ -75,7 +80,7 @@ snapshot() (
     trap on_exit EXIT
     trap 'exit 1' TERM INT
     [[ ${HUB_DATASET:-} =~ ^(live|synthetic)$ && -n ${HUB_ORIGIN:-} &&
-       ${HUB_BACKUP_RECIPIENT:-} == age1pq1* ]] || exit 1
+       ${HUB_BACKUP_RECIPIENT:-} == age1pq1* ]] && r2_configured || exit 1
     stage=fence
     # The entrypoint found the offline marker at start, so this container's
     # Hub listener never ran and nothing else writes the database.
@@ -122,7 +127,7 @@ verify() (
     key=$1 identity=$2 expected_sha256=${3,,}
     trap on_exit EXIT
     trap 'exit 1' TERM INT
-    [[ $expected_sha256 =~ ^[0-9a-f]{64}$ && -f $identity ]] || exit 1
+    [[ $expected_sha256 =~ ^[0-9a-f]{64}$ && -f $identity ]] && r2_configured || exit 1
     [[ $key =~ ^cutover/(live|synthetic)/[0-9]{8}T[0-9]{6}Z-([0-9a-f]{64})[.]sqlite[.]age$ ]] || exit 1
     source_sha256=${BASH_REMATCH[2]}
 
