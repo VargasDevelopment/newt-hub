@@ -1,5 +1,5 @@
 """Prove the private onboarding tests notice missing protocol guards, and the
-migration and backup tools' tests their missing checks."""
+migration, backup and cutover snapshot tools' tests their missing checks."""
 
 import os
 from pathlib import Path
@@ -9,7 +9,9 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from check import backup_test_command, build_backup_image
+from check import (
+    backup_test_command, build_backup_image, build_sqlite_tools_image, cutover_snapshot_test_command,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -505,31 +507,57 @@ def check_server(work, target_arg, source_path, guard, replacement, test, packag
         path.write_text(original)
 
 
-def check_backup_controls(work):
-    build_backup_image()
-    original = (ROOT / "deploy/backup.sh").read_text()
-    script = work / "backup.sh"
+# (test, guard, replacement): each test must fail once its guard is bypassed.
+BACKUP_CONTROLS = (
+    ("backup_drill_refuses_swapped_sha256", '[[ ${checksum%% *} == "$expected_sha256" ]] || exit 1', "true"),
+    ("live_restore_writes_latch", "INSERT INTO public.restore_latch (singleton, object, ciphertext_sha256)\n"
+     "VALUES (true, :'object', decode(:'sha256', 'hex'));", "SELECT 1;"),
+    ("r2_refuses_overwrite", "--header 'If-None-Match: *'", "--header 'X-Test: no-condition'"),
+    ("dir_refuses_overwrite", 'ln -T -- "$staged" "$destination"', 'ln -fT -- "$staged" "$destination"'),
+    ("live_marker_refuses_overwrite", 'ln -T -- "$marker" "$latch"', 'ln -fT -- "$marker" "$latch"'),
+    ("backup_refuses_incomplete_table_list", '    check_tables "$work/toc"', '    true'),
+    ("backup_refuses_latched_source", "THEN 'latched' WHEN EXISTS", "THEN 'full' WHEN EXISTS"),
+    ("drill_refuses_ciphertext_at_limit", 'max_snapshot_bytes=$((64 * 1024 * 1024))',
+     'max_snapshot_bytes=$((65 * 1024 * 1024))'),
+    ("backup_receipt_survives_stamp_failure", 'if [[ $published == created ]]; then',
+     'if [[ $published == created && $status == 0 ]]; then'),
+)
+CUTOVER_SNAPSHOT_CONTROLS = (
+    ("test_configuration", "age1pq1* ]] && r2_configured", "age1pq1* ]]"),
+    ("test_configuration", "-f $identity ]] && r2_configured", "-f $identity ]]"),
+    ("snapshot_requires_offline_fence", "[[ -e /data/control/offline && -e /run/hub/offline ]] || exit 1", "true"),
+    ("snapshot_refuses_unverified_source",
+     """[[ $checks == $'ok\\n1313363266\\n8\\n'"$HUB_ORIGIN" ]] || exit 1""", "true"),
+    ("snapshot_refuses_unverified_source", '-readonly "$database"', '"$database"'),
+    ("snapshot_refuses_unverified_source",
+     "[[ $checkpoint == '0|0|0' && ! -s $database-wal && ! -s $database-journal ]] || exit 1", "true"),
+    ("snapshot_refuses_unexpected_files",
+     "[[ -f $database && ! -L $database && ! -s $database-journal ]] || exit 1", "true"),
+    ("snapshot_refuses_other_databases", "PRAGMA application_id;", "SELECT 1313363266;"),
+    ("snapshot_refuses_other_databases", "PRAGMA user_version;", "SELECT 8;"),
+    ("snapshot_checks_integrity", "PRAGMA integrity_check;", "SELECT char(111, 107);"),
+    ("snapshot_refuses_oversized_source", "max_snapshot_bytes=$((64 * 1024 * 1024))",
+     "max_snapshot_bytes=$((65 * 1024 * 1024))"),
+    ("snapshot_propagates_hash_failure", "shopt -s inherit_errexit\n", "\n"),
+    ("snapshot_refuses_overwrite", "--header 'If-None-Match: *'", "--header 'X-Test: no-condition'"),
+    ("snapshot_verifies_readback", '[[ $(sha256 "$work/readback.age") == "$digest" ]] || exit 1', "true"),
+    ("verify_refuses_wrong_ciphertext", '[[ $(sha256 "$work/snapshot.age") == "$expected_sha256" ]] || exit 1', "true"),
+    ("verify_proves_source_parity", '[[ $(sha256 "$work/hub.sqlite") == "$source_sha256" ]] || exit 1', "true"),
+)
+
+
+def check_script_controls(work, source, controls, command):
+    """Run each shell test against `source`, then against a copy missing its guard."""
+    original = (ROOT / source).read_text()
+    script = work / Path(source).name
     script.touch(mode=0o755)
-    for test, guard, replacement in (
-        ("backup_drill_refuses_swapped_sha256", '[[ ${checksum%% *} == "$expected_sha256" ]] || exit 1', "true"),
-        ("live_restore_writes_latch", "INSERT INTO public.restore_latch (singleton, object, ciphertext_sha256)\n"
-         "VALUES (true, :'object', decode(:'sha256', 'hex'));", "SELECT 1;"),
-        ("r2_refuses_overwrite", "--header 'If-None-Match: *'", "--header 'X-Test: no-condition'"),
-        ("dir_refuses_overwrite", 'ln -T -- "$staged" "$destination"', 'ln -fT -- "$staged" "$destination"'),
-        ("live_marker_refuses_overwrite", 'ln -T -- "$marker" "$latch"', 'ln -fT -- "$marker" "$latch"'),
-        ("backup_refuses_incomplete_table_list", '    check_tables "$work/toc"', '    true'),
-        ("backup_refuses_latched_source", "THEN 'latched' WHEN EXISTS", "THEN 'full' WHEN EXISTS"),
-        ("drill_refuses_ciphertext_at_limit", 'max_snapshot_bytes=$((64 * 1024 * 1024))',
-         'max_snapshot_bytes=$((65 * 1024 * 1024))'),
-        ("backup_receipt_survives_stamp_failure", 'if [[ $published == created ]]; then',
-         'if [[ $published == created && $status == 0 ]]; then'),
-    ):
+    for test, guard, replacement in controls:
         if original.count(guard) != 1:
-            raise RuntimeError(f"deploy/backup.sh: expected one occurrence of {guard}")
-        subprocess.run(backup_test_command(test), cwd=ROOT, check=True)
+            raise RuntimeError(f"{source}: expected one occurrence of {guard}")
+        subprocess.run(command(test), cwd=ROOT, check=True)
         script.write_text(original.replace(guard, replacement))
         result = subprocess.run(
-            backup_test_command(test, script), cwd=ROOT,
+            command(test, script), cwd=ROOT,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         if result.returncode != 1 or f"FAIL: {test}" not in result.stdout:
@@ -562,7 +590,12 @@ def main():
             check_server(work, *control)
         for control in MIGRATE_CONTROLS:
             check_server(work, *control, package="newt-hub-migrate")
-        check_backup_controls(work)
+        build_backup_image()
+        check_script_controls(work, "deploy/backup.sh", BACKUP_CONTROLS, backup_test_command)
+        build_sqlite_tools_image()
+        check_script_controls(
+            work, "deploy/sqlite-cutover-snapshot.sh", CUTOVER_SNAPSHOT_CONTROLS, cutover_snapshot_test_command,
+        )
 
 
 if __name__ == "__main__":

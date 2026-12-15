@@ -102,7 +102,7 @@ cutover images require explicit operator approval.
 | Service | Role and storage |
 |---|---|
 | `hub-tunnel` | Cloudflare Tunnel connector to the private Hub listener. |
-| `hub-server` | HTTPS listener and sync. `hub-data` at `/data` holds the control directory and retains the retired SQLite file through the rollback window. `HUB_DATABASE_URL` authenticates as `hub_app`. |
+| `hub-server` | HTTPS listener and sync. `hub-data` at `/data` holds the control directory and retains the retired SQLite file through the rollback window. `HUB_DATABASE_URL` authenticates as `hub_app`. `HUB_IMAGE_STAGE` selects its image: `runtime`, or `cutover` from Decision P until the reverse-copy window closes. |
 | `hub-db` | Self-managed PostgreSQL 17.11 pinned to the same image digest as Compose and CI. `hub-pg` is a 1 GB volume mounted at `/var/lib/postgresql/data`. |
 | `hub-backup` | Separate `backup` image running `backup.sh schedule`. `HUB_BACKUP_DATABASE_URL` authenticates as `hub_backup`. The R2 account, bucket, access key and secret, plus the public `age1pq1…` recipient, belong here. |
 
@@ -175,12 +175,15 @@ encrypted backup restore in an isolated synthetic Railway environment.
 Verify latency, compute-cap headroom and the expected service and data
 paths. Have the operator present, the affected readers accounted for, the
 compatible SQLite rollback image pinned, a verified same-day encrypted
-SQLite backup, and a rehearsed way to write and verify the final encrypted
-SQLite snapshot at a distinct cutover key. The normal daily SQLite job uses
-a fixed key for the day. The approved PostgreSQL cutover image must include
-`newt-hub-migrate` with `preflight`, `copy`, `verify` and `reverse`: the
-Dockerfile's `cutover` stage (`HUB_IMAGE_STAGE=cutover`). A build without
-that tool cannot perform Decision P.
+SQLite backup, and a rehearsed [final SQLite snapshot](#final-sqlite-snapshot).
+The approved PostgreSQL cutover image must include `newt-hub-migrate` with
+`preflight`, `copy`, `verify` and `reverse`: the Dockerfile's `cutover`
+stage. A build without that tool cannot perform Decision P. Select it with
+a reviewed change to `main` that sets `hub-server`'s `HUB_IMAGE_STAGE` to
+`"cutover"` in the [Railway configuration](../.railway/railway.ts), so the
+cutover commit builds it. Keep it until the reverse-copy window closes,
+since rollback needs `reverse`, then set it back to `"runtime"`.
+`tools/test_railway_iac.py` refuses any other stage for `hub-server`.
 
 Prepare the private database's variables and the app URL in advance. Keep
 public enrollment paused throughout the cutover. Stage the backup worker
@@ -192,14 +195,17 @@ in a synthetic environment first.
 1. Pause pairing and let pending attempts expire. Suspend sync, verify
    `closed` and a fenced request, and take the SQLite Hub offline using
    the [offline marker](#offline-maintenance). Confirm its old listener
-   has stopped. Checkpoint the SQLite WAL, verify integrity, and record the
-   database hash. Write and verify the final encrypted backup at its
-   distinct key while the SQLite backup credentials are still available.
+   has stopped. While the SQLite backup credentials are still available,
+   write the [final SQLite snapshot](#final-sqlite-snapshot), which
+   checkpoints the WAL, verifies the database and records its hash, and
+   verify it offline.
 2. With the marker in place, record any retained backup settings (or mint a
    dedicated R2 token for `hub-backup`, since Cloudflare displays an R2
    secret only once), then remove every `HUB_R2_*` and `HUB_BACKUP_*`
    variable from `hub-server`. Only then advance `production` to the
    reviewed cutover commit and apply the staged Railway configuration.
+   Confirm that `hub-server` built the `cutover` image: it has
+   `newt-hub-migrate` beside `newt-hub`.
    The database Dockerfile and backup image selection must be present on
    the branch when those services build. After the configuration creates
    `hub-backup`, configure its `HUB_R2_*`, `HUB_BACKUP_RECIPIENT`,
@@ -210,10 +216,10 @@ in a synthetic environment first.
    worker still has no database URL.
 3. Run `newt-hub-migrate preflight` on SQLite, then `copy` and `verify`
    against PostgreSQL with `hub_owner` and a fresh connection for readback.
-   Require all 19
-   logical table digests and row counts to match, the roster and wraps to
-   validate, and every collection to be unfenced and within its record
-   cap. Preserve the migration receipt and the read-only SQLite original
+   Require each command's `sqlite_file_sha256` to equal the snapshot's
+   `source_sha256`, all 19 logical table digests and row counts to match,
+   the roster and wraps to validate, and every collection to be unfenced
+   and within its record cap. Preserve the migration receipt and the read-only SQLite original
    outside the serving path. A failed check keeps the Hub offline and the
    SQLite copy authoritative. Leave the backup worker disconnected and
    isolate the failed target database. Use an empty target for a retry.
@@ -252,6 +258,76 @@ stable service, two consecutive verified PostgreSQL restores and the
 required fault gate. After the window, use a compatible PostgreSQL image
 at or above the floor and fix forward if the schema has advanced. Retire
 the old SQLite artifacts only after operator approval.
+
+#### Final SQLite snapshot
+
+[`sqlite-cutover-snapshot.sh`](../deploy/sqlite-cutover-snapshot.sh) writes
+the frozen SQLite database to its own encrypted R2 object. Run it in step 1,
+in the offline SQLite `hub-server` container. That image doesn't carry the
+script, so pipe it in from the reviewed checkout:
+
+```sh
+railway ssh --service hub-server -- bash -s -- snapshot < deploy/sqlite-cutover-snapshot.sh
+```
+
+It reads the service's `HUB_DATASET`, `HUB_ORIGIN`, `HUB_BACKUP_RECIPIENT`
+and `HUB_R2_*` variables, so it must run before step 2 advances
+`production`: the PostgreSQL images have no `sqlite3`, and `hub-server`
+then has no R2 variables. It writes nothing unless:
+
+- every variable it reads is set and well formed. It checks these first,
+  so a missing variable fails at `configuration` before it touches the
+  database;
+- `/data/control/offline` and `/run/hub/offline` both exist, so this
+  container started offline and its Hub listener never ran;
+- the database is a regular file, not a symlink, with no non-empty
+  `-journal`, as the migrate tool requires;
+- the database, read with its WAL through a read-only connection, passes
+  `integrity_check` with application ID 1313363266, schema version 8 and
+  `HUB_ORIGIN`. A database refused here keeps its data unchanged;
+- `PRAGMA wal_checkpoint(TRUNCATE)` then folds the WAL into the file with
+  no reader in the way, leaving no non-empty `-wal` or `-journal`;
+- the file is under 64 MiB;
+- the recipient is a hybrid `age1pq1…` recipient. SQLite builds that
+  install Debian's age 1.1.1 can't encrypt to one. Upgrade the SQLite Hub
+  to a build with the pinned age v1.4.0 first, as the hybrid backup gate
+  requires.
+
+It encrypts the database file itself, so the plaintext is the file byte
+for byte, and uploads it with `If-None-Match: *` to a new key,
+`cutover/DATASET/UTCTIME-SHA256.sqlite.age`, named for the time and the
+file's SHA-256. The daily job's stamp and `backups/` keys never affect it,
+and nothing can replace it. Keep `cutover/` out of any bucket lifecycle
+rule until SQLite retirement is approved. It reads the object back and
+compares its SHA-256, then prints one receipt:
+
+```json
+{"timestamp_unix_ms":1797292800000,"event":"cutover_snapshot_ok","object":"cutover/live/20261215T120000Z-<file sha256>.sqlite.age","sha256":"<ciphertext sha256>","source_sha256":"<file sha256>"}
+```
+
+Keep the receipt with the cutover records. A failure prints
+`cutover_snapshot_failed` with its stage and, once it has chosen a key,
+the object, so you can check whether anything reached R2.
+Use only an object from an `ok` receipt. Running again writes a new key.
+
+Then, where the age identity lives, check that the object decrypts to that
+exact file. Use the backup image built from the reviewed commit
+(`docker build --build-arg HUB_IMAGE_STAGE=backup --tag newt-hub:backup .`),
+with the retained R2 settings in the environment:
+
+```sh
+docker run --rm -i --user "$(id -u)" -v "$AGE_IDENTITY:/run/age-identity:ro" \
+  -e HUB_R2_ACCOUNT -e HUB_R2_BUCKET -e HUB_R2_ACCESS_KEY_ID -e HUB_R2_SECRET_ACCESS_KEY \
+  --entrypoint bash newt-hub:backup -s -- verify OBJECT /run/age-identity SHA256 \
+  < deploy/sqlite-cutover-snapshot.sh
+```
+
+`verify` fetches the object, requires the receipt's ciphertext SHA-256,
+decrypts it, and requires the decrypted file's SHA-256 to equal the one in
+the key. It prints `cutover_snapshot_verified` or `cutover_verify_failed`
+with its stage. Rehearse both commands in the synthetic Railway
+environment first, including that the SSH session sees the service's
+variables.
 
 ## Compose override
 

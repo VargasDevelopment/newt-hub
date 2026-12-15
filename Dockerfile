@@ -1,5 +1,6 @@
 # Railway passes service variables as build arguments. Its IaC build schema
-# has no target field, so the backup service selects its stage through this ARG.
+# has no target field, so each Railway service selects its stage through this
+# ARG: runtime (or cutover, for Decision P) for the server, backup for the worker.
 ARG HUB_IMAGE_STAGE=runtime
 
 # PostgreSQL 17 for the storage tests, from the official image pinned by

@@ -9,9 +9,10 @@ Suites:
              test suite
   controls   every mutation control (tools/setup-controls.py and
              tools/test-enrollment-controls.py), timed
-  container  the verify, runtime and backup images, Compose persistence,
-             Railway IaC and database, the entrypoint's offline latches and
-             SIGTERM handling, and the managed tunnel image
+  container  the verify, runtime, cutover and backup images, Compose
+             persistence, Railway IaC and database, the entrypoint's offline
+             latches and SIGTERM handling, the SQLite cutover snapshot and
+             the managed tunnel image
   all        every suite above (default; the landing and release gate)
 
 The gate never edits tracked files. Builds write only to ignored caches
@@ -72,6 +73,7 @@ SERVER_PROTOCOL_FEATURES = 'features = ["client-crypto", "host-verify"]'
 
 CONTROL_SCRIPTS = ("tools/setup-controls.py", "tools/test-enrollment-controls.py")
 BACKUP_IMAGE = "newt-hub-backup:ci"
+SQLITE_TOOLS_IMAGE = "newt-hub-sqlite-tools:ci"
 
 
 class GateFailure(Exception):
@@ -547,6 +549,38 @@ def backup_test_command(case: str = "all", script: Path | None = None) -> tuple[
     )
 
 
+def build_sqlite_tools_image() -> None:
+    """Build the SQLite Hub image's tools, without the Hub, to test the cutover snapshot.
+
+    The last SQLite builds were the runtime stage's Debian base with Debian's
+    sqlite3, curl and util-linux and the pinned age the backup image carries.
+    """
+    base = re.search(
+        r"^FROM (debian:bookworm-slim@sha256:[0-9a-f]{64}) AS runtime$",
+        (ROOT / "Dockerfile").read_text(), re.MULTILINE,
+    )
+    if not base:
+        raise GateFailure("Dockerfile: runtime stage base image not found")
+    dockerfile = (
+        f"FROM {base[1]}\n"
+        "RUN apt-get update && apt-get install -y --no-install-recommends"
+        " ca-certificates curl sqlite3 util-linux && rm -rf /var/lib/apt/lists/*\n"
+        f"COPY --from={BACKUP_IMAGE} /usr/local/bin/age /usr/local/bin/age-keygen /usr/local/bin/\n"
+    )
+    print("$ docker build --tag", SQLITE_TOOLS_IMAGE, "- (SQLite Hub tools)", flush=True)
+    subprocess.run(("docker", "build", "--tag", SQLITE_TOOLS_IMAGE, "-"), input=dockerfile, text=True, check=True)
+
+
+def cutover_snapshot_test_command(case: str = "all", script: Path | None = None) -> tuple[str, ...]:
+    helper = script or ROOT / "deploy/sqlite-cutover-snapshot.sh"
+    return (
+        "docker", "run", "--rm", "--network", "none",
+        "-v", f"{ROOT / 'tools/test-cutover-snapshot.sh'}:/test-cutover-snapshot.sh:ro",
+        "-v", f"{helper}:/sqlite-cutover-snapshot.sh:ro",
+        "--entrypoint", "/bin/bash", SQLITE_TOOLS_IMAGE, "/test-cutover-snapshot.sh", case,
+    )
+
+
 def container() -> None:
     run(sys.executable, ROOT / "tools/test_railway_iac.py")
     run("docker", "build", "--target", "verify", "--tag", "newt-hub:verify", ".")
@@ -567,6 +601,8 @@ def container() -> None:
     if schedule.returncode != 0 or schedule.stdout.strip() != '["schedule"]':
         raise GateFailure(f"Railway backup image does not default to schedule:\n{schedule.stdout}")
     run(*backup_test_command())
+    build_sqlite_tools_image()
+    run(*cutover_snapshot_test_command())
     run("docker", "build", "--tag", "newt-hub-db:ci", "deploy/db")
     run("bash", "tools/test-railway-db.sh")
     run("docker", "build", "--tag", "newt-hub-tunnel:ci", "deploy/tunnel")
