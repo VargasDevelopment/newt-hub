@@ -44,17 +44,28 @@ def env_names(body: str) -> set[str]:
 def violations(config: str, dockerfile: str, db_dockerfile: str, compose: str) -> list[str]:
     services = {name: service_body(config, name) for name in SERVICE_ENV}
     hub, db, backup, tunnel = (services[name] for name in ("hub-server", "hub-db", "hub-backup", "hub-tunnel"))
+    lines = config.splitlines()
     checks = {
-        "production branch and checks": (
-            re.findall(r'\bbranch:\s*"([^"]+)"', config) == ["production"]
-            and re.findall(r'\bcheckSuites:\s*(\w+)', config) == ["true"]
-            and 'source: github(repository, source),' in hub
-            and 'source: github(repository, source),' in backup
-            and 'source: github(repository, { ...source, rootDirectory: "/deploy/db" }),' in db
-            and 'source: github(repository, { ...source, rootDirectory: "/deploy/tunnel" }),' in tunnel
+        "manual promotion": (
+            '  const source = github("VargasDevelopment/newt-hub", { branch: null, checkSuites: null });' in lines
+            and '    source,' in hub.splitlines() and '    source,' in backup.splitlines()
+            and '    source: { ...source, rootDirectory: "/deploy/db" },' in db.splitlines()
+            and '    source: { ...source, rootDirectory: "/deploy/tunnel" },' in tunnel.splitlines()
+        ),
+        "service builders": (
+            '    build: { builder: "RAILPACK", watchPatterns: ["/deploy/tunnel/**"] },' in tunnel.splitlines()
+            and '    build: { builder: "RAILPACK", watchPatterns: ["/deploy/db/**"] },' in db.splitlines()
+            and '    build: { builder: "RAILPACK", dockerfilePath: "Dockerfile" },' in hub.splitlines()
+            and '    build: { builder: "DOCKERFILE", dockerfilePath: "Dockerfile" },' in backup.splitlines()
+        ),
+        "volume regions": (
+            '  const region = "us-east4-eqdc4a";' in lines
+            and '  const data = volume("hub-data", { sizeMB: 1024, region });' in lines
+            and '  const pg = volume("hub-pg", { sizeMB: 1024, region });' in lines
         ),
         "Hub database and control volume": (
-            'HUB_DATABASE_URL: preserve()' in hub and 'volumeMounts: { "/data": data }' in hub
+            'HUB_DATABASE_URL: preserve()' in hub and 'requiredMountPath: "/data"' in hub
+            and 'volumeMounts: { "/data": { ...data, backupSchedules: [] } }' in hub
         ),
         **{f"service variables for {name}": env_names(body) == SERVICE_ENV[name] for name, body in services.items()},
         "DB and backup private networking": all(
@@ -62,9 +73,8 @@ def violations(config: str, dockerfile: str, db_dockerfile: str, compose: str) -
             for body in (db, backup)
         ),
         "DB volume and schedules": (
-            'volume("hub-pg", { sizeMB: 1024 })' in config
-            and 'requiredMountPath: "/var/lib/postgresql/data"' in db
-            and '"/var/lib/postgresql/data": { ...pg, backupSchedules: [] }' in db
+            'requiredMountPath: "/var/lib/postgresql/data"' in db
+            and 'volumeMounts: { "/var/lib/postgresql/data": { ...pg, backupSchedules: [] } }' in db
         ),
         "PGDATA subdirectory": bool(re.search(r'^ENV PGDATA=/var/lib/postgresql/data/pgdata\s', db_dockerfile, re.M)),
         "PostgreSQL image parity": (
@@ -84,12 +94,36 @@ def violations(config: str, dockerfile: str, db_dockerfile: str, compose: str) -
 
 
 class RailwayIaC(unittest.TestCase):
-    def test_staged_configuration_and_controls(self):
-        config, dockerfile, db_dockerfile, compose = (
+    def setUp(self):
+        self.config, *self.inputs = (
             (ROOT / file).read_text()
             for file in (".railway/railway.ts", "Dockerfile", "deploy/db/Dockerfile", "compose.yaml")
         )
-        self.assertEqual(violations(config, dockerfile, db_dockerfile, compose), [])
+
+    def test_plan_drift_controls(self):
+        for name in ("hub-data", "hub-pg"):
+            declaration = f'volume("{name}", {{ sizeMB: 1024, region }})'
+            with self.subTest(missing_region=name):
+                drifted = self.config.replace(declaration, declaration.replace(", region", ""))
+                self.assertEqual(violations(drifted, *self.inputs), ["volume regions"])
+
+        for original, replacement, expected in (
+            ("us-east4-eqdc4a", "another-region", "volume regions"),
+            ("branch: null, ", "", "manual promotion"),
+            ("branch: null", 'branch: "production"', "manual promotion"),
+            ("checkSuites: null", "checkSuites: true", "manual promotion"),
+            ('builder: "RAILPACK"', 'builder: "DOCKERFILE"', "service builders"),
+            ("...data, backupSchedules: []", '...data, backupSchedules: ["DAILY"]', "Hub database and control volume"),
+            ("...pg, backupSchedules: []", '...pg, backupSchedules: ["DAILY"]', "DB volume and schedules"),
+        ):
+            with self.subTest(drift=replacement):
+                drifted = self.config.replace(original, replacement, 1)
+                self.assertEqual(violations(drifted, *self.inputs), [expected])
+
+    def test_staged_configuration_and_controls(self):
+        config = self.config
+        dockerfile, db_dockerfile, compose = self.inputs
+        self.assertEqual(violations(config, *self.inputs), [])
 
         for service, anchor, variable in (
             ("hub-server", "HUB_DATABASE_URL: preserve(),", "HUB_R2_SECRET_ACCESS_KEY"),

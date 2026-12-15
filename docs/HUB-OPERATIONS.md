@@ -95,9 +95,13 @@ The Hub refuses to start without these privileges, and changes nothing. The
 ## Railway
 
 The staged [Railway configuration](../.railway/railway.ts) defines four
-single-replica services. Each GitHub source uses the `production` branch
-with check suites enabled. Applying the configuration and deploying the
-cutover images require explicit operator approval.
+single-replica services. Operators manually promote a reviewed commit from
+`production` after its checks pass. The GitHub sources have no automatic
+deployment triggers. Applying the configuration and deploying the cutover
+images require explicit operator approval.
+
+Both volumes pin their region to `us-east4-eqdc4a`. Omitting it can plan a
+destructive region change. Stop if the plan changes either volume's region.
 
 | Service | Role and storage |
 |---|---|
@@ -157,10 +161,11 @@ Hub objects were created by a different owner, transfer those objects to
 `hub_owner` before running future migrations. Update the saved connection
 URLs when rotating the app or backup password.
 
-Keep Railway volume backups disabled for `hub-pg`. IaC declares an empty
-schedule list. Railway requires operators to remove any existing schedules
-in the dashboard before applying that declaration. Never take manual
-platform snapshots of `hub-pg`. Use the encrypted logical backups instead.
+Keep Railway volume backups disabled for `hub-data` and `hub-pg`. Both
+mounts declare an empty schedule list. Railway requires operators to remove
+any existing schedules in the dashboard before applying that declaration.
+Never take manual platform snapshots of `hub-pg`. Use the encrypted logical
+backups instead.
 The backup job checks every 15 minutes. Its `/data` directory holds the
 current container's daily stamp. A redeploy can retry the same UTC day,
 and R2's conditional `If-None-Match: *` write preserves the original object.
