@@ -575,7 +575,7 @@ impl Transaction for PgTx<'_> {
     }
 
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()> {
-        if self.purged(Purged::grant(&id))? {
+        if self.purged(Purged::grant(&id))? || self.purged(Purged::collection(&grant.collection))? {
             return Err(Error::Refused);
         }
         let (scope, expires) = match grant.scope {

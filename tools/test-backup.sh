@@ -249,6 +249,7 @@ backup_keeps_purge_markers() {
     local output sha
     psql_db source -c "INSERT INTO purged_ids VALUES ('collection', sha256('synthetic'))"
     output=$(HUB_BACKUP_TARGET=s3 backup.sh once) || fail backup_keeps_purge_markers
+    [[ -s $TEST_R2_OBJECT && -e $stamp ]] || fail backup_keeps_purge_markers
     sha=$(digest "$TEST_R2_OBJECT")
     [[ $output == *'"event":"backup_ok"'*"\"sha256\":\"$sha\"}"* ]] || fail backup_keeps_purge_markers
     HUB_BACKUP_TARGET=s3 backup.sh drill "backups/synthetic/$(cat "$stamp").pgdump.age" \

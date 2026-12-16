@@ -189,11 +189,59 @@ fn owned_rows(database: &Database, collection: &Hash, grants: &[Vec<u8>]) -> Vec
         .collect()
 }
 
-/// A request signed for `operation` with a live challenge, kept unsent.
-fn signed(net: &mut Https, client: &Client<Key>, operation: Operation, request: &[u8]) -> Vec<u8> {
+/// A grant's challenge row: grant ID, nonce and expiry.
+type Outstanding = (Vec<u8>, Vec<u8>, i64);
+
+/// A request signed for `operation` with a live challenge, kept unsent, and
+/// that challenge. A grant has one challenge, so the next request for the
+/// same grant replaces it.
+fn signed(
+    net: &mut Https,
+    database: &Database,
+    (client, grant): (&Client<Key>, Id),
+    operation: Operation,
+    request: &[u8],
+) -> (Vec<u8>, Outstanding) {
     let mut unsent = Unsent(net, None);
     assert!(client.call(&mut unsent, operation, request).is_err());
-    unsent.1.unwrap()
+    let row = database
+        .admin()
+        .query_one(
+            "SELECT grant_id, nonce, expires FROM challenges WHERE grant_id = $1",
+            &[&&grant[..]],
+        )
+        .unwrap();
+    (unsent.1.unwrap(), (row.get(0), row.get(1), row.get(2)))
+}
+
+/// Send `body` with its own challenge outstanding again, as though no later
+/// request had replaced it, then remove that challenge.
+fn replay(
+    net: &mut Https,
+    database: &Database,
+    operation: Operation,
+    body: &[u8],
+    outstanding: Option<&Outstanding>,
+) -> (StatusCode, Vec<u8>) {
+    let mut admin = database.admin();
+    if let Some((grant, nonce, expires)) = outstanding {
+        admin
+            .execute(
+                "INSERT INTO challenges VALUES ($1, $2, $3) ON CONFLICT (grant_id)
+                 DO UPDATE SET nonce = excluded.nonce, expires = excluded.expires",
+                &[grant, nonce, expires],
+            )
+            .unwrap();
+    }
+    let reply = net
+        .send(operation.suffix(), &["application/cbor"], body.to_vec())
+        .unwrap();
+    if let Some((grant, ..)) = outstanding {
+        admin
+            .execute("DELETE FROM challenges WHERE grant_id = $1", &[grant])
+            .unwrap();
+    }
+    reply
 }
 
 #[test]
@@ -274,7 +322,7 @@ fn purge_collection_deletes_one_retired_collection_and_refuses_it_everywhere() {
     let relay_read = client::relay(&redeemed.attempt, 1, None).unwrap();
     assert!(joiner.call(&mut net, Operation::Relay, &relay_read).is_ok());
 
-    // Collection 2 is unrelated, with overlapping book and device IDs.
+    // Collection 2 is unrelated, with an overlapping book ID.
     let o = Client::new(HUB.0, &trust, grant_o, c2, Key::new(72)).unwrap();
     let place_2 = seal(state_2, book, 0x41);
     let write_2 = client::record_cas(None, &place_2).unwrap();
@@ -285,8 +333,8 @@ fn purge_collection_deletes_one_retired_collection_and_refuses_it_everywhere() {
     let opened_2 = open_pairing(&mut net, &o);
 
     // A well-formed body for every signed route, each signed before the
-    // purge. The Hub decodes a body before it looks up the grant, so a 403
-    // later also shows the body was well-formed.
+    // purge with its own challenge. The Hub decodes a body before it looks up
+    // the grant, so a 403 later also shows the body was well-formed.
     let hash = [7; 32];
     let intent = vector("CutoverIntent");
     let signed_requests: Vec<(Operation, Vec<u8>)> = vec![
@@ -319,7 +367,7 @@ fn purge_collection_deletes_one_retired_collection_and_refuses_it_everywhere() {
             cbor(|out| {
                 out.array(2)?;
                 out.uint(Operation::RecordCas as u64)?;
-                out.bytes(&hash)
+                out.bytes(&sha256(&write))
             }),
         ),
         (Operation::RosterList, vec![0x80]),
@@ -388,39 +436,44 @@ fn purge_collection_deletes_one_retired_collection_and_refuses_it_everywhere() {
             }),
         ),
     ];
-    let mut old: Vec<(Operation, Vec<u8>)> = signed_requests
+    let mut old: Vec<(Operation, Vec<u8>, Option<Outstanding>)> = signed_requests
         .iter()
-        .map(|(operation, request)| (*operation, signed(&mut net, &a, *operation, request)))
+        .map(|(operation, request)| {
+            let (body, outstanding) =
+                signed(&mut net, &database, (&a, grant_a), *operation, request);
+            (*operation, body, Some(outstanding))
+        })
         .collect();
-    old.push((
-        Operation::RecordRead,
-        signed(
-            &mut net,
-            &b,
+    for (client, operation, request) in [
+        (
+            (&b, grant_b),
             Operation::RecordRead,
-            &client::record_read(&book),
+            client::record_read(&book),
         ),
-    ));
-    old.push((
-        Operation::Relay,
-        signed(&mut net, &joiner, Operation::Relay, &relay_read),
-    ));
+        (
+            (&joiner, redeemed.grant),
+            Operation::Relay,
+            relay_read.clone(),
+        ),
+    ] {
+        let (body, outstanding) = signed(&mut net, &database, client, operation, &request);
+        old.push((operation, body, Some(outstanding)));
+    }
     for grant in [grant_a, grant_b, redeemed.grant] {
         let challenge = [0x81, 0x50].into_iter().chain(grant).collect();
-        old.push((Operation::Challenge, challenge));
+        old.push((Operation::Challenge, challenge, None));
     }
-    old.push((Operation::PairingRedeem, redeem_1.clone()));
+    old.push((Operation::PairingRedeem, redeem_1.clone(), None));
     // An exact retry, the same Genesis under a new grant, and the purged grant
-    // with a new Genesis; all at full capacity after the purge.
-    old.push((Operation::SetupPublicFirst, enroll_1.clone()));
-    old.push((
-        Operation::SetupPublicFirst,
+    // with a new Genesis.
+    let enrollments = [
+        enroll_1.clone(),
         public_setup_request(HUB.0, 0x99, &genesis_1, 2),
-    ));
-    old.push((
-        Operation::SetupPublicFirst,
         public_setup_request(HUB.0, 0x11, &enrollment_genesis(0x44), 2),
-    ));
+    ];
+    for body in &enrollments {
+        old.push((Operation::SetupPublicFirst, body.clone(), None));
+    }
     // No invite is outstanding: setup routes refuse a well-formed body.
     let token = [0x5a; 32];
     let first =
@@ -431,11 +484,27 @@ fn purge_collection_deletes_one_retired_collection_and_refuses_it_everywhere() {
         newt_hub_protocol::client::setup_request(&token, &[0x13; 16], &member_b(), &mut [0; 512])
             .unwrap()
             .to_vec();
-    old.push((Operation::SetupFirst, first));
-    old.push((Operation::SetupJoin, join));
-    let routes: std::collections::BTreeSet<_> =
-        old.iter().map(|(operation, _)| *operation as u64).collect();
+    old.push((Operation::SetupFirst, first, None));
+    old.push((Operation::SetupJoin, join, None));
+    let routes: std::collections::BTreeSet<_> = old
+        .iter()
+        .map(|(operation, ..)| *operation as u64)
+        .collect();
     assert_eq!(routes.len(), 26);
+    // Before retirement, each saved read is served with its challenge, the
+    // mutation status included: the bodies and their nonces are live.
+    for (operation, body, outstanding) in &old {
+        if matches!(
+            operation,
+            Operation::RosterRead
+                | Operation::RosterList
+                | Operation::RecordRead
+                | Operation::MutationStatus
+        ) {
+            let reply = replay(&mut net, &database, *operation, body, outstanding.as_ref());
+            assert_eq!(reply.0, StatusCode::OK, "{operation:?}");
+        }
+    }
 
     // Refusals before retirement change nothing.
     let c1_hex = hex(&c1);
@@ -686,11 +755,11 @@ fn purge_collection_deletes_one_retired_collection_and_refuses_it_everywhere() {
     assert_eq!(snapshot(&mut database.admin()), after);
     assert_eq!(control(&url, &["status", directory]).stdout, b"open\n");
 
-    // Every route refuses every old request with an empty 403, and the purged
-    // IDs stay refused even while the Hub is at capacity.
+    // Every route refuses every old request with an empty 403, even with its
+    // challenge outstanding again.
     let forbidden = (StatusCode::FORBIDDEN, Vec::new());
-    for (operation, body) in old {
-        let reply = net.send(operation.suffix(), &[cbor_type], body).unwrap();
+    for (operation, body, outstanding) in &old {
+        let reply = replay(&mut net, &database, *operation, body, outstanding.as_ref());
         assert_eq!(reply, forbidden, "{operation:?}");
     }
     let install = provision(&cfg.database, HUB.0, |hub| {
@@ -708,10 +777,13 @@ fn purge_collection_deletes_one_retired_collection_and_refuses_it_everywhere() {
     assert!(net.post(Operation::PairingRedeem, &redeem_2).is_ok());
 
     // The purge freed capacity for a fresh collection, which fills it again.
+    // At capacity each enrollment with a purged ID still gets 403, not 503.
     let fresh = net.send(public_first, &[cbor_type], enroll_3).unwrap();
     assert_eq!(fresh.0, StatusCode::OK);
-    let replay = net.send(public_first, &[cbor_type], enroll_1).unwrap();
-    assert_eq!(replay, forbidden);
+    for body in enrollments {
+        let reply = net.send(public_first, &[cbor_type], body).unwrap();
+        assert_eq!(reply, forbidden);
+    }
     let fourth = public_setup_request(HUB.0, 0x45, &enrollment_genesis(0x45), 2);
     let full = net.send(public_first, &[cbor_type], fourth).unwrap();
     assert_eq!(full.0, StatusCode::SERVICE_UNAVAILABLE);
@@ -915,5 +987,88 @@ fn purge_collection_waits_for_writers_and_never_commits_part_of_a_purge() {
         assert_eq!(retry.stdout, b"purged\n", "{cut:?}: {}", stderr(&retry));
         assert!(!holds(&database, id));
         assert!(marked(&database, id));
+    }
+}
+
+// Another collection's invite and pending join, an unbound first-setup invite
+// and a device ID that another collection shares all survive a purge.
+#[test]
+fn purge_collection_spares_other_singletons_and_shared_device_ids() {
+    let dir = Scratch::new();
+    let database = Database::new();
+    let directory = dir.0.to_str().unwrap();
+    let url = database.url_text();
+    // Only the wrap key, the Genesis's last 32 bytes, differs between these.
+    let genesis = |wrap: u8| {
+        let mut bytes = enrollment_genesis(0x71);
+        let end = bytes.len();
+        bytes[end - 32..].fill(wrap);
+        bytes
+    };
+    let device = [0x71; 16];
+    let (targets, other, other_grant) = provision(&database.url(), HUB.0, |hub| {
+        let targets = [0x7a, 0x7b].map(|wrap| {
+            let collection = hub.install_collection(&genesis(wrap)).unwrap();
+            hub.issue_grant(collection, device).unwrap();
+            assert_eq!(hub.retire_collection(collection), Ok(true));
+            collection
+        });
+        let other = hub.install_collection(&genesis(0x7c)).unwrap();
+        (targets, other, hub.issue_grant(other, device).unwrap())
+    });
+    assert!(!targets.contains(&other) && targets[0] != targets[1]);
+
+    for (target, bound) in [(targets[0], Some(other)), (targets[1], None)] {
+        let (mut tool, _) = PgStorage::open_existing(&database.url(), Limits::default()).unwrap();
+        tool.transaction(|tx| {
+            tx.set_invite(Some(Invite {
+                digest: [9; 32],
+                collection: bound,
+                expires: 4_000_000_000,
+            }))?;
+            tx.set_pending_join(Some(PendingJoin {
+                collection: other,
+                grant: other_grant,
+                expires: 4_000_000_000,
+                descriptor: member_b(),
+            }))
+        })
+        .unwrap();
+        drop(tool);
+        let grants: Vec<Vec<u8>> = database
+            .admin()
+            .query(
+                "SELECT id FROM grants WHERE collection = $1",
+                &[&&target[..]],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let id = hex(&target);
+        let before = snapshot(&mut database.admin());
+        let output = control(&url, &purge_args(&id, directory, &id));
+        assert_eq!(output.stdout, b"purged\n", "{}", stderr(&output));
+        // Markers aside, only the target's rows are gone.
+        let gone = |line: &&String| {
+            line.starts_with("public.purged_ids ")
+                || line.contains(&id)
+                || grants
+                    .iter()
+                    .any(|grant| line.contains(&format!("x{}", hex(grant))))
+        };
+        let after = snapshot(&mut database.admin());
+        let kept: Vec<&String> = before.iter().filter(|line| !gone(line)).collect();
+        let unchanged: Vec<&String> = after.iter().filter(|line| !gone(line)).collect();
+        assert_eq!(unchanged, kept, "{bound:?}");
+        assert!(!after.iter().any(|line| line.contains(&id)));
+        for table in ["setup_invite", "pending_join"] {
+            let count: i64 = database
+                .admin()
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(count, 1, "{table}");
+        }
     }
 }

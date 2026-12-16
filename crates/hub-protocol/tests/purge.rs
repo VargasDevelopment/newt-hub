@@ -34,8 +34,9 @@ fn purge_deletes_only_a_wholly_retired_collection_and_denies_its_ids_for_good() 
     let genesis = fixture("genesis");
     let other_genesis = fixture("other-genesis");
     // The third draw repeats the first, so the other collection's next grant
-    // collides with a purged grant ID.
-    let mut net = Net::scripted(ORIGIN, vec![vec![0x41; 16], vec![0x42; 16], vec![0x41; 16]]);
+    // collides with a purged grant ID; the fourth is fresh.
+    let draws = [0x41, 0x42, 0x41, 0x43].map(|byte| vec![byte; 16]);
+    let mut net = Net::scripted(ORIGIN, draws.to_vec());
     let collection = net.preload(&genesis, vec![fixture("first-add")], false);
     let other = net.preload(&other_genesis, Vec::new(), false);
     let grant_a = net.hub.issue_grant(collection, A).unwrap();
@@ -104,18 +105,21 @@ fn purge_deletes_only_a_wholly_retired_collection_and_denies_its_ids_for_good() 
     // A trusted install, or any write that would bring back a purged ID, is
     // refused; so is a generated grant that collides with one.
     assert_eq!(net.hub.install_collection(&genesis), Err(Error::Refused));
-    assert_eq!(net.hub.issue_grant(other, X), Err(Error::Refused));
-    let reused = Grant {
-        collection: other,
-        service_key: [4; 65],
-        scope: Scope::Device(X),
+    // The other collection's only member is its Genesis device.
+    let member = [70; 16];
+    assert_eq!(net.hub.issue_grant(other, member), Err(Error::Refused));
+    assert_eq!(net.hub.issue_grant(other, member), Ok([0x43; 16]));
+    let save = |id, collection| {
+        let grant = Grant {
+            collection,
+            service_key: [4; 65],
+            scope: Scope::Device(X),
+        };
+        net.store.clone().transaction(|tx| tx.save_grant(id, grant))
     };
-    assert_eq!(
-        net.store
-            .clone()
-            .transaction(|tx| tx.save_grant(grant_b, reused)),
-        Err(Error::Refused)
-    );
+    assert_eq!(save(grant_b, other), Err(Error::Refused));
+    // Nor can a fresh grant ID bring back the purged collection.
+    assert_eq!(save([0x44; 16], collection), Err(Error::Refused));
     // A marker beside live rows is not a finished purge.
     net.store(|tx| tx.save_record(collection, [8; 16], record.clone()));
     assert_eq!(purge(&net, &collection), Err(PurgeError::Inconsistent));

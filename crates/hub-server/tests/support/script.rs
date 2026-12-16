@@ -539,6 +539,15 @@ fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<Stri
         tx.save_receipt(key, row, 0)?;
         tx.purge(&c3).map(|()| String::new())
     }));
+    // A challenge whose grant is gone: refused, as no purge can attribute it.
+    step(store.transaction(|tx| {
+        let challenge = Challenge {
+            nonce: [5; 32],
+            expires: 9_000,
+        };
+        tx.save_challenge([0x39; 16], Some(challenge))?;
+        tx.purge(&c3).map(|()| String::new())
+    }));
     step(store.transaction(|tx| tx.purge(&[4; 32]).map(|()| String::new())));
     step(store.transaction(|tx| {
         tx.purge(&c3)?;
@@ -568,6 +577,15 @@ fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<Stri
             scope: Scope::Device([3; 16]),
         };
         tx.save_grant(device, grant).map(|()| String::new())
+    }));
+    // Nor can a fresh grant ID bring back the purged collection.
+    step(store.transaction(|tx| {
+        let grant = Grant {
+            collection: c3,
+            service_key: [4; 65],
+            scope: Scope::Device([3; 16]),
+        };
+        tx.save_grant([0x3a; 16], grant).map(|()| String::new())
     }));
 }
 

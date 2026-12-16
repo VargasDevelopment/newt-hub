@@ -193,7 +193,7 @@ pub trait Transaction {
         service_key: &[u8; 65],
     ) -> Result<bool>;
     /// Refuse an ID that was ever issued: a live one with `Error::Entropy`,
-    /// a purged one with `Error::Refused`.
+    /// a purged one, or a grant of a purged collection, with `Error::Refused`.
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()>;
     fn challenge(&mut self, grant: &Id) -> Result<Option<Challenge>>;
     fn save_challenge(&mut self, grant: Id, challenge: Option<Challenge>) -> Result<()>;
@@ -243,10 +243,11 @@ pub trait Transaction {
     /// Delete every row that belongs to `collection`, including the
     /// challenges of every grant it ever held, and mark the collection and
     /// those grants purged. Rows of other collections and the global rows
-    /// stay. Refuse (`Error::Refused`) an unknown collection, or one whose
-    /// receipt, pending join or rendezvous ties one of its grants to another
-    /// collection or another collection's grant to it. A refusal may follow
-    /// writes, so the caller must roll back.
+    /// stay. Refuse (`Error::Refused`) an unknown collection, a challenge
+    /// whose grant is gone, or a receipt, pending join or rendezvous that
+    /// ties one of the collection's grants to another collection or another
+    /// collection's grant to it. A refusal may follow writes, so the caller
+    /// must roll back.
     fn purge(&mut self, collection: &Hash) -> Result<()>;
 }
 
@@ -413,7 +414,9 @@ impl Transaction for MemoryStorage {
     }
 
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()> {
-        if self.purged.contains(&Purged::grant(&id)) {
+        if self.purged.contains(&Purged::grant(&id))
+            || self.purged.contains(&Purged::collection(&grant.collection))
+        {
             return Err(Error::Refused);
         }
         if self.grants.contains_key(&id) {
@@ -616,10 +619,16 @@ impl Transaction for MemoryStorage {
             .map(|(grant, _)| *grant)
             .collect();
         let owned = |scope: &Hash, grant: &Id| (*scope == id) == grants.contains(grant);
+        // Grants are never deleted outside a purge, so a challenge without
+        // its grant is damage no purge can attribute.
         let consistent = self
-            .receipts
-            .iter()
-            .all(|(key, receipt)| owned(&receipt.collection, &key.grant))
+            .challenges
+            .keys()
+            .all(|grant| self.grants.contains_key(grant))
+            && self
+                .receipts
+                .iter()
+                .all(|(key, receipt)| owned(&receipt.collection, &key.grant))
             && self
                 .pending
                 .as_ref()

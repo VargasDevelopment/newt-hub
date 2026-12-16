@@ -28,8 +28,12 @@ const HOLDS: &str = "SELECT EXISTS (SELECT 1 FROM collections WHERE id = $1)
     OR EXISTS (SELECT 1 FROM pairing_rendezvous WHERE collection = $1)";
 
 /// Whether a receipt, pending join or rendezvous ties one of the grants `$2`
-/// of collection `$1` to another collection, or another grant to `$1`.
-const CROSSED: &str = "SELECT EXISTS (SELECT 1 FROM receipts
+/// of collection `$1` to another collection, or another grant to `$1`. Grants
+/// are never deleted outside a purge, so a challenge without its grant is
+/// damage too: no purge can attribute it.
+const CROSSED: &str = "SELECT EXISTS (SELECT 1 FROM challenges
+        WHERE NOT EXISTS (SELECT 1 FROM grants WHERE grants.id = challenges.grant_id))
+    OR EXISTS (SELECT 1 FROM receipts
         WHERE (collection = $1) <> (grant_id = ANY($2)))
     OR EXISTS (SELECT 1 FROM pending_join WHERE (collection = $1) <> (grant_id = ANY($2)))
     OR EXISTS (SELECT 1 FROM pairing_rendezvous

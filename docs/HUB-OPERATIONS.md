@@ -524,10 +524,14 @@ The command doesn't check who asked. Before you run it:
    variable, as below, rather than typing it on the command line.
 4. Run `retire-collection` and confirm that it printed `retired`.
 
+Enter the ID twice, each time from the verified source, so a copy mistake
+can't pass as a confirmation:
+
 ```sh
 read -r collection
+read -r confirm
 docker compose exec hub newt-hub control purge-collection "$collection" \
-  /data/control --confirm-collection "$collection" \
+  /data/control --confirm-collection "$confirm" \
   --expected-origin "$HUB_ORIGIN"
 ```
 
@@ -555,9 +559,9 @@ A purge reaches only the live database:
 - `newt-hub-migrate` refuses to read a database with purge markers, because
   SQLite schema version 8 can't hold them. After the first purge there is
   no reverse copy to SQLite.
-- Replacing the database with an empty one, as in the wipe steps below,
-  loses the markers too. Keep such a Hub closed to enrollment of the purged
-  IDs, for example by leaving file-free enrollment off.
+- Replacing the database with an empty one loses the markers too. The wipe
+  steps below carry them into the new database. If you can't, keep every
+  enrollment closed at that Hub, including setup files.
 - PostgreSQL may keep deleted rows on disk until it reuses the space.
 
 To wipe a Hub that holds one collection, for example after an incident:
@@ -571,18 +575,33 @@ To wipe a Hub that holds one collection, for example after an incident:
    umask 077
    evidence="evidence-$(date -u +%Y%m%dT%H%M%SZ).sql"
    docker compose exec -T db pg_dump --username=hub --dbname=hub > "$evidence" &&
+     docker compose exec -T db pg_dump --username=hub --dbname=hub \
+       --data-only --table=purged_ids > purged-ids.sql &&
+     docker compose exec -T db psql --username=hub --dbname=hub \
+       --tuples-only --command 'SELECT count(*) FROM purged_ids' &&
      docker compose exec -T db dropdb --username=hub --force hub &&
      docker compose exec -T db createdb --username=hub hub &&
      docker compose run --rm --no-deps --entrypoint rm hub -f \
        /data/control/restored-closed
    ```
 
-   The database is dropped only after the dump to a new file succeeds. The
+   The database is dropped only after both dumps succeed. The
    last path is the [restore](#restore) latch, if any, which belongs to the
    database you removed. The evidence file holds every row, so keep it
-   private and delete it when you are done with it.
+   private and delete it when you are done with it. `purged-ids.sql` holds
+   the [purge markers](#purge-a-retired-collection); note the count printed
+   before the drop.
 3. Run `docker compose up -d`. The Hub starts closed with an empty database.
-4. Run `open`, forget the old collection on each reader, enroll the main Newt
+4. Load the markers and check that it prints the same count:
+
+   ```sh
+   docker compose exec -T db psql --username=hub --dbname=hub \
+     --set ON_ERROR_STOP=1 --single-transaction < purged-ids.sql &&
+     docker compose exec -T db psql --username=hub --dbname=hub \
+       --tuples-only --command 'SELECT count(*) FROM purged_ids'
+   ```
+
+5. Run `open`, forget the old collection on each reader, enroll the main Newt
    first with a new setup file, then the others, and run `pause-enrollment`.
 
 ## Backups and restore
