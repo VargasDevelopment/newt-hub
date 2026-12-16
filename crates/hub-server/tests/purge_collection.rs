@@ -1018,6 +1018,12 @@ fn purge_collection_spares_other_singletons_and_shared_device_ids() {
         (targets, other, hub.issue_grant(other, device).unwrap())
     });
     assert!(!targets.contains(&other) && targets[0] != targets[1]);
+    // A bystander with a row in every collection table, so a delete that
+    // reaches past its collection shows in the snapshot.
+    let (mut tool, _) = PgStorage::open_existing(&database.url(), Limits::default()).unwrap();
+    tool.transaction(|tx| support::script::fill(tx, [0x5b; 32], [0x5c; 16], [0x5d; 16]))
+        .unwrap();
+    drop(tool);
 
     for (target, bound) in [(targets[0], Some(other)), (targets[1], None)] {
         let (mut tool, _) = PgStorage::open_existing(&database.url(), Limits::default()).unwrap();

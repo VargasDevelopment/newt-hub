@@ -9,7 +9,9 @@ use newt_hub_protocol::{
     crypto::sha256,
     hub::{
         Error, Hash, PurgeError, purge_collection,
-        storage::{Cutover, Grant, MemoryStorage, Purged, Record, Scope, Storage, Transaction},
+        storage::{
+            Challenge, Cutover, Grant, MemoryStorage, Purged, Record, Scope, Storage, Transaction,
+        },
     },
 };
 
@@ -119,8 +121,20 @@ fn purge_deletes_only_a_wholly_retired_collection_and_denies_its_ids_for_good() 
         Ok(Some(other_genesis))
     );
 
-    // A retry after an unconfirmed commit is a safe success.
+    // A retry after an unconfirmed commit is a safe success, unless a
+    // challenge outlives its grant. That probe rolls back.
     assert_eq!(purge(&net, &collection), Ok(false));
+    let mut orphaned = None;
+    let _ = net.store.clone().transaction(|tx| {
+        let challenge = Challenge {
+            nonce: [5; 32],
+            expires: 9_000,
+        };
+        tx.save_challenge([0x45; 16], Some(challenge))?;
+        orphaned = Some(purge_collection(tx, &collection));
+        Err::<(), _>(Error::Refused)
+    });
+    assert_eq!(orphaned, Some(Err(PurgeError::Inconsistent)));
     // A trusted install, or any write that would bring back a purged ID, is
     // refused; so is a generated grant that collides with one.
     assert_eq!(net.hub.install_collection(&genesis), Err(Error::Refused));

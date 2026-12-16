@@ -547,7 +547,7 @@ nothing, and the output never names an ID.
 
 It prints `purged` once the commit is confirmed. Running it again after a
 purge also prints `purged`, so if it reports `commit unconfirmed`, run the
-same command again. Note the date of each purge. Afterwards a request that
+same command again. Note the UTC date of each purge. Afterwards a request that
 names the collection or one of its grants gets HTTP 403 where it would
 otherwise be served; enrollment that is off or paused still answers 503,
 and a throttled one 429. The collection and its grants can't enroll again.
@@ -563,12 +563,13 @@ A purge reaches only the live database:
   no reverse copy to SQLite.
 - Replacing the database with an empty one loses the markers too. The wipe
   steps below carry them into the new database. Take them only from the
-  database that ran the last purge, or a backup made after it: an older
-  snapshot, restored or not, can miss markers. If you can't, keep every
+  database that ran the last purge, or a daily backup from a later UTC day:
+  a backup's snapshot is taken when its job starts, so one from the same
+  day or earlier can miss markers. If you can't, keep every
   enrollment closed at that Hub, including setup files.
 - PostgreSQL may keep deleted rows on disk until it reuses the space.
-- The running Hub may keep the collection's roster in memory until it
-  restarts. Run `docker compose restart hub` if that matters.
+- The running Hub may keep the collection's roster and grant IDs in
+  memory until it restarts. Run `docker compose restart hub` if that matters.
 
 To wipe a Hub that holds one collection, for example after an incident:
 
@@ -597,7 +598,8 @@ To wipe a Hub that holds one collection, for example after an incident:
    private and delete it when you are done with it. `purged-ids.sql` holds
    the [purge markers](#purge-a-retired-collection); note the count printed
    before the drop. If the database you replace was restored from a backup
-   made before the last purge, its markers are incomplete: keep every
+   not from a later UTC day than the last purge, its markers can be
+   incomplete: keep every
    enrollment closed instead of step 5.
 3. Run `docker compose up -d`. The Hub starts closed with an empty database.
 4. Load the markers and check that it prints the same count:

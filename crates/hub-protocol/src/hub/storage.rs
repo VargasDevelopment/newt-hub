@@ -238,7 +238,9 @@ pub trait Transaction {
     fn save_receipt(&mut self, key: ReceiptKey, receipt: Receipt, now: u64) -> Result<()>;
 
     fn purged(&mut self, id: Purged) -> Result<bool>;
-    /// Whether any row still belongs to `collection`.
+    /// Whether any row still belongs to `collection`, or a challenge
+    /// outlives its grant. Only a purge deletes grants, so such a challenge
+    /// is a purge's leftover even when no purge can attribute it.
     fn holds(&mut self, collection: &Hash) -> Result<bool>;
     /// Delete every row that belongs to `collection`, including the
     /// challenges of every grant it ever held, and mark the collection and
@@ -586,8 +588,12 @@ impl Transaction for MemoryStorage {
     fn holds(&mut self, collection: &Hash) -> Result<bool> {
         let id = *collection;
         Ok(self
-            .invite
-            .is_some_and(|invite| invite.collection == Some(id))
+            .challenges
+            .keys()
+            .any(|grant| !self.grants.contains_key(grant))
+            || self
+                .invite
+                .is_some_and(|invite| invite.collection == Some(id))
             || self
                 .pending
                 .as_ref()

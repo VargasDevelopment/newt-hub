@@ -44,8 +44,9 @@ CONTROLS = (
     ("purge", PURGE_CORE, "for device in head.device_ids() {",
      "for device in head.device_ids().take(1) {", PURGED),
     ("purge", PURGE_CORE, "verify_chain(collection, &stored)",
-     "verify_chain(collection, &super::Collection { successors: std::vec::Vec::new(), ..stored.clone() })",
-     PURGED),
+     "verify_chain(collection, &stored).or_else(|_| verify_chain(collection, "
+     "&super::Collection { successors: std::vec::Vec::new(), ..stored.clone() }))", PURGED),
+    ("purge", STORAGE, ".any(|grant| !self.grants.contains_key(grant))", ".any(|_| false)", PURGED),
     ("purge", PURGE_CORE, "true => Err(PurgeError::Inconsistent),", "true => Ok(false),", PURGED),
     ("purge", STORAGE, "if self.purged.contains(&Purged::collection(&id)) {", "if false {", PURGED),
     ("purge", STORAGE, "if self.purged.contains(&Purged::grant(&id))\n            || ", "if ", PURGED),
@@ -454,6 +455,10 @@ SERVER_CONTROLS = (
     ("--test=postgres", STORAGE, "(*scope == id) == grants.contains(grant)",
      "!(*scope == id && !grants.contains(grant))", PARITY),
     ("--test=postgres", PG_PURGE,
+     "WHERE id = $1)\n    OR EXISTS (SELECT 1 FROM challenges\n"
+     "        WHERE NOT EXISTS (SELECT 1 FROM grants WHERE grants.id = challenges.grant_id))\n",
+     "WHERE id = $1)\n", PARITY),
+    ("--test=postgres", PG_PURGE,
      "    OR EXISTS (SELECT 1 FROM receipts\n        WHERE (collection = $1) <> (grant_id = ANY($2)))\n",
      "", PARITY),
     ("--test=postgres", PG_PURGE,
@@ -502,6 +507,18 @@ SERVER_CONTROLS = (
     ("--test=purge_collection", CONTROL,
      '.map_err(|_| io::Error::other("storage error"))?;\n    match outcome {',
      ".unwrap_or(Ok(true));\n    match outcome {", PURGE_LOCKS),
+)
+
+# A purge delete that reaches past its collection removes the bystander's
+# rows from the snapshot.
+SERVER_CONTROLS += tuple(
+    ("--test=purge_collection", PG_PURGE, f'"DELETE FROM {table} WHERE {column} = {param}"',
+     f'"DELETE FROM {table} WHERE {column} = {param} OR true"', PURGE_SPARES)
+    for table, column, param in [("challenges", "grant_id", "ANY($1)")] + [
+        (table, "collection", "$1") for table in (
+            "receipts", "pairing_rendezvous", "setup_joins", "setup_managed", "relay_messages",
+            "relays", "staged_records", "manifest_rows", "cutovers", "records", "wraps",
+            "successors", "retired_devices")]
 )
 
 MIGRATE = "crates/hub-migrate/src/commands.rs"

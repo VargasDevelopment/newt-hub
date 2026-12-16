@@ -591,6 +591,17 @@ fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<Stri
             tx.record_count(&other)?,
         ))
     }));
+    // A challenge that outlives its grant shows as a purge leftover.
+    step(store.transaction(|tx| {
+        let challenge = Challenge {
+            nonce: [5; 32],
+            expires: 9_000,
+        };
+        tx.save_challenge([0x39; 16], Some(challenge))?;
+        let held = tx.holds(&c3)?;
+        tx.save_challenge([0x39; 16], None)?;
+        Ok(format!("{held} {}", tx.holds(&c3)?))
+    }));
     step(store.transaction(|tx| {
         let genesis = Collection {
             genesis: vec![3; 40],

@@ -8,8 +8,11 @@ use newt_hub_protocol::hub::{
 
 use super::{PgTx, fixed};
 
-/// Whether any row belongs to collection `$1`.
+/// Whether any row belongs to collection `$1`, or a challenge outlives its
+/// grant.
 const HOLDS: &str = "SELECT EXISTS (SELECT 1 FROM collections WHERE id = $1)
+    OR EXISTS (SELECT 1 FROM challenges
+        WHERE NOT EXISTS (SELECT 1 FROM grants WHERE grants.id = challenges.grant_id))
     OR EXISTS (SELECT 1 FROM successors WHERE collection = $1)
     OR EXISTS (SELECT 1 FROM grants WHERE collection = $1)
     OR EXISTS (SELECT 1 FROM wraps WHERE collection = $1)
