@@ -936,7 +936,7 @@ fn purge_collection_waits_for_writers_and_never_commits_part_of_a_purge() {
     let database = Database::new();
     let directory = dir.0.to_str().unwrap();
     let url = database.url_text();
-    let ids = retired(&database.url(), &[0x61, 0x62, 0x63, 0x64, 0x65, 0x66]);
+    let ids = retired(&database.url(), &[0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67]);
 
     // A request in flight holds the control directory shared.
     let request = File::open(&dir.0).unwrap();
@@ -1067,6 +1067,25 @@ fn purge_collection_waits_for_writers_and_never_commits_part_of_a_purge() {
     );
     assert_eq!(snapshot(&mut database.admin()), before);
 
+    // A receipt that ties the collection's grant to another collection: the
+    // store refuses the purge and the operator sees why, with nothing
+    // deleted.
+    database
+        .admin()
+        .execute(
+            "INSERT INTO receipts SELECT id, 8, decode(repeat('77', 32), 'hex'),
+                 decode(repeat('77', 32), 'hex'), 1, 1, NULL, 9000
+             FROM grants WHERE encode(collection, 'hex') = $1",
+            &[&ids[6]],
+        )
+        .unwrap();
+    refused(
+        &database,
+        &url,
+        &purge_args(&ids[6], directory, &ids[6]),
+        "inconsistent; nothing was deleted",
+    );
+
     // A cut before the commit reaches the server leaves the collection. After
     // the commit was sent the outcome is unknown, but never partial. Either
     // way the command cannot confirm, and the same command then reports the
@@ -1133,6 +1152,11 @@ fn purge_collection_spares_other_singletons_and_shared_device_ids() {
         .unwrap();
     drop(tool);
 
+    // A purge leaves the operator mode alone.
+    assert_eq!(
+        control(&url, &["suspend-sync", directory]).stdout,
+        b"closed\n"
+    );
     for (target, bound) in [(targets[0], Some(other)), (targets[1], None)] {
         let (mut tool, _) = PgStorage::open_existing(&database.url(), Limits::default()).unwrap();
         tool.transaction(|tx| {
@@ -1182,6 +1206,7 @@ fn purge_collection_spares_other_singletons_and_shared_device_ids() {
                 .map(|grant| ("grant".into(), sha256(grant).to_vec())),
         );
         assert_eq!(markers(&database), expected, "{bound:?}");
+        assert_eq!(control(&url, &["status", directory]).stdout, b"closed\n");
         // Markers aside, only the target's rows are gone.
         let gone = |line: &&String| {
             line.starts_with("public.purged_ids ")

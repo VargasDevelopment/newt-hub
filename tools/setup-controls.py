@@ -47,6 +47,8 @@ CONTROLS = (
      "verify_chain(collection, &stored).or_else(|_| verify_chain(collection, "
      "&super::Collection { successors: std::vec::Vec::new(), ..stored.clone() }))", PURGED),
     ("purge", STORAGE, ".any(|grant| !self.grants.contains_key(grant))", ".any(|_| false)", PURGED),
+    ("purge", STORAGE, "self.purged.insert(Purged::collection(&id));",
+     "self.purged.clear();\n        self.purged.insert(Purged::collection(&id));", PURGED),
     ("purge", PURGE_CORE, "true => Err(PurgeError::Inconsistent),", "true => Ok(false),", PURGED),
     ("purge", STORAGE, "if self.purged.contains(&Purged::collection(&id)) {", "if false {", PURGED),
     ("purge", STORAGE, "if self.purged.contains(&Purged::grant(&id))\n            || ", "if ", PURGED),
@@ -529,6 +531,14 @@ SERVER_CONTROLS += tuple(
     ("--test=purge_collection", PURGE_CORE,
      "    if tx.holds(collection)? {\n        return Err(PurgeError::Inconsistent);\n    }\n    Ok(true)",
      "    Ok(true)", PURGE_LOCKS),
+    ("--test=purge_collection", PURGE_CORE, "Err(Error::Refused) => return Err(PurgeError::Inconsistent),",
+     "Err(Error::Refused) => return Ok(false),", PURGE_LOCKS),
+    ("--test=purge_collection", CONTROL, "        Ok(_) => {}\n",
+     "        Ok(_) => {\n            control_locked(directory, &lock, \"open\")?;\n        }\n", PURGE_SPARES),
+    ("--test=postgres", PG_PURGE,
+     "pub(super) fn purge(tx: &mut PgTx<'_>, collection: &Hash) -> Result<()> {\n    tx.save_records()?;\n",
+     "pub(super) fn purge(tx: &mut PgTx<'_>, collection: &Hash) -> Result<()> {\n", PARITY),
+    ("--test=postgres", PG_PURGE, "    tx.staged = None;\n", "", PARITY),
     ("--test=purge_collection", CONTROL, "IsolationLevel::ReadCommitted",
      "IsolationLevel::RepeatableRead", PURGE_LOCKS),
 )

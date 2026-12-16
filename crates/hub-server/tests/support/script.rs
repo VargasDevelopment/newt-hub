@@ -593,11 +593,22 @@ fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<Stri
         tx.purge(&c3).map(|()| String::new())
     }));
     step(store.transaction(|tx| tx.purge(&[4; 32]).map(|()| String::new())));
+    // A record buffered and a staged record read earlier in the purging
+    // transaction go too.
     step(store.transaction(|tx| {
+        let record = Record {
+            revision: 1,
+            digest: [7; 32],
+            envelope: vec![7; 16],
+        };
+        tx.save_record(c3, [7; 16], record)?;
+        tx.staged_record(&c3, &[3; 16])?;
         tx.purge(&c3)?;
         Ok(format!(
-            "{} | {:?} {:?} {:?} {} {} {} {}",
+            "{} | {:?} {:?} {:?} {:?} {:?} {} {} {} {}",
             marks(tx)?,
+            tx.record(&c3, &[7; 16])?,
+            tx.staged_record(&c3, &[3; 16])?,
             tx.challenge(&device)?,
             tx.challenge(&pairing)?,
             tx.challenge(&foreign)?,

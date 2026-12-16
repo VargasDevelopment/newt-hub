@@ -153,6 +153,17 @@ fn purge_deletes_only_a_wholly_retired_collection_and_denies_its_ids_for_good() 
     assert_eq!(save(grant_b, other), Err(Error::Refused));
     // Nor can a fresh grant ID bring back the purged collection.
     assert_eq!(save([0x44; 16], collection), Err(Error::Refused));
+    // A later purge keeps the earlier markers.
+    assert_eq!(net.hub.retire_collection(other), Ok(true));
+    assert_eq!(purge(&net, &other), Ok(true));
+    for marker in [
+        Purged::collection(&collection),
+        Purged::grant(&grant_a),
+        Purged::grant(&grant_b),
+        Purged::collection(&other),
+    ] {
+        assert!(net.store(|tx| tx.purged(marker)));
+    }
     // A marker beside live rows is not a finished purge.
     net.store(|tx| tx.save_record(collection, [8; 16], record.clone()));
     assert_eq!(purge(&net, &collection), Err(PurgeError::Inconsistent));
