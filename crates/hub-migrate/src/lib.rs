@@ -67,6 +67,9 @@ pub enum Error {
     /// The copy's commit was sent, then this failed: PostgreSQL may hold the
     /// copy.
     Committed(Box<Error>),
+    /// PostgreSQL holds purge markers, which SQLite schema version 8 cannot
+    /// carry.
+    Purged,
 }
 
 impl fmt::Display for Error {
@@ -134,6 +137,9 @@ impl fmt::Display for Error {
                 )
             }
             Self::Exists(path) => write!(f, "{} already exists", path.display()),
+            Self::Purged => f.write_str(
+                "the database holds purge markers, which SQLite schema version 8 cannot carry",
+            ),
             Self::Restored(marker) => write!(
                 f,
                 "{} latches the database closed as a restored snapshot; left unchanged",

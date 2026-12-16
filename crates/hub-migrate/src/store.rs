@@ -12,7 +12,15 @@ use crate::{
 };
 
 /// Read every table in key order. Text keys sort by byte, as SQLite's do.
+/// Refuse a database with purge markers: SQLite v8 has no table for them, and
+/// a copy without them would accept the purged IDs again.
 pub fn read(tx: &mut Transaction<'_>) -> Result<Dump, Error> {
+    let purged: bool = tx
+        .query_one("SELECT EXISTS (SELECT 1 FROM purged_ids)", &[])?
+        .try_get(0)?;
+    if purged {
+        return Err(Error::Purged);
+    }
     let mut tables = Vec::with_capacity(TABLES.len());
     for table in &TABLES {
         let key: Vec<String> = table

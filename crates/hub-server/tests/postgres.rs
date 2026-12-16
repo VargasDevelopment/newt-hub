@@ -124,7 +124,31 @@ fn postgres_and_memory_stores_agree() {
         .iter()
         .filter(|line| line.starts_with("Err"))
         .collect();
-    assert_eq!(failed, ["Err(Entropy)", "Err(Refused)", "Err(Storage)"]);
+    assert_eq!(
+        failed,
+        [
+            "Err(Entropy)",
+            "Err(Refused)",
+            "Err(Storage)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)"
+        ]
+    );
+    // Every leftover probe after the purge reaches the retry and fails it.
+    let leftovers = expected
+        .iter()
+        .filter(|line| line.ends_with(" Some(Err(Inconsistent))\")"))
+        .count();
+    assert_eq!(leftovers, 13);
     assert_eq!(script(&mut store), expected);
 }
 

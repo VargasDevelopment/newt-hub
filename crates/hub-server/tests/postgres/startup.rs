@@ -6,15 +6,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use newt_hub_protocol::hub::{
-    Error,
-    storage::{Storage, Transaction},
+use newt_hub_protocol::{
+    crypto::sha256,
+    hub::{
+        Error,
+        storage::{Storage, Transaction},
+    },
 };
 use newt_hub_server::pg::{Fault, Limits, OpenError, PgStorage, SCHEMA_VERSION};
 
 use crate::{
     COLLECTION, ORIGIN, open, record, serve,
-    support::pg::{Cluster, snapshot},
+    support::{
+        pg::{Cluster, snapshot},
+        script::fill,
+    },
 };
 
 /// Whether an open refused a database for the expected reason.
@@ -46,13 +52,99 @@ fn an_empty_database_is_initialized_once_and_reopened() {
     assert_eq!(count, Ok(1));
     let versions: Vec<i64> = cluster
         .admin(&name)
-        .query("SELECT version FROM schema_migrations", &[])
+        .query(
+            "SELECT version FROM schema_migrations ORDER BY version",
+            &[],
+        )
         .unwrap()
         .iter()
         .map(|row| row.get(0))
         .collect();
-    assert_eq!(versions, [SCHEMA_VERSION]);
+    assert_eq!(versions, (1..=SCHEMA_VERSION).collect::<Vec<_>>());
 }
+
+// A version 1 database, built by its own migration file and holding a row in
+// every table, migrates to the current schema with every row kept. A local
+// tool refuses it until a serving start has migrated it. A database newer
+// than this build is refused below.
+#[test]
+fn a_populated_version_1_database_migrates_forward_unchanged() {
+    const BASELINE: &str = include_str!("../../src/pg/migrations/0001_baseline.sql");
+    let cluster = Cluster::start();
+
+    // Rows from a current database, so they are exactly what this build
+    // writes.
+    let source = cluster.database();
+    let mut store = serve(&cluster.url(&source));
+    store
+        .transaction(|tx| fill(tx, COLLECTION, [0x31; 16], [0x32; 16]))
+        .unwrap();
+    drop(store);
+    let rows: Vec<(String, String)> = snapshot(&mut cluster.admin(&source))
+        .iter()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(table, _)| !GLOBAL.contains(table))
+        .map(|(table, row)| (table.to_owned(), row.to_owned()))
+        .collect();
+    let mut tables: Vec<&str> = rows.iter().map(|(table, _)| table.as_str()).collect();
+    tables.dedup();
+    assert_eq!(tables.len(), 18, "{tables:?}");
+
+    let name = cluster.database();
+    let url = cluster.url(&name);
+    let mut hub = url.connect(postgres::NoTls).unwrap();
+    hub.batch_execute(BASELINE).unwrap();
+    hub.execute(
+        "INSERT INTO schema_migrations VALUES (1, $1)",
+        &[&&sha256(BASELINE.as_bytes())[..]],
+    )
+    .unwrap();
+    hub.execute("INSERT INTO hub (origin) VALUES ($1)", &[&ORIGIN])
+        .unwrap();
+    for (table, row) in &rows {
+        hub.execute(
+            &format!("INSERT INTO {table} SELECT ($1::text::{table}).*"),
+            &[row],
+        )
+        .unwrap();
+    }
+    drop(hub);
+
+    let before = snapshot(&mut cluster.admin(&name));
+    assert!(matches!(
+        PgStorage::open_existing(&url, Limits::default()),
+        Err(OpenError::SchemaVersion(1))
+    ));
+    assert_eq!(snapshot(&mut cluster.admin(&name)), before);
+
+    drop(serve(&url));
+    let mut after = snapshot(&mut cluster.admin(&name));
+    let added: Vec<String> = after
+        .iter()
+        .filter(|line| !before.contains(line))
+        .cloned()
+        .collect();
+    assert_eq!(added.len(), 2, "{added:?}");
+    assert!(added.contains(&"public.purged_ids".to_owned()), "{added:?}");
+    assert!(
+        added
+            .iter()
+            .any(|line| line.starts_with("public.schema_migrations (2,")),
+        "{added:?}"
+    );
+    after.retain(|line| !added.contains(line));
+    assert_eq!(after, before);
+    let (_, origin) = PgStorage::open_existing(&url, Limits::default()).unwrap();
+    assert_eq!(origin, ORIGIN);
+}
+
+/// Tables no collection owns.
+const GLOBAL: [&str; 4] = [
+    "public.hub",
+    "public.restore_latch",
+    "public.schema_migrations",
+    "public.purged_ids",
+];
 
 // Each case changes a current Hub database, or creates a foreign one; every
 // open then refuses it and leaves every row as it was.
