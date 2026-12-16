@@ -250,8 +250,8 @@ LATCH_CHECK = ("    lock.lock()?;\n    if is_latched(directory, RESTORED_CLOSED)
                '            "the control directory is latched closed by a restore",')
 PARITY = "postgres_and_memory_stores_agree"
 PURGE_CLI = "purge_collection_deletes_one_retired_collection_and_refuses_it_everywhere"
-PURGE_LOCKS = "purge_collection_waits_for_writers_and_never_commits_part_of_a_purge"
-PURGE_SPARES = "purge_collection_spares_other_singletons_and_shared_device_ids"
+PURGE_LOCKS = "locks::purge_collection_waits_for_writers_and_never_commits_part_of_a_purge"
+PURGE_SPARES = "spares::purge_collection_spares_other_singletons_and_shared_device_ids"
 PG_REFUSED = "startup::foreign_newer_drifted_altered_rebound_or_latched_databases_are_refused_unchanged"
 RESTORE = "restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollback_hazard"
 MERKLE_CONTROLS = (
