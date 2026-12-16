@@ -3,11 +3,11 @@
 
 use newt_hub_protocol::{
     hub::{
-        self, Hash,
+        self, Hash, Id,
         storage::{
-            Challenge, Collection, Cutover, Grant, Invite, ManifestEntry, PendingJoin, Receipt,
-            ReceiptKey, Record, Relay, Rendezvous, RendezvousJoiner, Scope, Source, Storage,
-            Transaction,
+            Challenge, Collection, Cutover, Grant, Invite, ManifestEntry, PendingJoin, Purged,
+            Receipt, ReceiptKey, Record, Relay, Rendezvous, RendezvousJoiner, Scope, Source,
+            Storage, Transaction,
         },
     },
     merkle::Root,
@@ -154,6 +154,7 @@ pub fn script<S: Storage>(store: &mut S) -> Vec<String> {
     }));
     setup_steps(store, &mut step, c1, c2);
     cutover_steps(store, &mut step, c1, c2);
+    purge_steps(store, &mut step, c2);
     log
 }
 
@@ -390,6 +391,183 @@ fn cutover_steps<S: Storage>(
             tx.retired(&c1, &[8; 16])?,
             tx.retired(&c2, &[7; 16])?
         ))
+    }));
+}
+
+/// One row in every table a collection can own: every table but `hub`,
+/// `restore_latch`, `schema_migrations` and `purged_ids`. `device` is a device
+/// grant and `pairing` a pairing grant with a pending join.
+pub fn fill<T: Transaction>(
+    tx: &mut T,
+    collection: Hash,
+    device: Id,
+    pairing: Id,
+) -> hub::Result<()> {
+    let grant = |scope| Grant {
+        collection,
+        service_key: [4; 65],
+        scope,
+    };
+    let attempt = [0x33; 16];
+    let record = Record {
+        revision: 1,
+        digest: [3; 32],
+        envelope: vec![3; 16],
+    };
+    tx.save_collection(
+        collection,
+        Collection {
+            genesis: vec![3; 40],
+            successors: vec![vec![3; 8]],
+            fenced: true,
+        },
+    )?;
+    tx.save_grant(device, grant(Scope::Device([3; 16])))?;
+    tx.save_grant(
+        pairing,
+        grant(Scope::Pairing {
+            attempt,
+            expires: 9_000,
+        }),
+    )?;
+    let challenge = Challenge {
+        nonce: [3; 32],
+        expires: 9_000,
+    };
+    tx.save_challenge(device, Some(challenge))?;
+    tx.save_challenge(pairing, Some(challenge))?;
+    tx.save_relay(
+        collection,
+        Relay {
+            attempt,
+            expires: 9_000,
+            messages: vec![vec![3; 4]],
+        },
+    )?;
+    tx.save_record(collection, [3; 16], record.clone())?;
+    tx.stage_record(collection, [3; 16], record)?;
+    tx.save_wrap(collection, [3; 32], [3; 16], vec![3; 8])?;
+    let (key, row) = receipt(device, collection, [3; 32]);
+    tx.save_receipt(key, row, 0)?;
+    tx.set_invite(Some(Invite {
+        digest: [3; 32],
+        collection: Some(collection),
+        expires: 9_000,
+    }))?;
+    let descriptor = vec![3; 9];
+    tx.set_pending_join(Some(PendingJoin {
+        collection,
+        grant: pairing,
+        expires: 9_000,
+        descriptor: descriptor.clone(),
+    }))?;
+    tx.save_rendezvous(Rendezvous {
+        collection,
+        attempt,
+        expires: 9_000,
+        code: 333_333,
+        joiner: Some(RendezvousJoiner {
+            grant: pairing,
+            descriptor: descriptor.clone(),
+        }),
+    })?;
+    tx.record_setup_join(collection, descriptor)?;
+    tx.manage_setup(collection)?;
+    tx.save_cutover(
+        collection,
+        Some(Cutover {
+            intent: [3; 32],
+            core: [3; 32],
+            fence: [3; 32],
+            inventory: None,
+        }),
+    )?;
+    let source = Source {
+        book: [3; 16],
+        revision: 1,
+        digest: [3; 32],
+    };
+    let replacement = [4; 32];
+    tx.save_manifest(
+        collection,
+        1,
+        vec![ManifestEntry {
+            source,
+            replacement,
+        }],
+    )?;
+    tx.retire(collection, [3; 16])
+}
+
+fn receipt(grant: Id, collection: Hash, request: Hash) -> (ReceiptKey, Receipt) {
+    let key = ReceiptKey {
+        grant,
+        operation: 8,
+        request,
+    };
+    let receipt = Receipt {
+        collection,
+        epoch: 1,
+        outcome: 1,
+        identity: None,
+        expires: 9_000,
+    };
+    (key, receipt)
+}
+
+/// Purge a collection that owns a row in every table, beside `other`.
+fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<String>), other: Hash) {
+    let (c3, device, pairing) = ([3; 32], [0x31; 16], [0x32; 16]);
+    let marks = |tx: &mut S::Tx<'_>| -> hub::Result<String> {
+        Ok(format!(
+            "{} {} {} {} {}",
+            tx.holds(&c3)?,
+            tx.purged(Purged::collection(&c3))?,
+            tx.purged(Purged::grant(&device))?,
+            tx.purged(Purged::grant(&pairing))?,
+            tx.purged(Purged::grant(&[1; 16]))?,
+        ))
+    };
+    step(store.transaction(|tx| {
+        fill(tx, c3, device, pairing)?;
+        marks(tx)
+    }));
+    // A receipt that ties one of its grants to another collection: refused,
+    // with the receipt rolled back.
+    step(store.transaction(|tx| {
+        let (key, row) = receipt(device, other, [4; 32]);
+        tx.save_receipt(key, row, 0)?;
+        tx.purge(&c3).map(|()| String::new())
+    }));
+    step(store.transaction(|tx| tx.purge(&[4; 32]).map(|()| String::new())));
+    step(store.transaction(|tx| {
+        tx.purge(&c3)?;
+        Ok(format!(
+            "{} | {:?} {:?} {} {} {} {}",
+            marks(tx)?,
+            tx.challenge(&device)?,
+            tx.challenge(&pairing)?,
+            invite(tx.invite()?),
+            pending(tx.pending_join()?),
+            tx.collection(&other)?.is_some(),
+            tx.record_count(&other)?,
+        ))
+    }));
+    step(store.transaction(|tx| {
+        let genesis = Collection {
+            genesis: vec![3; 40],
+            successors: Vec::new(),
+            fenced: false,
+        };
+        tx.save_collection(c3, genesis).map(|()| String::new())
+    }));
+    step(store.transaction(|tx| {
+        let grant = Grant {
+            collection: other,
+            service_key: [4; 65],
+            scope: Scope::Device([3; 16]),
+        };
+        tx.save_grant(device, grant).map(|()| String::new())
     }));
 }
 

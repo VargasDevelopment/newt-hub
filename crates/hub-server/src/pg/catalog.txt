@@ -35,6 +35,8 @@ column pending_join.descriptor bytea t x
 column pending_join.expires bigint t p
 column pending_join.grant_id bytea t x
 column pending_join.slot bigint t p
+column purged_ids.digest bytea t x
+column purged_ids.kind text t x
 column receipts.collection bytea t x
 column receipts.epoch bigint t p
 column receipts.expires bigint t p
@@ -124,6 +126,9 @@ constraint pending_join.pending_join_expires_check CHECK ((expires >= 0))
 constraint pending_join.pending_join_grant_id_check CHECK ((octet_length(grant_id) = 16))
 constraint pending_join.pending_join_pkey PRIMARY KEY (slot)
 constraint pending_join.pending_join_slot_check CHECK ((slot = 0))
+constraint purged_ids.purged_ids_digest_check CHECK ((octet_length(digest) = 32))
+constraint purged_ids.purged_ids_kind_check CHECK ((kind = ANY (ARRAY['collection'::text, 'grant'::text])))
+constraint purged_ids.purged_ids_pkey PRIMARY KEY (kind, digest)
 constraint receipts.receipts_collection_check CHECK ((octet_length(collection) = 32))
 constraint receipts.receipts_epoch_check CHECK ((epoch >= 0))
 constraint receipts.receipts_expires_check CHECK ((expires >= 0))
@@ -186,6 +191,7 @@ index CREATE UNIQUE INDEX manifest_rows_pkey ON public.manifest_rows USING btree
 index CREATE UNIQUE INDEX pairing_rendezvous_code_key ON public.pairing_rendezvous USING btree (code)
 index CREATE UNIQUE INDEX pairing_rendezvous_pkey ON public.pairing_rendezvous USING btree (collection)
 index CREATE UNIQUE INDEX pending_join_pkey ON public.pending_join USING btree (slot)
+index CREATE UNIQUE INDEX purged_ids_pkey ON public.purged_ids USING btree (kind, digest)
 index CREATE UNIQUE INDEX receipts_pkey ON public.receipts USING btree (grant_id, operation, request)
 index CREATE UNIQUE INDEX records_pkey ON public.records USING btree (collection, book)
 index CREATE UNIQUE INDEX relay_messages_pkey ON public.relay_messages USING btree (collection, step)
@@ -217,6 +223,8 @@ relation pairing_rendezvous_code_key i p f f t
 relation pairing_rendezvous_pkey i p f f t
 relation pending_join r p f f t
 relation pending_join_pkey i p f f t
+relation purged_ids r p f f t
+relation purged_ids_pkey i p f f t
 relation receipts r p f f t
 relation receipts_by_collection i p f f t
 relation receipts_pkey i p f f t
@@ -245,6 +253,6 @@ relation successors_pkey i p f f t
 relation wraps r p f f t
 relation wraps_pkey i p f f t
 objects pg_attrdef 2
-objects pg_class 87
-objects pg_constraint 95
-objects pg_type 42
+objects pg_class 91
+objects pg_constraint 98
+objects pg_type 44

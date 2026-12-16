@@ -8,7 +8,7 @@ use crate::device::pairing::Evidence;
 use super::{
     Decoder, Entropy, Error, Form, Grant, Hash, Hub, Id, MAX_RELAY_MESSAGE, Name, P256, RELAY_TTL,
     Relay, Result, Scope, Storage, Transaction, VerifiedRoster, codec, encode, fixed, sha256,
-    storage::{Collection, Invite, PendingJoin, Rendezvous},
+    storage::{Collection, Invite, PendingJoin, Purged, Rendezvous},
     unfenced,
 };
 
@@ -458,6 +458,11 @@ impl<S: Storage, E: Entropy> Hub<S, E> {
             return Err(Error::Refused);
         }
         self.storage.transaction(|tx| {
+            // Before capacity, so a purged identity gets the same refusal
+            // on a full Hub as on any other.
+            if tx.purged(Purged::collection(&collection))? || tx.purged(Purged::grant(&grant))? {
+                return Err(Error::Refused);
+            }
             if let Some(existing) = tx.grant(&grant)? {
                 if existing != initial {
                     return Err(Error::Refused);

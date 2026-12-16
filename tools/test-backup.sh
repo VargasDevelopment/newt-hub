@@ -243,6 +243,23 @@ backup_refuses_incomplete_table_list() {
         fail backup_refuses_incomplete_table_list
 }
 
+# After the last collection is purged only its markers remain. They are still
+# Hub state: the job backs them up and the drill restores them.
+backup_keeps_purge_markers() {
+    local output sha
+    psql_db source -c "INSERT INTO purged_ids VALUES ('collection', sha256('synthetic'))"
+    output=$(HUB_BACKUP_TARGET=s3 backup.sh once) || fail backup_keeps_purge_markers
+    sha=$(digest "$TEST_R2_OBJECT")
+    [[ $output == *'"event":"backup_ok"'*"\"sha256\":\"$sha\"}"* ]] || fail backup_keeps_purge_markers
+    HUB_BACKUP_TARGET=s3 backup.sh drill "backups/synthetic/$(cat "$stamp").pgdump.age" \
+        "$workspace/identity" purged_restore "$sha" >/dev/null || fail backup_keeps_purge_markers
+    [[ $(psql_db purged_restore -c 'SELECT count(*) FROM collections') == 0 &&
+       $(psql_db purged_restore -c "SELECT kind FROM purged_ids") == collection ]] ||
+        fail backup_keeps_purge_markers
+    psql_db source -c 'DELETE FROM purged_ids'
+    rm -- "$stamp" "$TEST_R2_OBJECT"
+}
+
 backup_refuses_latched_source() {
     local output
     psql_db source -c "INSERT INTO restore_latch VALUES (true, 'synthetic', decode(repeat('01', 32), 'hex'))"
@@ -314,12 +331,14 @@ test_schema_drift() {
     [[ $output == *'catalog is not the expected Hub schema'* ]]
     psql_db source -c 'DROP TABLE catalog_drift'
     # A failed db-check after restore must clean up the fresh database.
-    psql_db source -c 'UPDATE schema_migrations SET version = version + 1'
+    psql_db source -c 'UPDATE schema_migrations SET version = version + 1
+        WHERE version = (SELECT max(version) FROM schema_migrations)'
     output=$(backup.sh once)
     bad="$HUB_BACKUP_DIR/synthetic/$day.pgdump.age"
     [[ $output == *'"event":"backup_ok"'* ]]
     drill_fails "$object" "$workspace/identity" wrong_version "$(digest "$bad")"
-    psql_db source -c 'UPDATE schema_migrations SET version = version - 1'
+    psql_db source -c 'UPDATE schema_migrations SET version = version - 1
+        WHERE version = (SELECT max(version) FROM schema_migrations)'
 }
 
 test_all() {
@@ -329,6 +348,7 @@ test_all() {
     prepare_source
     output=$(HUB_BACKUP_TARGET=s3 backup.sh once)
     [[ -z $output && ! -e $stamp && ! -e $TEST_R2_OBJECT ]]
+    backup_keeps_purge_markers
     populate_source
     test_backup_failures
     backup_refuses_incomplete_table_list
@@ -360,6 +380,10 @@ case "${1:-all}" in
     backup_refuses_incomplete_table_list|backup_refuses_latched_source|backup_receipt_survives_stamp_failure)
         prepare_source
         populate_source
+        "$1"
+        ;;
+    backup_keeps_purge_markers)
+        prepare_source
         "$1"
         ;;
     live_restore_writes_latch|dir_refuses_overwrite|live_marker_refuses_overwrite|drill_refuses_ciphertext_at_limit)

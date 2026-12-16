@@ -4,6 +4,7 @@ use std::{
 };
 
 use super::{Error, Hash, Id, Result};
+use crate::crypto::sha256;
 
 #[derive(Clone, Copy)]
 pub struct Invite {
@@ -113,6 +114,37 @@ pub struct Receipt {
     pub expires: u64,
 }
 
+/// What a purged ID was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PurgedKind {
+    Collection,
+    Grant,
+}
+
+/// A purged collection or grant ID, kept only as its SHA-256 so the store
+/// holds no raw ID of a deleted collection. The ID stays refused for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Purged {
+    pub kind: PurgedKind,
+    pub digest: Hash,
+}
+
+impl Purged {
+    pub fn collection(id: &Hash) -> Self {
+        Self {
+            kind: PurgedKind::Collection,
+            digest: sha256(id),
+        }
+    }
+
+    pub fn grant(id: &Id) -> Self {
+        Self {
+            kind: PurgedKind::Grant,
+            digest: sha256(id),
+        }
+    }
+}
+
 /// The adapter MUST commit all effects of a successful callback together and
 /// roll back on error. Concurrent callers must see serializable transactions.
 pub trait Storage {
@@ -149,6 +181,7 @@ pub trait Transaction {
     fn setup_managed(&mut self, collection: &Hash) -> Result<bool>;
 
     fn collection(&mut self, id: &Hash) -> Result<Option<Collection>>;
+    /// Refuse (`Error::Refused`) a purged ID.
     fn save_collection(&mut self, id: Hash, value: Collection) -> Result<()>;
     fn grant(&mut self, id: &Id) -> Result<Option<Grant>>;
     /// Whether `collection` currently holds an active device grant for
@@ -159,7 +192,8 @@ pub trait Transaction {
         device: &Id,
         service_key: &[u8; 65],
     ) -> Result<bool>;
-    /// Refuse an ID that was ever issued.
+    /// Refuse an ID that was ever issued: a live one with `Error::Entropy`,
+    /// a purged one with `Error::Refused`.
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()>;
     fn challenge(&mut self, grant: &Id) -> Result<Option<Challenge>>;
     fn save_challenge(&mut self, grant: Id, challenge: Option<Challenge>) -> Result<()>;
@@ -202,6 +236,18 @@ pub trait Transaction {
     /// Discard expired entries and retain at most 256 receipts per collection.
     /// Only committed outcomes are saved.
     fn save_receipt(&mut self, key: ReceiptKey, receipt: Receipt, now: u64) -> Result<()>;
+
+    fn purged(&mut self, id: Purged) -> Result<bool>;
+    /// Whether any row still belongs to `collection`.
+    fn holds(&mut self, collection: &Hash) -> Result<bool>;
+    /// Delete every row that belongs to `collection`, including the
+    /// challenges of every grant it ever held, and mark the collection and
+    /// those grants purged. Rows of other collections and the global rows
+    /// stay. Refuse (`Error::Refused`) an unknown collection, or one whose
+    /// receipt, pending join or rendezvous ties one of its grants to another
+    /// collection or another collection's grant to it. A refusal may follow
+    /// writes, so the caller must roll back.
+    fn purge(&mut self, collection: &Hash) -> Result<()>;
 }
 
 /// Reference store for direct-call tests and host simulations.
@@ -223,6 +269,7 @@ pub struct MemoryStorage {
     retired: BTreeSet<(Hash, Id)>,
     staged: BTreeMap<(Hash, Id), Record>,
     manifests: BTreeMap<(Hash, u64), Vec<ManifestEntry>>,
+    purged: BTreeSet<Purged>,
 }
 
 impl Storage for MemoryStorage {
@@ -341,6 +388,9 @@ impl Transaction for MemoryStorage {
     }
 
     fn save_collection(&mut self, id: Hash, value: Collection) -> Result<()> {
+        if self.purged.contains(&Purged::collection(&id)) {
+            return Err(Error::Refused);
+        }
         self.collections.insert(id, value);
         Ok(())
     }
@@ -363,6 +413,9 @@ impl Transaction for MemoryStorage {
     }
 
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()> {
+        if self.purged.contains(&Purged::grant(&id)) {
+            return Err(Error::Refused);
+        }
         if self.grants.contains_key(&id) {
             return Err(Error::Entropy);
         }
@@ -520,6 +573,94 @@ impl Transaction for MemoryStorage {
             }
         }
         self.receipts.insert(key, receipt);
+        Ok(())
+    }
+
+    fn purged(&mut self, id: Purged) -> Result<bool> {
+        Ok(self.purged.contains(&id))
+    }
+
+    fn holds(&mut self, collection: &Hash) -> Result<bool> {
+        let id = *collection;
+        Ok(self
+            .invite
+            .is_some_and(|invite| invite.collection == Some(id))
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|join| join.collection == id)
+            || self.rendezvous.contains_key(&id)
+            || self.setup_joins.iter().any(|(scope, _)| *scope == id)
+            || self.setup_managed.contains(&id)
+            || self.collections.contains_key(&id)
+            || self.grants.values().any(|grant| grant.collection == id)
+            || self.wraps.keys().any(|(scope, ..)| *scope == id)
+            || self.relays.contains_key(&id)
+            || self.records.keys().any(|(scope, _)| *scope == id)
+            || self
+                .receipts
+                .values()
+                .any(|receipt| receipt.collection == id)
+            || self.cutovers.contains_key(&id)
+            || self.retired.iter().any(|(scope, _)| *scope == id)
+            || self.staged.keys().any(|(scope, _)| *scope == id)
+            || self.manifests.keys().any(|(scope, _)| *scope == id))
+    }
+
+    fn purge(&mut self, collection: &Hash) -> Result<()> {
+        let id = *collection;
+        let grants: BTreeSet<Id> = self
+            .grants
+            .iter()
+            .filter(|(_, grant)| grant.collection == id)
+            .map(|(grant, _)| *grant)
+            .collect();
+        let owned = |scope: &Hash, grant: &Id| (*scope == id) == grants.contains(grant);
+        let consistent = self
+            .receipts
+            .iter()
+            .all(|(key, receipt)| owned(&receipt.collection, &key.grant))
+            && self
+                .pending
+                .as_ref()
+                .is_none_or(|join| owned(&join.collection, &join.grant))
+            && self.rendezvous.values().all(|row| {
+                row.joiner
+                    .as_ref()
+                    .is_none_or(|joiner| owned(&row.collection, &joiner.grant))
+            });
+        if !consistent || !self.collections.contains_key(&id) {
+            return Err(Error::Refused);
+        }
+        self.purged.insert(Purged::collection(&id));
+        self.purged.extend(grants.iter().map(Purged::grant));
+        self.challenges.retain(|grant, _| !grants.contains(grant));
+        self.receipts.retain(|_, receipt| receipt.collection != id);
+        if self
+            .invite
+            .is_some_and(|invite| invite.collection == Some(id))
+        {
+            self.invite = None;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|join| join.collection == id)
+        {
+            self.pending = None;
+        }
+        self.rendezvous.remove(&id);
+        self.setup_joins.retain(|(scope, _)| *scope != id);
+        self.setup_managed.remove(&id);
+        self.relays.remove(&id);
+        self.staged.retain(|(scope, _), _| *scope != id);
+        self.manifests.retain(|(scope, _), _| *scope != id);
+        self.cutovers.remove(&id);
+        self.records.retain(|(scope, _), _| *scope != id);
+        self.wraps.retain(|(scope, ..), _| *scope != id);
+        self.retired.retain(|(scope, _)| *scope != id);
+        self.grants.retain(|_, grant| grant.collection != id);
+        self.collections.remove(&id);
         Ok(())
     }
 }

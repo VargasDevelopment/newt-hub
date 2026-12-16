@@ -439,7 +439,7 @@ File-free enrollment is off by default. Set `HUB_ENROLLMENT_CAPACITY` in the
 server's environment (with Compose, in `.env`) to
 the number of collections the Hub may hold (`0` admits no new ones) and
 recreate the container (`docker compose up -d`). Remove it to turn enrollment off again. The count includes retired
-collections. While enrollment is off, full, paused or `closed`, the endpoint
+collections, but not [purged](#purge-a-retired-collection) ones. While enrollment is off, full, paused or `closed`, the endpoint
 answers HTTP 503 with CBOR `[1]` (full) or `[2]` (off or paused).
 Before you enable file-free enrollment on an internet-facing Hub, put a
 request rate limit in front of `/v1/`.
@@ -500,6 +500,65 @@ cutover, invites and pairing. Every route for that collection then returns
 HTTP 403; other collections keep syncing. The collection stays retired, so
 its grants and ID can't come back. Each remaining reader forgets it and
 enrolls in a fresh collection.
+
+### Purge a retired collection
+
+`purge-collection` deletes a retired collection from the live database. It
+keeps only one SHA-256 hash of the collection ID and one of each grant ID
+the collection held. The Hub then refuses those IDs for good, including a
+saved first-enrollment request, which is otherwise valid to send again.
+Other collections keep syncing. A purged collection no longer counts toward
+`HUB_ENROLLMENT_CAPACITY`; a retired one does.
+
+The command doesn't check who asked. Before you run it:
+
+1. Verify that the requester controls the collection. If the owner still
+   has the main Newt, have them prove it with an action only the main Newt
+   can sign, such as a roster change at a time you agree, and check that
+   it reached the Hub. If the main Newt is lost, follow the checklist you
+   approved for that case. A matching ID, origin or confirmation flag
+   proves nothing about the requester.
+2. Check the full 64-hex collection ID and the Hub against the intended
+   installation. A copy of the database has the same origin.
+3. Keep the ID out of tickets, chat and shell history: read it into a
+   variable, as below, rather than typing it on the command line.
+4. Run `retire-collection` and confirm that it printed `retired`.
+
+```sh
+read -r collection
+docker compose exec hub newt-hub control purge-collection "$collection" \
+  /data/control --confirm-collection "$collection" \
+  --expected-origin "$HUB_ORIGIN"
+```
+
+Both IDs must be the same 64-hex value. The command takes the control
+directory's exclusive lock and the database write lock, so in-flight work
+finishes first and requests may briefly get HTTP 503. It refuses a
+`restored-closed` control directory and, like `retire`, checks the schema,
+origin and restore latch. In the same transaction it requires a valid
+roster chain, the retirement fence, no cutover and every current device
+retired, then deletes the rows in all 18 collection tables. The `hub`,
+`restore_latch` and `schema_migrations` rows stay. Any refusal changes
+nothing, and the output never names an ID.
+
+It prints `purged` once the commit is confirmed. Running it again after a
+purge also prints `purged`, so if it reports `commit unconfirmed`, run the
+same command again. Afterwards every route for that collection returns
+HTTP 403, and the collection and its grants can't enroll again.
+
+A purge reaches only the live database:
+
+- Older daily backups, the cutover snapshot and any SQLite copy still hold
+  the collection until they expire or you delete them. Never serve one of
+  them again: it would bring the collection back without its markers. A
+  restore stays closed (see [Restore](#restore)).
+- `newt-hub-migrate` refuses to read a database with purge markers, because
+  SQLite schema version 8 can't hold them. After the first purge there is
+  no reverse copy to SQLite.
+- Replacing the database with an empty one, as in the wipe steps below,
+  loses the markers too. Keep such a Hub closed to enrollment of the purged
+  IDs, for example by leaving file-free enrollment off.
+- PostgreSQL may keep deleted rows on disk until it reuses the space.
 
 To wipe a Hub that holds one collection, for example after an incident:
 
@@ -628,8 +687,9 @@ Two latches keep a restored live copy closed:
   Hub for inspection, use `mark-restored-closed` on its control directory
   before configuring the database connection.
 - A row in the database's `restore_latch` table. A restore writes it in the
-  same transaction that loads the data. The Hub, `retire` and
-  `retire-collection` refuse such a database and leave it unchanged.
+  same transaction that loads the data. The Hub, `retire`,
+  `retire-collection` and `purge-collection` refuse such a database and
+  leave it unchanged.
 
 ## Updates and rollback
 
@@ -777,7 +837,9 @@ pairing first. `reverse` never replaces a file or writes beside a stale
 `-wal`, `-shm` or `-journal` file, and refuses a database a restore latched
 closed. It holds
 the write lock until the file appears, so `retire` can't change the
-database meanwhile. `newt-hub-migrate digest` prints the manifest of either
+database meanwhile. `verify`, `reverse` and `digest` refuse a database that
+holds [purge markers](#purge-a-retired-collection), since SQLite can't hold
+them. `newt-hub-migrate digest` prints the manifest of either
 store.
 
 ## Health checks and logs

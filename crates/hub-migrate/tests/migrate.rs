@@ -487,6 +487,25 @@ fn verify_finds_one_changed_byte_in_any_table() {
     );
 }
 
+// SQLite v8 has no table for purge markers. With all 19 tables equal, a
+// marker still refuses verify, reverse and digest, and reverse writes no file.
+#[test]
+fn a_purge_marker_refuses_every_read_of_postgresql() {
+    let w = world();
+    let url = w.cluster.url(&w.a);
+    w.verify(&w.sqlite, &w.a).unwrap();
+    w.cluster
+        .admin(&w.a)
+        .batch_execute("INSERT INTO purged_ids VALUES ('collection', sha256('gone'))")
+        .unwrap();
+    let purged = |result: Result<String, Error>| matches!(result, Err(Error::Purged));
+    assert!(purged(w.verify(&w.sqlite, &w.a)));
+    let out = w.dir.0.join("purged.sqlite3");
+    assert!(purged(reverse(&url, &out, ORIGIN, NOW, MAX_RECORDS)));
+    assert!(!out.exists());
+    assert!(purged(digest_postgres(&url)));
+}
+
 #[test]
 fn a_restored_snapshot_is_only_inspected() {
     let w = world();
@@ -646,14 +665,16 @@ fn a_changed_source_is_refused() {
 }
 
 /// The canonical description is PostgreSQL's schema: every Hub table but the
-/// two a move never carries, with the same columns, types and keys.
+/// three a move never carries, with the same columns, types and keys. A move
+/// refuses a nonempty `purged_ids` (see below) rather than drop it.
 #[test]
 fn the_table_description_matches_postgresql() {
+    const PG_ONLY: [&str; 3] = ["purged_ids", "restore_latch", "schema_migrations"];
     let cluster = Cluster::start();
     let name = cluster.database();
     drop(PgStorage::open(&cluster.url(&name), ORIGIN, Limits::default()).unwrap());
     let mut admin = cluster.admin(&name);
-    let mut tables: Vec<String> = admin
+    let (mut tables, mut kept): (Vec<String>, Vec<String>) = admin
         .query(
             "SELECT tablename::text FROM pg_tables WHERE schemaname = 'public'",
             &[],
@@ -661,8 +682,9 @@ fn the_table_description_matches_postgresql() {
         .unwrap()
         .iter()
         .map(|row| row.get(0))
-        .filter(|table: &String| !["restore_latch", "schema_migrations"].contains(&table.as_str()))
-        .collect();
+        .partition(|table: &String| !PG_ONLY.contains(&table.as_str()));
+    kept.sort();
+    assert_eq!(kept, PG_ONLY);
     tables.sort();
     let mut described: Vec<_> = TABLES.iter().map(|table| table.name).collect();
     described.sort_unstable();

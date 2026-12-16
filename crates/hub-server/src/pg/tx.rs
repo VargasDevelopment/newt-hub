@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use newt_hub_protocol::hub::{
     Error, Hash, Id, Result,
     storage::{
-        Challenge, Collection, Cutover, Grant, Invite, ManifestEntry, PendingJoin, Receipt,
+        Challenge, Collection, Cutover, Grant, Invite, ManifestEntry, PendingJoin, Purged, Receipt,
         ReceiptKey, Record, Relay, Rendezvous, RendezvousJoiner, Scope, Source, Transaction,
     },
 };
@@ -13,6 +13,8 @@ use newt_hub_protocol::merkle::Root;
 use postgres::{Client, IsolationLevel, Row, Statement, error::SqlState, types::ToSql};
 
 use super::{Fault, WRITE_KEY};
+
+mod purge;
 
 // Matches the core's per-collection receipt bound.
 const MAX_RECEIPTS: i64 = 256;
@@ -521,6 +523,9 @@ impl Transaction for PgTx<'_> {
     }
 
     fn save_collection(&mut self, id: Hash, value: Collection) -> Result<()> {
+        if self.purged(Purged::collection(&id))? {
+            return Err(Error::Refused);
+        }
         self.execute(
             "INSERT INTO collections (id, genesis, fenced) VALUES ($1, $2, $3)
              ON CONFLICT (id) DO UPDATE SET genesis = excluded.genesis, fenced = excluded.fenced",
@@ -570,6 +575,9 @@ impl Transaction for PgTx<'_> {
     }
 
     fn save_grant(&mut self, id: Id, grant: Grant) -> Result<()> {
+        if self.purged(Purged::grant(&id))? {
+            return Err(Error::Refused);
+        }
         let (scope, expires) = match grant.scope {
             Scope::Device(device) => (device, None),
             Scope::Pairing { attempt, expires } => (attempt, Some(self.int(expires)?)),
@@ -953,5 +961,17 @@ impl Transaction for PgTx<'_> {
             ],
         )?;
         Ok(())
+    }
+
+    fn purged(&mut self, id: Purged) -> Result<bool> {
+        purge::purged(self, id)
+    }
+
+    fn holds(&mut self, collection: &Hash) -> Result<bool> {
+        purge::holds(self, collection)
+    }
+
+    fn purge(&mut self, collection: &Hash) -> Result<()> {
+        purge::purge(self, collection)
     }
 }

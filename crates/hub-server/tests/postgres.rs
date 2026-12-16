@@ -124,7 +124,18 @@ fn postgres_and_memory_stores_agree() {
         .iter()
         .filter(|line| line.starts_with("Err"))
         .collect();
-    assert_eq!(failed, ["Err(Entropy)", "Err(Refused)", "Err(Storage)"]);
+    assert_eq!(
+        failed,
+        [
+            "Err(Entropy)",
+            "Err(Refused)",
+            "Err(Storage)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)"
+        ]
+    );
     assert_eq!(script(&mut store), expected);
 }
 
