@@ -9,7 +9,7 @@ use newt_hub_protocol::{
     crypto::sha256,
     hub::{
         Error, Hash, PurgeError, purge_collection,
-        storage::{Cutover, Grant, Purged, Record, Scope, Storage, Transaction},
+        storage::{Cutover, Grant, MemoryStorage, Purged, Record, Scope, Storage, Transaction},
     },
 };
 
@@ -47,23 +47,35 @@ fn purge_deletes_only_a_wholly_retired_collection_and_denies_its_ids_for_good() 
 
     assert_eq!(purge(&net, &[0x99; 32]), Err(PurgeError::UnknownCollection));
     assert_eq!(purge(&net, &collection), Err(PurgeError::NotRetired));
+    // Each probe below rolls back. A fenced collection whose authority is
+    // retired still has an active member.
+    let probe = |change: &dyn Fn(&mut MemoryStorage) -> Result<(), Error>| {
+        let mut outcome = None;
+        let _ = net.store.clone().transaction(|tx| {
+            change(tx)?;
+            outcome = Some(purge_collection(tx, &collection));
+            Err::<(), _>(Error::Refused)
+        });
+        outcome.unwrap()
+    };
+    let fence = |tx: &mut MemoryStorage| {
+        let mut stored = tx.collection(&collection)?.unwrap();
+        stored.fenced = true;
+        tx.save_collection(collection, stored)
+    };
+    let authority_only = |tx: &mut MemoryStorage| {
+        fence(tx)?;
+        tx.retire(collection, A)
+    };
+    assert_eq!(probe(&authority_only), Err(PurgeError::NotRetired));
     // A member-only retirement does not fence; a fence alone does not retire.
     assert_eq!(net.hub.retire_device(collection, B), Ok(true));
     assert_eq!(purge(&net, &collection), Err(PurgeError::NotRetired));
     // Nor does retiring every member, the authority included, without the
-    // fence. The probe rolls back.
-    let mut unfenced = None;
-    let _ = net.store.clone().transaction(|tx| {
-        tx.retire(collection, A)?;
-        unfenced = Some(purge_collection(tx, &collection));
-        Err::<(), _>(Error::Refused)
-    });
-    assert_eq!(unfenced, Some(Err(PurgeError::NotRetired)));
-    net.store(|tx| {
-        let mut stored = tx.collection(&collection)?.unwrap();
-        stored.fenced = true;
-        tx.save_collection(collection, stored)
-    });
+    // fence.
+    let unfenced = |tx: &mut MemoryStorage| tx.retire(collection, A);
+    assert_eq!(probe(&unfenced), Err(PurgeError::NotRetired));
+    net.store(fence);
     assert_eq!(purge(&net, &collection), Err(PurgeError::NotRetired));
     assert_eq!(net.hub.retire_collection(collection), Ok(true));
     let cutover = Cutover {
@@ -75,6 +87,13 @@ fn purge_deletes_only_a_wholly_retired_collection_and_denies_its_ids_for_good() 
     net.store(|tx| tx.save_cutover(collection, Some(cutover)));
     assert_eq!(purge(&net, &collection), Err(PurgeError::NotRetired));
     net.store(|tx| tx.save_cutover(collection, None));
+    // A damaged successor is not a chain a purge can trust.
+    let damaged = |tx: &mut MemoryStorage| {
+        let mut stored = tx.collection(&collection)?.unwrap();
+        *stored.successors[0].last_mut().unwrap() ^= 1;
+        tx.save_collection(collection, stored)
+    };
+    assert_eq!(probe(&damaged), Err(PurgeError::Inconsistent));
     assert!(net.store(|tx| tx.holds(&collection)));
 
     assert_eq!(purge(&net, &collection), Ok(true));

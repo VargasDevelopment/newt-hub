@@ -6,6 +6,7 @@
 mod support;
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     net::{Ipv4Addr, SocketAddr},
     path::Path,
@@ -1047,8 +1048,26 @@ fn purge_collection_spares_other_singletons_and_shared_device_ids() {
             .collect();
         let id = hex(&target);
         let before = snapshot(&mut database.admin());
+        let markers = |database: &Database| -> BTreeSet<(String, Vec<u8>)> {
+            database
+                .admin()
+                .query("SELECT kind, digest FROM purged_ids", &[])
+                .unwrap()
+                .iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect()
+        };
+        let mut expected = markers(&database);
         let output = control(&url, &purge_args(&id, directory, &id));
         assert_eq!(output.stdout, b"purged\n", "{}", stderr(&output));
+        // Earlier markers stay beside the new ones.
+        expected.insert(("collection".into(), sha256(&target).to_vec()));
+        expected.extend(
+            grants
+                .iter()
+                .map(|grant| ("grant".into(), sha256(grant).to_vec())),
+        );
+        assert_eq!(markers(&database), expected, "{bound:?}");
         // Markers aside, only the target's rows are gone.
         let gone = |line: &&String| {
             line.starts_with("public.purged_ids ")

@@ -135,6 +135,11 @@ fn postgres_and_memory_stores_agree() {
             "Err(Refused)",
             "Err(Refused)",
             "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
+            "Err(Refused)",
             "Err(Refused)"
         ]
     );

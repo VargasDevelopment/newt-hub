@@ -532,13 +532,42 @@ fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<Stri
         fill(tx, c3, device, pairing)?;
         marks(tx)
     }));
-    // A receipt that ties one of its grants to another collection: refused,
-    // with the receipt rolled back.
-    step(store.transaction(|tx| {
-        let (key, row) = receipt(device, other, [4; 32]);
-        tx.save_receipt(key, row, 0)?;
-        tx.purge(&c3).map(|()| String::new())
-    }));
+    // A receipt, pending join or rendezvous that ties one of its grants to
+    // another collection, or another grant to it: refused and rolled back.
+    let foreign = [0x3b; 16];
+    for (collection, grant) in [(other, device), (c3, foreign)] {
+        step(store.transaction(|tx| {
+            let (key, row) = receipt(grant, collection, [4; 32]);
+            tx.save_receipt(key, row, 0)?;
+            tx.purge(&c3).map(|()| String::new())
+        }));
+    }
+    for (collection, grant) in [(other, pairing), (c3, foreign)] {
+        step(store.transaction(|tx| {
+            tx.set_pending_join(Some(PendingJoin {
+                collection,
+                grant,
+                expires: 9_000,
+                descriptor: vec![3; 9],
+            }))?;
+            tx.purge(&c3).map(|()| String::new())
+        }));
+    }
+    for (collection, grant, code) in [(other, pairing, 444_444), (c3, foreign, 333_333)] {
+        step(store.transaction(|tx| {
+            tx.save_rendezvous(Rendezvous {
+                collection,
+                attempt: [0x33; 16],
+                expires: 9_000,
+                code,
+                joiner: Some(RendezvousJoiner {
+                    grant,
+                    descriptor: vec![3; 9],
+                }),
+            })?;
+            tx.purge(&c3).map(|()| String::new())
+        }));
+    }
     // A challenge whose grant is gone: refused, as no purge can attribute it.
     step(store.transaction(|tx| {
         let challenge = Challenge {

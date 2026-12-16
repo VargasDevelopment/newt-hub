@@ -547,8 +547,10 @@ nothing, and the output never names an ID.
 
 It prints `purged` once the commit is confirmed. Running it again after a
 purge also prints `purged`, so if it reports `commit unconfirmed`, run the
-same command again. Afterwards every route for that collection returns
-HTTP 403, and the collection and its grants can't enroll again.
+same command again. Note the date of each purge. Afterwards a request that
+names the collection or one of its grants gets HTTP 403 where it would
+otherwise be served; enrollment that is off or paused still answers 503,
+and a throttled one 429. The collection and its grants can't enroll again.
 
 A purge reaches only the live database:
 
@@ -560,9 +562,13 @@ A purge reaches only the live database:
   SQLite schema version 8 can't hold them. After the first purge there is
   no reverse copy to SQLite.
 - Replacing the database with an empty one loses the markers too. The wipe
-  steps below carry them into the new database. If you can't, keep every
+  steps below carry them into the new database. Take them only from the
+  database that ran the last purge, or a backup made after it: an older
+  snapshot, restored or not, can miss markers. If you can't, keep every
   enrollment closed at that Hub, including setup files.
 - PostgreSQL may keep deleted rows on disk until it reuses the space.
+- The running Hub may keep the collection's roster in memory until it
+  restarts. Run `docker compose restart hub` if that matters.
 
 To wipe a Hub that holds one collection, for example after an incident:
 
@@ -590,7 +596,9 @@ To wipe a Hub that holds one collection, for example after an incident:
    database you removed. The evidence file holds every row, so keep it
    private and delete it when you are done with it. `purged-ids.sql` holds
    the [purge markers](#purge-a-retired-collection); note the count printed
-   before the drop.
+   before the drop. If the database you replace was restored from a backup
+   made before the last purge, its markers are incomplete: keep every
+   enrollment closed instead of step 5.
 3. Run `docker compose up -d`. The Hub starts closed with an empty database.
 4. Load the markers and check that it prints the same count:
 
@@ -726,6 +734,11 @@ table lists the applied migrations.
   `docker compose up -d --build`.
 - **Newer schema:** fix forward. An older build refuses a newer schema
   without changing it.
+
+If you run the [backup profile](#compose-backup-profile), rebuild it with
+the Hub (`docker compose --profile backup up -d --build backup`), then run a
+backup and a drill. A backup job older than the schema can skip a database
+that holds only data it doesn't know, such as purge markers.
 
 After any update or rollback, check the mode, HTTPS and a signed sync.
 
