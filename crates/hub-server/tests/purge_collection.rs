@@ -755,6 +755,50 @@ fn purge_collection_deletes_one_retired_collection_and_refuses_it_everywhere() {
     assert_eq!(again.stdout, b"purged\n", "{}", stderr(&again));
     assert_eq!(snapshot(&mut database.admin()), after);
     assert_eq!(control(&url, &["status", directory]).stdout, b"open\n");
+    // A row beside the marker fails the retry, unchanged. The store refuses
+    // to write these, so only damage leaves them; the parity script seeds
+    // the other tables.
+    for (table, column, row) in [
+        (
+            "collections",
+            "id",
+            "decode($1, 'hex'), decode('00', 'hex'), true",
+        ),
+        (
+            "grants",
+            "collection",
+            "decode(repeat('5e', 16), 'hex'), decode($1, 'hex'),
+             decode(repeat('04', 65), 'hex'), decode(repeat('03', 16), 'hex'), NULL",
+        ),
+        (
+            "successors",
+            "collection",
+            "decode($1, 'hex'), 0, decode('00', 'hex')",
+        ),
+        (
+            "relay_messages",
+            "collection",
+            "decode($1, 'hex'), 0, decode('00', 'hex')",
+        ),
+    ] {
+        let mut admin = database.admin();
+        admin
+            .execute(&format!("INSERT INTO {table} VALUES ({row})"), &[&c1_hex])
+            .unwrap();
+        refused(
+            &database,
+            &url,
+            &full_args,
+            "inconsistent; nothing was deleted",
+        );
+        admin
+            .execute(
+                &format!("DELETE FROM {table} WHERE {column} = decode($1, 'hex')"),
+                &[&c1_hex],
+            )
+            .unwrap();
+    }
+    assert_eq!(snapshot(&mut database.admin()), after);
 
     // Every route refuses every old request with an empty 403, even with its
     // challenge outstanding again.

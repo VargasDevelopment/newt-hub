@@ -444,6 +444,7 @@ SERVER_CONTROLS = (
      PARITY),
     ("--test=postgres", STORAGE, ".all(|grant| self.grants.contains_key(grant))", ".all(|_| true)",
      PARITY),
+    ("--test=postgres", STORAGE, "*scope == id && !rows.is_empty()", "*scope == id", PARITY),
     ("--test=postgres", STORAGE, ".all(|(key, receipt)| owned(&receipt.collection, &key.grant))",
      ".all(|_| true)", PARITY),
     ("--test=postgres", STORAGE, ".is_none_or(|join| owned(&join.collection, &join.grant))",
@@ -516,7 +517,13 @@ SERVER_CONTROLS += tuple(
     for table in ("wraps", "relays", "records", "receipts", "setup_invite", "pending_join",
                   "setup_managed", "setup_joins", "cutovers", "retired_devices", "staged_records",
                   "manifest_rows", "pairing_rendezvous")
+) + tuple(
+    ("--test=purge_collection", PG_PURGE, f"\n    OR EXISTS (SELECT 1 FROM {table} WHERE collection = $1)", "",
+     PURGE_CLI)
+    for table in ("grants", "successors", "relay_messages")
 ) + (
+    ("--test=purge_collection", PG_PURGE, "SELECT EXISTS (SELECT 1 FROM collections WHERE id = $1)",
+     "SELECT EXISTS (SELECT 1 FROM collections WHERE false)", PURGE_CLI),
     ("--test=purge_collection", CONTROL, "IsolationLevel::ReadCommitted",
      "IsolationLevel::RepeatableRead", PURGE_LOCKS),
 )

@@ -613,7 +613,10 @@ impl Transaction for MemoryStorage {
             || self.cutovers.contains_key(&id)
             || self.retired.iter().any(|(scope, _)| *scope == id)
             || self.staged.keys().any(|(scope, _)| *scope == id)
-            || self.manifests.keys().any(|(scope, _)| *scope == id))
+            || self
+                .manifests
+                .iter()
+                .any(|((scope, _), rows)| *scope == id && !rows.is_empty()))
     }
 
     fn purge(&mut self, collection: &Hash) -> Result<()> {

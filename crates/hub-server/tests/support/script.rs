@@ -534,7 +534,16 @@ fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<Stri
     }));
     // A receipt, pending join or rendezvous that ties one of its grants to
     // another collection, or another grant to it: refused and rolled back.
+    // `foreign` is a grant of the other collection.
     let foreign = [0x3b; 16];
+    step(store.transaction(|tx| {
+        let grant = Grant {
+            collection: other,
+            service_key: [4; 65],
+            scope: Scope::Device([3; 16]),
+        };
+        tx.save_grant(foreign, grant).map(|()| String::new())
+    }));
     for (collection, grant) in [(other, device), (c3, foreign)] {
         step(store.transaction(|tx| {
             let (key, row) = receipt(grant, collection, [4; 32]);
@@ -592,8 +601,8 @@ fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<Stri
         ))
     }));
     // Any row of the purged collection beside its marker makes a retry
-    // inconsistent. Each probe rolls back.
-    for table in 0..13 {
+    // inconsistent; an empty manifest holds no row. Each probe rolls back.
+    for table in 0..14 {
         let mut outcome = None;
         let _ = store.transaction(|tx| {
             let record = Record {
@@ -656,6 +665,7 @@ fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<Stri
                         }],
                     )?;
                 }
+                13 => tx.save_manifest(c3, 2, Vec::new())?,
                 _ => tx.save_rendezvous(Rendezvous {
                     collection: c3,
                     attempt: [0x33; 16],

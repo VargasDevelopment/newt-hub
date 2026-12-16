@@ -28,10 +28,12 @@ firmware it supports.
    volumes and origin. Keep `HUB_IMAGE` set in `.env` and use
    `--no-build --pull never` when recreating the container.
 3. If you run the [backup profile](HUB-OPERATIONS.md#compose-backup-profile),
-   check out the same release tag and run
-   `docker compose --profile backup up -d --build backup`, or set
-   `HUB_BACKUP_IMAGE` to the matching backup image. Then run a backup and a
-   drill. A backup job older than the schema can skip new Hub data.
+   recreate its scheduler from the same release: check out the release tag
+   and run `docker compose --profile backup up -d --build backup`, or set
+   `HUB_BACKUP_IMAGE` to the matching backup image and run
+   `docker compose --profile backup up -d --pull always backup`. A backup
+   job older than the schema can skip new Hub data. Drill the first
+   `backup_ok` from the new job.
 4. Run `docker compose exec hub newt-hub --version` and check that it matches
    the release. Verify the intended operator mode and endpoint using the
    [health checks](HUB-OPERATIONS.md#health-checks-and-logs).

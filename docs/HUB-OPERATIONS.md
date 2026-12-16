@@ -739,12 +739,14 @@ table lists the applied migrations.
 - **Newer schema:** fix forward. An older build refuses a newer schema
   without changing it.
 
-If you run the [backup profile](#compose-backup-profile), rebuild it from
-the same commit or release tag as the Hub
-(`docker compose --profile backup up -d --build backup`), or set
-`HUB_BACKUP_IMAGE` to the matching backup image. Then run a backup and a
-drill. A backup job older than the schema can skip a database
-that holds only data it doesn't know, such as purge markers.
+If you run the [backup profile](#compose-backup-profile), recreate its
+scheduler from the same commit or release tag as the Hub: run
+`docker compose --profile backup up -d --build backup`, or set
+`HUB_BACKUP_IMAGE` to the matching backup image and run
+`docker compose --profile backup up -d --pull always backup`. A backup job
+older than the schema can skip a database that holds only data it doesn't
+know, such as purge markers. A job that already ran today skips until the
+next UTC day, so drill the first `backup_ok` from the new job.
 
 After any update or rollback, check the mode, HTTPS and a signed sync.
 
