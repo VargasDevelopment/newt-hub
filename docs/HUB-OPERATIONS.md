@@ -565,10 +565,11 @@ A purge reaches only the live database:
   no reverse copy to SQLite.
 - Replacing the database with an empty one loses the markers too. The wipe
   steps below carry them into the new database. Take them only from the
-  database that ran the last purge, or a daily backup from a later UTC day:
-  a backup's snapshot is taken when its job starts, so one from the same
-  day or earlier can miss markers. If you can't, keep every
-  enrollment closed at that Hub, including setup files.
+  database that ran the last purge, or that database's daily backup from a
+  later UTC day: a backup's snapshot is taken when its job starts, so one
+  from the same day or earlier can miss markers. A database that got its
+  markers any other way, and its backups, can miss some too. If you can't,
+  keep every enrollment closed at that Hub for good, including setup files.
 - PostgreSQL may keep deleted rows on disk until it reuses the space.
 - The running Hub may keep the collection's roster and grant IDs in
   memory until it restarts. Run `docker compose restart hub` if that matters.
@@ -599,10 +600,10 @@ To wipe a Hub that holds one collection, for example after an incident:
    database you removed. The evidence file holds every row, so keep it
    private and delete it when you are done with it. `purged-ids.sql` holds
    the [purge markers](#purge-a-retired-collection); note the count printed
-   before the drop. If the database you replace was restored from a backup
-   not from a later UTC day than the last purge, its markers can be
-   incomplete: keep every
-   enrollment closed instead of step 5.
+   before the drop. If the markers you carried don't meet the rule in
+   [Purge a retired collection](#purge-a-retired-collection), keep every
+   enrollment closed for good instead of step 5. A later wipe of this
+   database can't reopen enrollment either.
 3. Run `docker compose up -d`. The Hub starts closed with an empty database.
 4. Load the markers and check that it prints the same count:
 

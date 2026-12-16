@@ -542,7 +542,13 @@ fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<Stri
             service_key: [4; 65],
             scope: Scope::Device([3; 16]),
         };
-        tx.save_grant(foreign, grant).map(|()| String::new())
+        tx.save_grant(foreign, grant)?;
+        let challenge = Challenge {
+            nonce: [6; 32],
+            expires: 9_000,
+        };
+        tx.save_challenge(foreign, Some(challenge))
+            .map(|()| String::new())
     }));
     for (collection, grant) in [(other, device), (c3, foreign)] {
         step(store.transaction(|tx| {
@@ -590,10 +596,11 @@ fn purge_steps<S: Storage>(store: &mut S, step: &mut impl FnMut(hub::Result<Stri
     step(store.transaction(|tx| {
         tx.purge(&c3)?;
         Ok(format!(
-            "{} | {:?} {:?} {} {} {} {}",
+            "{} | {:?} {:?} {:?} {} {} {} {}",
             marks(tx)?,
             tx.challenge(&device)?,
             tx.challenge(&pairing)?,
+            tx.challenge(&foreign)?,
             invite(tx.invite()?),
             pending(tx.pending_join()?),
             tx.collection(&other)?.is_some(),

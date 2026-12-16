@@ -445,6 +445,8 @@ SERVER_CONTROLS = (
     ("--test=postgres", STORAGE, ".all(|grant| self.grants.contains_key(grant))", ".all(|_| true)",
      PARITY),
     ("--test=postgres", STORAGE, "*scope == id && !rows.is_empty()", "*scope == id", PARITY),
+    ("--test=postgres", STORAGE, "self.challenges.retain(|grant, _| !grants.contains(grant));",
+     "self.challenges.clear();", PARITY),
     ("--test=postgres", STORAGE, ".all(|(key, receipt)| owned(&receipt.collection, &key.grant))",
      ".all(|_| true)", PARITY),
     ("--test=postgres", STORAGE, ".is_none_or(|join| owned(&join.collection, &join.grant))",
@@ -524,6 +526,9 @@ SERVER_CONTROLS += tuple(
 ) + (
     ("--test=purge_collection", PG_PURGE, "SELECT EXISTS (SELECT 1 FROM collections WHERE id = $1)",
      "SELECT EXISTS (SELECT 1 FROM collections WHERE false)", PURGE_CLI),
+    ("--test=purge_collection", PURGE_CORE,
+     "    if tx.holds(collection)? {\n        return Err(PurgeError::Inconsistent);\n    }\n    Ok(true)",
+     "    Ok(true)", PURGE_LOCKS),
     ("--test=purge_collection", CONTROL, "IsolationLevel::ReadCommitted",
      "IsolationLevel::RepeatableRead", PURGE_LOCKS),
 )

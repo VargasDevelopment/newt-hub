@@ -936,7 +936,7 @@ fn purge_collection_waits_for_writers_and_never_commits_part_of_a_purge() {
     let database = Database::new();
     let directory = dir.0.to_str().unwrap();
     let url = database.url_text();
-    let ids = retired(&database.url(), &[0x61, 0x62, 0x63, 0x64, 0x65]);
+    let ids = retired(&database.url(), &[0x61, 0x62, 0x63, 0x64, 0x65, 0x66]);
 
     // A request in flight holds the control directory shared.
     let request = File::open(&dir.0).unwrap();
@@ -1022,6 +1022,49 @@ fn purge_collection_waits_for_writers_and_never_commits_part_of_a_purge() {
     );
     transaction.rollback().unwrap();
     database.cluster.settle();
+    assert_eq!(snapshot(&mut database.admin()), before);
+
+    // A row the store's deletes missed: one committed while the purge waits
+    // on the collection's own row. The final check refuses the purge whole.
+    let mut locker = database.admin();
+    let mut transaction = locker.transaction().unwrap();
+    transaction
+        .execute(
+            "SELECT 1 FROM collections WHERE encode(id, 'hex') = $1 FOR UPDATE",
+            &[&ids[5]],
+        )
+        .unwrap();
+    let child = spawn(&url, &ids[5], directory);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while database
+        .admin()
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE usename = 'hub' AND wait_event_type = 'Lock'",
+            &[],
+        )
+        .unwrap()
+        .get::<_, i64>(0)
+        == 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the purge never reached the lock"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let stray = "INSERT INTO records VALUES (decode($1, 'hex'), decode(repeat('5f', 16), 'hex'),
+                 1, decode(repeat('5f', 32), 'hex'), decode('00', 'hex'))";
+    database.admin().execute(stray, &[&ids[5]]).unwrap();
+    let before = snapshot(&mut database.admin());
+    transaction.rollback().unwrap();
+    let output = finish(child);
+    assert!(output.stdout.is_empty(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("inconsistent; nothing was deleted"),
+        "{}",
+        stderr(&output)
+    );
     assert_eq!(snapshot(&mut database.admin()), before);
 
     // A cut before the commit reaches the server leaves the collection. After
