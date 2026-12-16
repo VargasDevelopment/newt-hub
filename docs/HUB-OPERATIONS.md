@@ -440,7 +440,8 @@ server's environment (with Compose, in `.env`) to
 the number of collections the Hub may hold (`0` admits no new ones) and
 recreate the container (`docker compose up -d`). Remove it to turn enrollment off again. The count includes retired
 collections, but not [purged](#purge-a-retired-collection) ones. While enrollment is off, full, paused or `closed`, the endpoint
-answers HTTP 503 with CBOR `[1]` (full) or `[2]` (off or paused).
+answers HTTP 503 with CBOR `[1]` (full) or `[2]` (off or paused). A full
+Hub answers a purged collection or grant with HTTP 403 instead.
 Before you enable file-free enrollment on an internet-facing Hub, put a
 request rate limit in front of `/v1/`.
 
@@ -549,8 +550,9 @@ It prints `purged` once the commit is confirmed. Running it again after a
 purge also prints `purged`, so if it reports `commit unconfirmed`, run the
 same command again. Note the UTC date of each purge. Afterwards a request that
 names the collection or one of its grants gets HTTP 403 where it would
-otherwise be served; enrollment that is off or paused still answers 503,
-and a throttled one 429. The collection and its grants can't enroll again.
+otherwise be served. File-free enrollment that is off, paused or `closed`
+still answers 503, and a throttled pairing redemption 429. The collection
+and its grants can't enroll again.
 
 A purge reaches only the live database:
 
@@ -737,9 +739,11 @@ table lists the applied migrations.
 - **Newer schema:** fix forward. An older build refuses a newer schema
   without changing it.
 
-If you run the [backup profile](#compose-backup-profile), rebuild it with
-the Hub (`docker compose --profile backup up -d --build backup`), then run a
-backup and a drill. A backup job older than the schema can skip a database
+If you run the [backup profile](#compose-backup-profile), rebuild it from
+the same commit or release tag as the Hub
+(`docker compose --profile backup up -d --build backup`), or set
+`HUB_BACKUP_IMAGE` to the matching backup image. Then run a backup and a
+drill. A backup job older than the schema can skip a database
 that holds only data it doesn't know, such as purge markers.
 
 After any update or rollback, check the mode, HTTPS and a signed sync.

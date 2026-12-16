@@ -143,6 +143,12 @@ fn postgres_and_memory_stores_agree() {
             "Err(Refused)"
         ]
     );
+    // Every leftover probe after the purge reaches the retry and fails it.
+    let leftovers = expected
+        .iter()
+        .filter(|line| line.ends_with(" Some(Err(Inconsistent))\")"))
+        .count();
+    assert_eq!(leftovers, 13);
     assert_eq!(script(&mut store), expected);
 }
 

@@ -904,7 +904,8 @@ fn purge_collection_waits_for_writers_and_never_commits_part_of_a_purge() {
     assert_eq!(output.stdout, b"purged\n", "{}", stderr(&output));
     assert!(!holds(&database, &ids[0]));
 
-    // Another writer holds the write lock.
+    // Another writer holds the write lock and adds a grant while the purge
+    // waits. The purge must see it, so it reads only after taking the lock.
     let mut writer = database.admin();
     let mut transaction = writer.transaction().unwrap();
     transaction
@@ -912,10 +913,30 @@ fn purge_collection_waits_for_writers_and_never_commits_part_of_a_purge() {
         .unwrap();
     let mut child = spawn(&url, &ids[1], directory);
     waits(&mut child, &database, &ids[1]);
+    let late: &[u8] = &[0x6f; 16];
+    transaction
+        .execute(
+            "INSERT INTO grants (id, collection, service_key, scope, expires)
+             SELECT $1, collection, service_key, scope, expires FROM grants
+             WHERE encode(collection, 'hex') = $2 LIMIT 1",
+            &[&late, &ids[1]],
+        )
+        .unwrap();
     transaction.commit().unwrap();
     let output = finish(child);
     assert_eq!(output.stdout, b"purged\n", "{}", stderr(&output));
     assert!(!holds(&database, &ids[1]));
+    let late_marked: bool = database
+        .admin()
+        .query_one(
+            "SELECT NOT EXISTS (SELECT 1 FROM grants WHERE id = $1)
+                 AND EXISTS (SELECT 1 FROM purged_ids
+                     WHERE kind = 'grant' AND digest = sha256($1))",
+            &[&late],
+        )
+        .unwrap()
+        .get(0);
+    assert!(late_marked);
 
     // A failure after the purge deleted rows: the collection's own row is
     // locked, and its backend ends while it waits.

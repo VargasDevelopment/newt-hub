@@ -509,6 +509,18 @@ SERVER_CONTROLS = (
      ".unwrap_or(Ok(true));\n    match outcome {", PURGE_LOCKS),
 )
 
+# A retry sees a leftover row of the purged collection in each of these.
+SERVER_CONTROLS += tuple(
+    ("--test=postgres", PG_PURGE, f"\n    OR EXISTS (SELECT 1 FROM {table} WHERE collection = $1)", "",
+     PARITY)
+    for table in ("wraps", "relays", "records", "receipts", "setup_invite", "pending_join",
+                  "setup_managed", "setup_joins", "cutovers", "retired_devices", "staged_records",
+                  "manifest_rows", "pairing_rendezvous")
+) + (
+    ("--test=purge_collection", CONTROL, "IsolationLevel::ReadCommitted",
+     "IsolationLevel::RepeatableRead", PURGE_LOCKS),
+)
+
 # A purge delete that reaches past its collection removes the bystander's
 # rows from the snapshot.
 SERVER_CONTROLS += tuple(
