@@ -5,6 +5,7 @@ pub mod client;
 mod cutover;
 mod merkle;
 pub mod pairing;
+mod purge;
 mod rendezvous;
 mod request;
 mod roster;
@@ -26,6 +27,7 @@ use crate::{
 pub use crate::client::{Hash, Id, Operation};
 pub use audit::{Audit, AuditError, audit};
 pub use cutover::RetireError;
+pub use purge::{PurgeError, purge_collection};
 use request::{Request, Signed};
 use roster_cache::RosterCache;
 use storage::{

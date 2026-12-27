@@ -13,7 +13,10 @@ use super::{OpenError, RestoreLatch, WRITE_KEY};
 
 /// Migration `n` is `MIGRATIONS[n - 1]`. Applied migrations are never
 /// edited: each database records the SHA-256 of every file it applied.
-const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_baseline.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/0001_baseline.sql"),
+    include_str!("migrations/0002_purged_ids.sql"),
+];
 pub const LATEST: i64 = MIGRATIONS.len() as i64;
 
 /// What [`catalog`] reads from a database after every migration, one line
@@ -314,7 +317,10 @@ mod tests {
     // startup refuses the changed checksum. Add a new migration instead.
     #[test]
     fn applied_migrations_are_unchanged() {
-        let pinned = ["ad94791f857729c5722539879a43ba3635cae9497923e791b7867606c269c45f"];
+        let pinned = [
+            "ad94791f857729c5722539879a43ba3635cae9497923e791b7867606c269c45f",
+            "1929d7c42f7e51dc6cdbab0fabd32c4f4262eaadf38732b413bfa948bb1f0cbf",
+        ];
         let actual: Vec<_> = MIGRATIONS
             .iter()
             .map(|file| hex(&sha256(file.as_bytes())))

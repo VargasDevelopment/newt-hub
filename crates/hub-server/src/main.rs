@@ -151,7 +151,8 @@ fn db_check(mut args: impl Iterator<Item = String>) -> ExitCode {
 const CONTROL_USAGE: &str = "usage: newt-hub control COMMAND DIRECTORY
        newt-hub control retire COLLECTION DEVICE DIRECTORY [--expected-origin ORIGIN]
        newt-hub control retire-collection COLLECTION DIRECTORY [--expected-origin ORIGIN]
-The retire commands open the database named by HUB_DATABASE_URL.";
+       newt-hub control purge-collection COLLECTION DIRECTORY --confirm-collection COLLECTION --expected-origin ORIGIN
+The retire and purge commands open the database named by HUB_DATABASE_URL.";
 
 fn expected_origin(args: &[String]) -> Option<(&[String], Option<&str>)> {
     match args.iter().position(|arg| arg == "--expected-origin") {
@@ -202,6 +203,21 @@ fn control(mut args: impl Iterator<Item = String>) -> ExitCode {
                     )
                 })
         }
+        (Some("purge-collection"), [collection, directory, flag, confirm], Some(origin))
+            if flag == "--confirm-collection" =>
+        {
+            newt_hub_server::database_from_env()
+                .map_err(std::io::Error::other)
+                .and_then(|database| {
+                    newt_hub_server::purge_collection(
+                        directory.as_ref(),
+                        &database,
+                        collection,
+                        confirm,
+                        origin,
+                    )
+                })
+        }
         (Some("status"), [directory], None) => newt_hub_server::control_status(directory.as_ref())
             .map(|(mode, pairing_paused)| {
                 let pairing = if pairing_paused { "paused" } else { "enabled" };
@@ -209,7 +225,7 @@ fn control(mut args: impl Iterator<Item = String>) -> ExitCode {
                 mode
             }),
         (Some(command), [directory], None)
-            if command != "retire" && command != "retire-collection" =>
+            if !["retire", "retire-collection", "purge-collection"].contains(&command) =>
         {
             newt_hub_server::control(directory.as_ref(), command)
         }

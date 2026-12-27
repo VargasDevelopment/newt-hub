@@ -32,9 +32,28 @@ ONE_CONFIRMATION = "one_newt_choosing_same_does_not_release_the_other_confirmati
 EPOCH = "an_epoch_wrap_reseals_only_the_surviving_identity_and_survives_cuts"
 MIGRATION = "removal_replaces_a_frozen_place_and_publishes_only_surviving_wraps"
 CLIENT = "crates/hub-protocol/src/client.rs"
+PURGE_CORE = "crates/hub-protocol/src/hub/purge.rs"
+STORAGE = "crates/hub-protocol/src/hub/storage.rs"
+PURGED = "purge_deletes_only_a_wholly_retired_collection_and_denies_its_ids_for_good"
 NOT_SAVED = "Status::Pending { .. } | Status::Bootstrap | Status::Joining\n        ) && outcome == Outcome::NotSaved"
 
 CONTROLS = (
+    ("purge", PURGE_CORE, "if !stored.fenced || ", "if ", PURGED),
+    ("purge", PURGE_CORE, " || tx.cutover(collection)?.is_some()", "", PURGED),
+    ("purge", PURGE_CORE, "if !tx.retired(collection, device)? {", "if false {", PURGED),
+    ("purge", PURGE_CORE, "for device in head.device_ids() {",
+     "for device in head.device_ids().take(1) {", PURGED),
+    ("purge", PURGE_CORE, "verify_chain(collection, &stored)",
+     "verify_chain(collection, &stored).or_else(|_| verify_chain(collection, "
+     "&super::Collection { successors: std::vec::Vec::new(), ..stored.clone() }))", PURGED),
+    ("purge", STORAGE, ".any(|grant| !self.grants.contains_key(grant))", ".any(|_| false)", PURGED),
+    ("purge", STORAGE, "self.purged.insert(Purged::collection(&id));",
+     "self.purged.clear();\n        self.purged.insert(Purged::collection(&id));", PURGED),
+    ("purge", PURGE_CORE, "true => Err(PurgeError::Inconsistent),", "true => Ok(false),", PURGED),
+    ("purge", STORAGE, "if self.purged.contains(&Purged::collection(&id)) {", "if false {", PURGED),
+    ("purge", STORAGE, "if self.purged.contains(&Purged::grant(&id))\n            || ", "if ", PURGED),
+    ("purge", STORAGE, "\n            || self.purged.contains(&Purged::collection(&grant.collection))",
+     "", PURGED),
     ("client", "crates/hub-protocol/src/client/cutover.rs",
      "out.array(4)?;\n        out.uint(Form::CutoverAbort as u64)?;\n        out.uint(1)?;",
      "out.array(3)?;\n        out.uint(Form::CutoverAbort as u64)?;",
@@ -223,6 +242,16 @@ ATOMIC = "invalid_batch_and_root_leave_live_places_intact_and_abort_releases_sta
 PG = "crates/hub-server/src/pg.rs"
 PG_SCHEMA = "crates/hub-server/src/pg/schema.rs"
 PG_TX = "crates/hub-server/src/pg/tx.rs"
+PG_PURGE = "crates/hub-server/src/pg/tx/purge.rs"
+CONTROL = "crates/hub-server/src/control.rs"
+# The purge's lock and latch check; other control commands repeat each line.
+LATCH_CHECK = ("    lock.lock()?;\n    if is_latched(directory, RESTORED_CLOSED) {\n"
+               "        return Err(io::Error::new(\n            io::ErrorKind::PermissionDenied,\n"
+               '            "the control directory is latched closed by a restore",')
+PARITY = "postgres_and_memory_stores_agree"
+PURGE_CLI = "purge_collection_deletes_one_retired_collection_and_refuses_it_everywhere"
+PURGE_LOCKS = "locks::purge_collection_waits_for_writers_and_never_commits_part_of_a_purge"
+PURGE_SPARES = "spares::purge_collection_spares_other_singletons_and_shared_device_ids"
 PG_REFUSED = "startup::foreign_newer_drifted_altered_rebound_or_latched_databases_are_refused_unchanged"
 RESTORE = "restored_live_snapshot_stays_latched_closed_while_unlatched_copy_proves_rollback_hazard"
 MERKLE_CONTROLS = (
@@ -410,6 +439,120 @@ SERVER_CONTROLS = (
      "if false {", PG_REFUSED),
     ("--test=postgres", PG_SCHEMA,
      "if expected.is_some_and(|expected| expected != origin) {", "if false {", PG_REFUSED),
+    ("--test=postgres", STORAGE, "if !consistent || ", "if ", PARITY),
+    ("--test=postgres", PG_TX, "if self.purged(Purged::collection(&id))? {", "if false {", PARITY),
+    ("--test=postgres", PG_TX, "if self.purged(Purged::grant(&id))? || ", "if ", PARITY),
+    ("--test=postgres", PG_TX, " || self.purged(Purged::collection(&grant.collection))?", "",
+     PARITY),
+    ("--test=postgres", STORAGE, ".all(|grant| self.grants.contains_key(grant))", ".all(|_| true)",
+     PARITY),
+    ("--test=postgres", STORAGE, "*scope == id && !rows.is_empty()", "*scope == id", PARITY),
+    ("--test=postgres", STORAGE, "self.challenges.retain(|grant, _| !grants.contains(grant));",
+     "self.challenges.clear();", PARITY),
+    ("--test=postgres", STORAGE, ".all(|(key, receipt)| owned(&receipt.collection, &key.grant))",
+     ".all(|_| true)", PARITY),
+    ("--test=postgres", STORAGE, ".is_none_or(|join| owned(&join.collection, &join.grant))",
+     ".is_none_or(|_| true)", PARITY),
+    ("--test=postgres", STORAGE, ".is_none_or(|joiner| owned(&row.collection, &joiner.grant))",
+     ".is_none_or(|_| true)", PARITY),
+    ("--test=postgres", STORAGE, "(*scope == id) == grants.contains(grant)",
+     "!(*scope != id && grants.contains(grant))", PARITY),
+    ("--test=postgres", STORAGE, "(*scope == id) == grants.contains(grant)",
+     "!(*scope == id && !grants.contains(grant))", PARITY),
+    ("--test=postgres", PG_PURGE,
+     "WHERE id = $1)\n    OR EXISTS (SELECT 1 FROM challenges\n"
+     "        WHERE NOT EXISTS (SELECT 1 FROM grants WHERE grants.id = challenges.grant_id))\n",
+     "WHERE id = $1)\n", PARITY),
+    ("--test=postgres", PG_PURGE,
+     "    OR EXISTS (SELECT 1 FROM receipts\n        WHERE (collection = $1) <> (grant_id = ANY($2)))\n",
+     "", PARITY),
+    ("--test=postgres", PG_PURGE,
+     "WHERE (collection = $1) <> (grant_id = ANY($2)))\n    OR EXISTS (SELECT 1 FROM pending_join",
+     "WHERE collection <> $1 AND grant_id = ANY($2))\n    OR EXISTS (SELECT 1 FROM pending_join",
+     PARITY),
+    ("--test=postgres", PG_PURGE,
+     "    OR EXISTS (SELECT 1 FROM pending_join WHERE (collection = $1) <> (grant_id = ANY($2)))\n",
+     "", PARITY),
+    ("--test=postgres", PG_PURGE,
+     "\n    OR EXISTS (SELECT 1 FROM pairing_rendezvous\n"
+     "        WHERE grant_id IS NOT NULL AND (collection = $1) <> (grant_id = ANY($2)))",
+     "", PARITY),
+    ("--test=postgres", PG_PURGE,
+     "SELECT EXISTS (SELECT 1 FROM challenges\n"
+     "        WHERE NOT EXISTS (SELECT 1 FROM grants WHERE grants.id = challenges.grant_id))\n"
+     "    OR EXISTS (SELECT 1 FROM receipts",
+     "SELECT EXISTS (SELECT 1 FROM receipts", PARITY),
+    ("--test=postgres", PG_PURGE, "if tx.exists(CROSSED, &[&id, &grant_ids])? {", "if false {", PARITY),
+    ("--test=purge_collection", SETUP, "if tx.purged(Purged::collection(&collection))? || ", "if ",
+     PURGE_CLI),
+    ("--test=purge_collection", SETUP, " || tx.purged(Purged::grant(&grant))? {", " {", PURGE_CLI),
+    ("--test=purge_collection", PG_PURGE, '"DELETE FROM setup_invite WHERE collection = $1"',
+     '"DELETE FROM setup_invite WHERE collection = $1 OR true"', PURGE_SPARES),
+    ("--test=purge_collection", PG_PURGE,
+     '"INSERT INTO purged_ids (kind, digest) SELECT * FROM unnest($1::text[], $2::bytea[])"',
+     '"WITH cleared AS (DELETE FROM purged_ids) '
+     'INSERT INTO purged_ids (kind, digest) SELECT * FROM unnest($1::text[], $2::bytea[])"',
+     PURGE_SPARES),
+    ("--test=purge_collection", PG_PURGE, '"DELETE FROM pending_join WHERE collection = $1"',
+     '"DELETE FROM pending_join WHERE collection = $1 OR true"', PURGE_SPARES),
+    ("--test=purge_collection", PG_PURGE, '"DELETE FROM manifest_rows WHERE collection = $1"',
+     '"DELETE FROM manifest_rows WHERE false AND collection = $1"', PURGE_CLI),
+    ("--test=purge_collection", PG_PURGE, '"DELETE FROM records WHERE collection = $1"',
+     '"DELETE FROM records WHERE collection = $1 OR true"', PURGE_CLI),
+    ("--test=purge_collection", PG_PURGE, '"DELETE FROM challenges WHERE grant_id = ANY($1)"',
+     '"DELETE FROM challenges WHERE false AND grant_id = ANY($1)"', PURGE_CLI),
+    ("--test=purge_collection", CONTROL,
+     'if parse_hex::<32>(confirm, "--confirm-collection")? != collection {',
+     'if parse_hex::<32>(confirm, "--confirm-collection")? == [0; 32] {', PURGE_CLI),
+    ("--test=purge_collection", CONTROL, "if !valid_origin(expected_origin) {", "if false {", PURGE_CLI),
+    ("--test=purge_collection", CONTROL, LATCH_CHECK, LATCH_CHECK.replace(
+        "if is_latched(directory, RESTORED_CLOSED) {", "if false {"), PURGE_CLI),
+    ("--test=purge_collection", CONTROL, LATCH_CHECK, LATCH_CHECK.replace("    lock.lock()?;\n", ""),
+     PURGE_LOCKS),
+    ("--test=purge_collection", CONTROL,
+     '.map_err(|_| io::Error::other("storage error"))?;\n    match outcome {',
+     ".unwrap_or(Ok(true));\n    match outcome {", PURGE_LOCKS),
+)
+
+# A retry sees a leftover row of the purged collection in each of these.
+SERVER_CONTROLS += tuple(
+    ("--test=postgres", PG_PURGE, f"\n    OR EXISTS (SELECT 1 FROM {table} WHERE collection = $1)", "",
+     PARITY)
+    for table in ("wraps", "relays", "records", "receipts", "setup_invite", "pending_join",
+                  "setup_managed", "setup_joins", "cutovers", "retired_devices", "staged_records",
+                  "manifest_rows", "pairing_rendezvous")
+) + tuple(
+    ("--test=purge_collection", PG_PURGE, f"\n    OR EXISTS (SELECT 1 FROM {table} WHERE collection = $1)", "",
+     PURGE_CLI)
+    for table in ("grants", "successors", "relay_messages")
+) + (
+    ("--test=purge_collection", PG_PURGE, "SELECT EXISTS (SELECT 1 FROM collections WHERE id = $1)",
+     "SELECT EXISTS (SELECT 1 FROM collections WHERE false)", PURGE_CLI),
+    ("--test=purge_collection", PURGE_CORE,
+     "    if tx.holds(collection)? {\n        return Err(PurgeError::Inconsistent);\n    }\n    Ok(true)",
+     "    Ok(true)", PURGE_LOCKS),
+    ("--test=purge_collection", PURGE_CORE, "Err(Error::Refused) => return Err(PurgeError::Inconsistent),",
+     "Err(Error::Refused) => return Ok(false),", PURGE_LOCKS),
+    ("--test=purge_collection", CONTROL, "        Ok(_) => {}\n",
+     "        Ok(_) => {\n            control_locked(directory, &lock, \"open\")?;\n        }\n", PURGE_SPARES),
+    ("--test=postgres", PG_PURGE,
+     "pub(super) fn purge(tx: &mut PgTx<'_>, collection: &Hash) -> Result<()> {\n    tx.save_records()?;\n",
+     "pub(super) fn purge(tx: &mut PgTx<'_>, collection: &Hash) -> Result<()> {\n", PARITY),
+    ("--test=postgres", PG_PURGE, "    tx.staged = None;\n", "", PARITY),
+    ("--test=purge_collection", CONTROL, "IsolationLevel::ReadCommitted",
+     "IsolationLevel::RepeatableRead", PURGE_LOCKS),
+)
+
+# A purge delete that reaches past its collection removes the bystander's
+# rows from the snapshot.
+SERVER_CONTROLS += tuple(
+    ("--test=purge_collection", PG_PURGE, f'"DELETE FROM {table} WHERE {column} = {param}"',
+     f'"DELETE FROM {table} WHERE {column} = {param} OR true"', PURGE_SPARES)
+    for table, column, param in [("challenges", "grant_id", "ANY($1)")] + [
+        (table, "collection", "$1") for table in (
+            "receipts", "pairing_rendezvous", "setup_joins", "setup_managed", "relay_messages",
+            "relays", "staged_records", "manifest_rows", "cutovers", "records", "wraps",
+            "successors", "retired_devices")]
 )
 
 MIGRATE = "crates/hub-migrate/src/commands.rs"
@@ -448,6 +591,9 @@ MIGRATE_CONTROLS = (
     ("--test=migrate", "crates/hub-migrate/src/sqlite.rs",
      "        if stamp(&self.path)? != self.stamp {", "        if false {",
      "a_changed_source_is_refused"),
+    ("--test=migrate", "crates/hub-migrate/src/store.rs",
+     "    if purged {\n        return Err(Error::Purged);\n    }\n", "",
+     "a_purge_marker_refuses_every_read_of_postgresql"),
 )
 
 
@@ -517,6 +663,7 @@ BACKUP_CONTROLS = (
     ("live_marker_refuses_overwrite", 'ln -T -- "$marker" "$latch"', 'ln -fT -- "$marker" "$latch"'),
     ("backup_refuses_incomplete_table_list", '    check_tables "$work/toc"', '    true'),
     ("backup_refuses_latched_source", "THEN 'latched' WHEN EXISTS", "THEN 'full' WHEN EXISTS"),
+    ("backup_keeps_purge_markers", "\n            OR EXISTS (SELECT 1 FROM public.purged_ids)", ""),
     ("drill_refuses_ciphertext_at_limit", 'max_snapshot_bytes=$((64 * 1024 * 1024))',
      'max_snapshot_bytes=$((65 * 1024 * 1024))'),
     ("backup_receipt_survives_stamp_failure", 'if [[ $published == created ]]; then',

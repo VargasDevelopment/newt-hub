@@ -15,7 +15,8 @@
 //!
 //! Equal digests mean equal rows, byte for byte, in every table. PostgreSQL's
 //! own tables (`schema_migrations`, `restore_latch`) are not Hub state and
-//! are not compared.
+//! are not compared. Nor is `purged_ids`: reading a database refuses any
+//! purge marker, so it is empty whenever a comparison runs.
 
 use std::fmt::Write as _;
 

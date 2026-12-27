@@ -200,6 +200,8 @@ Support supervised offline database-only restore. A restore MUST set the restore
 
 Missing, stale, divergent or uncertain evidence keeps affected service offline. A consistent rollback of both local stores may be undetectable. Suspected shared rollback or whole-host loss leaves this restore path offline. A malicious operator can retain copies.
 
+The reference Hub's operator purge is narrower than the live hard delete above: it has no Management grant, intent journal or retained ledger. It deletes a collection only after whole-collection retirement, in one transaction that also stores SHA-256 of the collection ID and of every grant ID it held. Storage refuses those IDs at every collection and grant write, and file-free enrollment refuses them before capacity. The hashes live in the database, so a backup, a migration copy or a replacement database cannot show that they are current; restored data stays closed as above.
+
 ## Milestone scope
 
 ### SPEC-MILESTONE-1 · Qualification boundaries
@@ -462,7 +464,8 @@ an existing collection. Genesis validation and the possession signature are
 required before any write. A new grant for an existing genesis or an existing
 grant for different enrollment data is refused. Exact retries return the same
 collection without another slot, but retired devices and fenced collections
-remain refused. The endpoint cannot add members, retrieve content keys or
+remain refused. A purged collection or grant ID is refused with 403 before
+the capacity check, so a full Hub gives the same answer. The endpoint cannot add members, retrieve content keys or
 provide a second-reader rendezvous. Existing setup-file endpoints and their
 invite and pairing rules are unchanged; `add-a-newt` still serves only a
 single-collection database and refuses multi-collection databases.

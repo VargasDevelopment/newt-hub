@@ -151,8 +151,10 @@ daily() (
         cutoff=$(date -u -d "$today -$((HUB_BACKUP_RETENTION_DAYS - 1)) days" +%F)
     fi
     stage=source
+    # Purge markers outlive the last collection; a backup must keep them.
     state=$(sql --command "SELECT CASE WHEN EXISTS (SELECT 1 FROM public.restore_latch)
-        THEN 'latched' WHEN EXISTS (SELECT 1 FROM public.collections) THEN 'full' ELSE 'empty' END")
+        THEN 'latched' WHEN EXISTS (SELECT 1 FROM public.collections)
+            OR EXISTS (SELECT 1 FROM public.purged_ids) THEN 'full' ELSE 'empty' END")
     case "$state" in
         empty) return 0 ;;
         full) ;;

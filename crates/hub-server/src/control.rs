@@ -8,11 +8,13 @@ use std::{
     path::Path,
 };
 
-use newt_hub_protocol::hub::{Hash, Hub, Id, RetireError, valid_origin};
+use newt_hub_protocol::hub::{
+    Hash, Hub, Id, PurgeError, RetireError, purge_collection as purge, valid_origin,
+};
 
 use crate::{
     SystemEntropy,
-    pg::{Limits, OpenError, PgStorage},
+    pg::{self, Limits, OpenError, PgStorage},
 };
 
 const RESTORED_CLOSED: &str = "restored-closed";
@@ -266,6 +268,80 @@ fn retire_target(
         )),
         Err(RetireError::Storage) => Err(io::Error::other("storage error")),
     }
+}
+
+/// Delete a collection that `retire-collection` retired, keeping only the
+/// purge markers that refuse its IDs. The exclusive control fence drains
+/// requests, and one `READ COMMITTED` transaction under the write lock holds
+/// the startup checks (schema, origin, restore latch, durability), the
+/// retirement checks and every delete, so nothing changes between them. The
+/// result names no ID.
+pub fn purge_collection(
+    directory: &Path,
+    database: &postgres::Config,
+    collection: &str,
+    confirm: &str,
+    expected_origin: &str,
+) -> io::Result<&'static str> {
+    let collection = parse_hex::<32>(collection, "collection")?;
+    if parse_hex::<32>(confirm, "--confirm-collection")? != collection {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--confirm-collection does not match the collection",
+        ));
+    }
+    if !valid_origin(expected_origin) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--expected-origin needs a canonical HTTPS origin",
+        ));
+    }
+    let lock = open_directory(directory)?;
+    lock.lock()?;
+    if is_latched(directory, RESTORED_CLOSED) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the control directory is latched closed by a restore",
+        ));
+    }
+    let database_error = |error: OpenError| io::Error::other(format!("database: {error}"));
+    let mut client =
+        pg::connect_tool(database, Limits::default(), false).map_err(database_error)?;
+    let mut tx = client
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::ReadCommitted)
+        .start()
+        .map_err(|error| database_error(error.into()))?;
+    pg::check_existing(&mut tx, Some(expected_origin)).map_err(database_error)?;
+    let outcome = pg::within(&mut tx, |storage| Ok(purge(storage, &collection)))
+        .map_err(|_| io::Error::other("storage error"))?;
+    match outcome {
+        Ok(_) => {}
+        Err(PurgeError::UnknownCollection) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "unknown collection",
+            ));
+        }
+        Err(PurgeError::NotRetired) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the collection is not wholly retired; run retire-collection first",
+            ));
+        }
+        Err(PurgeError::Inconsistent) => {
+            return Err(io::Error::other(
+                "the collection's stored state is inconsistent; nothing was deleted",
+            ));
+        }
+        Err(PurgeError::Storage) => return Err(io::Error::other("storage error")),
+    }
+    // A lost reply leaves the outcome unknown. A purge that committed
+    // succeeds again, so the same command reconciles it.
+    tx.commit().map_err(|_| {
+        io::Error::other("commit unconfirmed; run the same command again to confirm")
+    })?;
+    Ok("purged")
 }
 
 fn nibble(byte: u8) -> Option<u8> {

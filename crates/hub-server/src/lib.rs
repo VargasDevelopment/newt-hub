@@ -12,7 +12,7 @@ mod serve;
 mod setup;
 
 pub use config::{Config, DATABASE_URL, Deadlines, LogDeviceKey, USAGE, database_from_env};
-pub use control::{control, control_status, retire, retire_collection};
+pub use control::{control, control_status, purge_collection, retire, retire_collection};
 pub use serve::{Instance, StartError};
 pub use setup::{add_a_newt, db_check, migrate};
 
